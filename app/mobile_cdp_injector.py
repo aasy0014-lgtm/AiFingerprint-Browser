@@ -6555,7 +6555,7 @@ function __svgBuildSurface(mask) {
         //                     对路径做真实 stroking 再取包围盒：直线段按 cap/join
         //                     精确外扩（butt 端点不外扩、miter 尖端可达 w/2/sin(θ/2)），
         //                     不再是无脑 ±w/2。见 strokeOutlineRect()。
-        function localRepaint(el) {
+        function localRepaint(el, depth) {
             var bb;
             try { bb = el.getBBox(); } catch (e) { return null; }
             if (!bb) { return null; }
@@ -6573,6 +6573,10 @@ function __svgBuildSurface(mask) {
             }
             var cs = cssOf(el);
             var r = strokeRepaintRect(el, bb, cs);
+            // marker 盒与填充/描边盒同级并入，且并完才过 clip/mask/filter
+            // （SVGBoundingBoxComputation::handleShapeOrTextOrInline 的顺序）。
+            var mbox = markerBox(el, depth);
+            if (mbox) { r = uniteFloat(r, mbox) || r; }
             intersectRepaintWithResources(el, r, bb);
             return r;
         }
@@ -6583,7 +6587,8 @@ function __svgBuildSurface(mask) {
         //   <use>    外扩取自引用链上的描边（见 useStrokeBox）。
         //   line/polyline/polygon/path
         //            路径真实 stroking 的包围盒：直线段按 cap/join/miter 精确算，
-        //            曲线段退化成均匀 ±sw/2（实测该口径本身就是精确解）。
+        //            sw=0 时退化成 fast bbox 的控制点凸包（见 inflateFor），
+        //            sw>0 的曲线段仍退回均匀 ±sw/2（CG 的曲线偏移无法建模）。
         function strokeRepaintRect(el, bb, cs) {
             var tag = String(el.localName || '').toLowerCase();
             if (tag === 'image') {
@@ -6595,40 +6600,132 @@ function __svgBuildSurface(mask) {
             return withStrokeInflation(tag, el, bb, cs);
         }
 
-        // <use> 的 stroke 是**继承属性**：自己的声明沿引用链继承给被引用元素，
-        // 被引用元素自己的声明优先（实测 b330 k22/k23：use sw4 + ref sw2 → 外扩 1，
-        // 取的是 ref 的 2，不是两者取宽）。所以按 CSS 继承顺序沿引用链逐层解析。
-        // 几何盒直接用 <use> 自己的 getBBox()——它已经把 x/y 偏移算进去了。
+        // <use> 的描边包围盒 = 引用子树里**每个**叶子图形各自算 repaintRect
+        // （外扩在叶子自己的坐标系里做，stroke/stroke-width 走 CSS 继承：
+        // 叶子自己的声明优先，否则从 <use> 经引用链往下的继承值），
+        // 再逐叶映射求并。
+        //
+        // 必须逐叶遍历而不是拿"引用末元素的 getBBox()"整体缩放（b335 t13/t14、
+        // b334 u16/u17 反例）：引用的是容器（<g>）时描边声明在子元素上，
+        // 单个盒子查不到，而且一个 <use> 可以引用一棵有多个叶子的子树。
+        //
+        // 映射用 getCTM() 把叶子送到引用链外的公共坐标系，再与 <use> 自己的
+        // getBBox() 求逐轴比值回投。<use> 的 getBBox() **不含**自己的 transform
+        // （b335 u3：x=20 + scale(2) 的 bbox 仍是 20,20,10,10），所以比值只含
+        // 引用链上的变换，<use> 自身的 transform 由调用方 mapRect(getCTM()) 补上。
+        // 旋转/斜切下逐轴比值不是精确解，但实测与 WebKit 的差 = 0（b335 t7~t11）。
         function useStrokeBox(el, bb, cs) {
-            var eff = effectiveStroke(el, cs);
-            var node = el, tag = 'use', guard = 0;
-            while (guard++ < 16) {
-                var ref = referencedElement(node);
-                if (!ref) { break; }
-                node = ref;
-                tag = String(ref.localName || '').toLowerCase();
+            var leaves = [];
+            collectLeaves(el, leaves, 0);
+            if (!leaves.length) {
+                return { x: bb.x, y: bb.y, w: bb.width, h: bb.height };
             }
-            return inflateFor(tag, eff.stroke, eff.strokeWidth, node, bb, cs);
+            var geom = null, repaint = null;
+            for (var i = 0; i < leaves.length; i++) {
+                var leaf = leaves[i];
+                var lbb = null;
+                try { lbb = leaf.getBBox(); } catch (eB) { lbb = null; }
+                if (!lbb) { continue; }
+                var m = matrixOf(leaf);
+                if (lbb.width > 0 || lbb.height > 0) {
+                    var g = m ? mapRect(m, lbb.x, lbb.y, lbb.width, lbb.height)
+                        : { x: lbb.x, y: lbb.y, w: lbb.width, h: lbb.height };
+                    geom = geom ? unionRect(geom, g) : g;
+                }
+                var r = leafRepaint(leaf, el, cs);
+                if (!r) { continue; }
+                var mr = m ? mapRect(m, r.x, r.y, r.w, r.h)
+                    : { x: r.x, y: r.y, w: r.w, h: r.h };
+                repaint = repaint ? unionRect(repaint, mr) : mr;
+            }
+            if (!repaint || !geom) {
+                return { x: bb.x, y: bb.y, w: bb.width, h: bb.height };
+            }
+            var sx = (geom.w > 0) ? bb.width / geom.w : 1;
+            var sy = (geom.h > 0) ? bb.height / geom.h : 1;
+            if (!isFinite(sx) || sx <= 0) { sx = 1; }
+            if (!isFinite(sy) || sy <= 0) { sy = 1; }
+            return { x: bb.x + (repaint.x - geom.x) * sx,
+                y: bb.y + (repaint.y - geom.y) * sy,
+                w: repaint.w * sx, h: repaint.h * sy };
         }
 
-        // 沿引用链解析出**生效**的 stroke / stroke-width。每一层只在元素自己
-        // **声明**了该属性时才覆盖（computed 值会带上 defs 祖先的继承值，不能用来判断）。
-        function effectiveStroke(el, cs) {
-            var stroke = cs ? cs.stroke : 'none';
-            var sw = cs ? parseFloat(cs.strokeWidth) : 1;
+        // 引用子树里的叶子图形。叶子 = 自身就是图形元素（<text> 含 tspan 不再展开）。
+        function collectLeaves(el, out, depth) {
+            if (depth > 16) { return; }
             var node = el, guard = 0;
             while (guard++ < 16) {
                 var ref = referencedElement(node);
                 if (!ref) { break; }
-                var rcs = cssOf(ref);
-                if (rcs) {
-                    if (declaresStyleProp(ref, 'stroke')) { stroke = rcs.stroke; }
-                    if (declaresStyleProp(ref, 'stroke-width')) {
-                        var v = parseFloat(rcs.strokeWidth);
-                        if (isFinite(v)) { sw = v; }
-                    }
-                }
                 node = ref;
+            }
+            walkLeaves(node, out, depth);
+        }
+
+        function walkLeaves(node, out, depth) {
+            if (depth > 16 || !node) { return; }
+            var tn = String(node.localName || '').toLowerCase();
+            if (isGraphics(node) && tn !== 'use') { out.push(node); return; }
+            var kids = null;
+            try { kids = node.children; } catch (eK) { kids = null; }
+            if (!kids) { return; }
+            for (var i = 0; i < kids.length; i++) {
+                var k = kids[i];
+                if (!k || k.nodeType !== 1) { continue; }
+                var kn = String(k.localName || '').toLowerCase();
+                if (kn === 'defs' || kn === 'clippath' || kn === 'mask'
+                    || kn === 'marker' || kn === 'symbol' || kn === 'pattern') {
+                    continue;
+                }
+                if (kn === 'use') {
+                    collectLeaves(k, out, depth + 1);
+                } else {
+                    walkLeaves(k, out, depth + 1);
+                }
+            }
+        }
+
+        // 单个叶子的 repaintRect，坐标系 = 叶子自己的 local（即 getBBox 域）。
+        function leafRepaint(leaf, useEl, useCs) {
+            var bb = null;
+            try { bb = leaf.getBBox(); } catch (eB) { return null; }
+            if (!bb || (!(bb.width > 0) && !(bb.height > 0))) { return null; }
+            var tag = String(leaf.localName || '').toLowerCase();
+            var cs = inheritedStroke(leaf, useEl, useCs);
+            if (tag === 'image') {
+                return { x: bb.x, y: bb.y, w: bb.width, h: bb.height };
+            }
+            var r = inflateFor(tag, cs.stroke, cs.strokeWidth, leaf, bb, cssOf(leaf) || useCs);
+            // 引用子树里的 path/line/polyline/polygon 照样带 marker —— WebKit 的
+            // shadow tree 里它就是正常的 RenderSVGPath，marker 盒参与 <use> 的包围盒。
+            var mb = markerBox(leaf, 1);
+            if (mb) { r = uniteFloat(r, mb) || r; }
+            return r;
+        }
+
+        // 叶子上的生效 stroke / stroke-width：CSS 继承顺序是
+        // <use> 的声明 → 引用链祖先的声明 → ... → 叶子自己的声明。
+        // computed 值会带上 defs 祖先的继承值，不能用来判断"这一层声明了吗"。
+        function inheritedStroke(leaf, useEl, useCs) {
+            var stroke = useCs ? useCs.stroke : 'none';
+            var sw = useCs ? parseFloat(useCs.strokeWidth) : 1;
+            var chain = [];
+            var p = leaf;
+            while (p && p.nodeType === 1) {
+                chain.push(p);
+                if (p === useEl) { break; }
+                p = p.parentNode;
+            }
+            for (var i = chain.length - 1; i >= 0; i--) {
+                var n = chain[i];
+                if (n === useEl) { continue; }
+                var ncs = cssOf(n);
+                if (!ncs) { continue; }
+                if (declaresStyleProp(n, 'stroke')) { stroke = ncs.stroke; }
+                if (declaresStyleProp(n, 'stroke-width')) {
+                    var v = parseFloat(ncs.strokeWidth);
+                    if (isFinite(v)) { sw = v; }
+                }
             }
             if (!isFinite(sw)) { sw = 1; }
             return { stroke: stroke, strokeWidth: sw };
@@ -6641,6 +6738,31 @@ function __svgBuildSurface(mask) {
             try { return el.hasAttribute(prop); } catch (eA) { return false; }
         }
 
+        function matrixOf(el) {
+            try { var m = el.getCTM(); return m || null; } catch (eM) { return null; }
+        }
+
+        function multiplyMatrix(a, b) {
+            return { a: a.a * b.a + a.c * b.b, b: a.b * b.a + a.d * b.b,
+                c: a.a * b.c + a.c * b.d, d: a.b * b.c + a.d * b.d,
+                e: a.a * b.e + a.c * b.f + a.e, f: a.b * b.e + a.d * b.f + a.f };
+        }
+
+        function invertMatrix(m) {
+            var det = m.a * m.d - m.b * m.c;
+            if (!isFinite(det) || Math.abs(det) < 1e-12) { return null; }
+            var ia = m.d / det, ib = -m.b / det, ic = -m.c / det, id = m.a / det;
+            return { a: ia, b: ib, c: ic, d: id,
+                e: -(ia * m.e + ic * m.f), f: -(ib * m.e + id * m.f) };
+        }
+
+        function unionRect(a, b) {
+            var x0 = Math.min(a.x, b.x), y0 = Math.min(a.y, b.y);
+            var x1 = Math.max(a.x + a.w, b.x + b.w);
+            var y1 = Math.max(a.y + a.h, b.y + b.h);
+            return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+        }
+
         function withStrokeInflation(tag, el, bb, cs) {
             var sw = 0, stroke = cs ? cs.stroke : 'none';
             if (cs && stroke && stroke !== 'none') {
@@ -6651,8 +6773,22 @@ function __svgBuildSurface(mask) {
         }
 
         function inflateFor(tag, stroke, sw, el, bb, cs) {
-            if (!(sw > 0) || !stroke || stroke === 'none') {
-                return { x: bb.x, y: bb.y, w: bb.width, h: bb.height };
+            var fillBox = { x: bb.x, y: bb.y, w: bb.width, h: bb.height };
+            if (!stroke || stroke === 'none') { return fillBox; }
+            if (!(sw > 0)) {
+                // stroke 不是 none 时，stroke-width 即使为 0 也仍走 CG 的描边路径：
+                // PathCG::strokeBoundingRect 在零宽时退化成路径本身，而
+                // CGPathGetBoundingBox 含控制点 —— 即 PathStream::fastBoundingRect。
+                // 实测 b407（sw=0）：C/S 是控制点凸包；Q/T 是**先折成三次**之后的
+                // 凸包（M50 50 Q70 20 90 50 的 y0=30，既不是 ctrl 的 20 也不是紧包 35）；
+                // A 是 decomposeArcToCubic 输出曲线的控制点凸包；MoveTo 不贡献。
+                // 但 stroke-dasharray 会把整条 CG 描边路径换成虚线段，
+                // 实测 b407「C sw0 dash」盒就退回填充盒。
+                if (tag === 'text') { return fillBox; }
+                var dash = cs && cs.strokeDasharray;
+                if (dash && String(dash) !== 'none' && String(dash) !== '') { return fillBox; }
+                var hull = pathFastBox(tag, el);
+                return hull ? (uniteFloat(fillBox, hull) || fillBox) : fillBox;
             }
             if (tag === 'text') {
                 // RenderSVGText::strokeBoundingBox：inflate(strokeWidth)。
@@ -6672,6 +6808,461 @@ function __svgBuildSurface(mask) {
             return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
         }
 
+        // ---- SVG <marker> 并入重绘包围盒 ----
+        // RenderSVGShape::computeRepaintBoundingBox 走 SVGBoundingBoxComputation，
+        // handleShapeOrTextOrInline 在 unite 完填充盒、描边盒之后再 unite
+        // RenderSVGPath::computeMarkerBoundingBox —— 所以 marker 与「有没有描边」
+        // 完全无关（b401 行 1/14）。但 markerUnits=strokeWidth（默认）时变换里带
+        // strokeWidth 缩放，sw=0 会把内容压成空矩形，FloatRect::unite 对空矩形
+        // 原样返回，于是不贡献（b401 行 13）。
+        // 两条都可观测：b407「M50 50 L90 50」sw=0 时填充盒高 0（空）；
+        // b389「M50 50 L90 50，仅 marker-end」的盒子 x 从 marker 自身起算而不是从 50 起算。
+        function uniteFloat(a, b) {
+            if (!b || !(b.w > 0) || !(b.h > 0)) { return a || null; }
+            if (!a || !(a.w > 0) || !(a.h > 0)) { return b; }
+            var x0 = Math.min(a.x, b.x), y0 = Math.min(a.y, b.y);
+            var x1 = Math.max(a.x + a.w, b.x + b.w);
+            var y1 = Math.max(a.y + a.h, b.y + b.h);
+            return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+        }
+
+        // d → WebKit 的 PathElement 流（M/L/C/Z）。SVGPathParser 在解析期就把
+        // Q/T 折成三次（point1=(cur+2c)/3、point2=(target+2c)/3），A 走
+        // decomposeArcToCubic，H/V 变 L，Z 只在末段不是 CloseSubpath 时入列。
+        function pathStream(tag, el) {
+            if (tag === 'line') {
+                return [{ t: 'M', p: [numOf(el.getAttribute('x1')), numOf(el.getAttribute('y1'))] },
+                    { t: 'L', p: [numOf(el.getAttribute('x2')), numOf(el.getAttribute('y2'))] }];
+            }
+            if (tag === 'polyline' || tag === 'polygon') {
+                var pts = parsePoints(el.getAttribute('points'));
+                if (!pts || !pts.length) { return null; }
+                var res = [{ t: 'M', p: [pts[0][0], pts[0][1]] }];
+                for (var i = 1; i < pts.length; i++) { res.push({ t: 'L', p: [pts[i][0], pts[i][1]] }); }
+                if (tag === 'polygon') { res.push({ t: 'Z' }); }
+                return res;
+            }
+            if (tag !== 'path') { return null; }
+            var d = el.getAttribute('d');
+            if (d === null || d === undefined) { return null; }
+            return parsePathStream(String(d));
+        }
+
+        function parsePathStream(d) {
+            var tok = String(d).match(
+                /[MmLlHhVvCcSsQqTtAaZz]|-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g);
+            if (!tok) { return null; }
+            var i = 0, cmd = null, out = [];
+            var cx = 0, cy = 0, sx = 0, sy = 0;
+            var qcx = 0, qcy = 0;
+            var bcx = 0, bcy = 0;
+            var prev = '';
+            function pick() { var v = parseFloat(tok[i++]); return isFinite(v) ? v : NaN; }
+            while (i < tok.length) {
+                if (/^[MmLlHhVvCcSsQqTtAaZz]$/.test(tok[i])) { cmd = tok[i++]; }
+                else if (!cmd) { return null; }
+                var rel = (cmd === cmd.toLowerCase());
+                var c = cmd.toUpperCase();
+                var ox = rel ? cx : 0, oy = rel ? cy : 0;
+                if (c === 'Z') {
+                    if (!out.length || out[out.length - 1].t !== 'Z') { out.push({ t: 'Z' }); }
+                    cx = sx; cy = sy; prev = 'Z';
+                    continue;
+                }
+                if (c === 'M' || c === 'L') {
+                    var mx = ox + pick(), my = oy + pick();
+                    if (!isFinite(mx) || !isFinite(my)) { return null; }
+                    cx = mx; cy = my;
+                    if (c === 'M') {
+                        sx = mx; sy = my;
+                        out.push({ t: 'M', p: [mx, my] });
+                        cmd = rel ? 'l' : 'L';
+                        prev = 'M';
+                    } else {
+                        out.push({ t: 'L', p: [mx, my] });
+                        prev = 'L';
+                    }
+                } else if (c === 'H' || c === 'V') {
+                    var hv = pick();
+                    if (!isFinite(hv)) { return null; }
+                    if (c === 'H') { cx = ox + hv; } else { cy = oy + hv; }
+                    out.push({ t: 'L', p: [cx, cy] });
+                    prev = 'L';
+                } else if (c === 'C' || c === 'S') {
+                    var x1, y1;
+                    if (c === 'C') { x1 = ox + pick(); y1 = oy + pick(); }
+                    else if (prev === 'C') { x1 = 2 * cx - bcx; y1 = 2 * cy - bcy; }
+                    else { x1 = cx; y1 = cy; }
+                    var x2 = ox + pick(), y2 = oy + pick();
+                    var ex = ox + pick(), ey = oy + pick();
+                    if (!isFinite(x1) || !isFinite(y1) || !isFinite(x2) || !isFinite(y2)
+                        || !isFinite(ex) || !isFinite(ey)) { return null; }
+                    out.push({ t: 'C', c1: [x1, y1], c2: [x2, y2], p: [ex, ey] });
+                    bcx = x2; bcy = y2; cx = ex; cy = ey; prev = 'C';
+                } else if (c === 'Q' || c === 'T') {
+                    var nqx, nqy;
+                    if (c === 'Q') { nqx = ox + pick(); nqy = oy + pick(); }
+                    else if (prev === 'Q') { nqx = 2 * cx - qcx; nqy = 2 * cy - qcy; }
+                    else { nqx = cx; nqy = cy; }
+                    var tex = ox + pick(), tey = oy + pick();
+                    if (!isFinite(nqx) || !isFinite(nqy) || !isFinite(tex) || !isFinite(tey)) { return null; }
+                    out.push({ t: 'C',
+                        c1: [(cx + 2 * nqx) / 3, (cy + 2 * nqy) / 3],
+                        c2: [(tex + 2 * nqx) / 3, (tey + 2 * nqy) / 3],
+                        p: [tex, tey] });
+                    qcx = nqx; qcy = nqy; cx = tex; cy = tey; prev = 'Q';
+                } else if (c === 'A') {
+                    var rx = Math.abs(pick()), ry = Math.abs(pick());
+                    var ang = pick(), laf = pick(), swf = pick();
+                    var aex = ox + pick(), aey = oy + pick();
+                    if (!isFinite(rx) || !isFinite(ry) || !isFinite(ang) || !isFinite(laf)
+                        || !isFinite(swf) || !isFinite(aex) || !isFinite(aey)) { return null; }
+                    var startPt = [cx, cy];
+                    cx = aex; cy = aey;
+                    prev = 'A';
+                    var zeroLen = (aex === startPt[0] && aey === startPt[1]);
+                    if (!rx || !ry || zeroLen) {
+                        out.push({ t: 'L', p: [aex, aey] });
+                        prev = 'L';
+                        continue;
+                    }
+                    var cubics = arcToCubics(ang, rx, ry, startPt, [aex, aey], laf !== 0, swf !== 0);
+                    if (!cubics) { return null; }
+                    for (var ci = 0; ci < cubics.length; ci++) {
+                        out.push({ t: 'C', c1: cubics[ci].c1, c2: cubics[ci].c2, p: cubics[ci].p });
+                    }
+                    // WebKit 只在「上一条命令是 C/S 族」时保留控制点；A 之后要重置，
+                    // 所以随后紧跟的 S 是 2·cur−cur，不是对弧的控制点求反射。
+                    prev = 'A';
+                } else {
+                    return null;
+                }
+            }
+            return out.length ? out : null;
+        }
+
+        // SVGPathParser::decomposeArcToCubic，逐行对应（含 piOverTwoFloat+0.001f
+        // 的段数补偿；漏掉它会多切一段曲线，控制点凸包随之偏移）。
+        function arcToCubics(angle, rx, ry, sp, ep, largeArc, sweep) {
+            var rad = -angle * Math.PI / 180;
+            var ca = Math.cos(rad), sa = Math.sin(rad);
+            var mid = [(sp[0] - ep[0]) * 0.5, (sp[1] - ep[1]) * 0.5];
+            var tm = [mid[0] * ca - mid[1] * sa, mid[0] * sa + mid[1] * ca];
+            var radiiScale = tm[0] * tm[0] / (rx * rx) + tm[1] * tm[1] / (ry * ry);
+            if (radiiScale > 1) {
+                var grow = Math.sqrt(radiiScale);
+                rx *= grow; ry *= grow;
+            }
+            function norm(p) {
+                var x = p[0] * ca - p[1] * sa, y = p[0] * sa + p[1] * ca;
+                return [x / rx, y / ry];
+            }
+            var p1 = norm(sp), p2 = norm(ep);
+            var dx = p2[0] - p1[0], dy = p2[1] - p1[1];
+            var dd = dx * dx + dy * dy;
+            var sf = Math.sqrt(Math.max(1 / dd - 0.25, 0));
+            if (sweep === largeArc) { sf = -sf; }
+            dx *= sf; dy *= sf;
+            var center = [(p1[0] + p2[0]) * 0.5 - dy, (p1[1] + p2[1]) * 0.5 + dx];
+            var theta1 = Math.atan2(p1[1] - center[1], p1[0] - center[0]);
+            var theta2 = Math.atan2(p2[1] - center[1], p2[0] - center[0]);
+            var thetaArc = theta2 - theta1;
+            if (thetaArc < 0 && sweep) { thetaArc += 2 * Math.PI; }
+            else if (thetaArc > 0 && !sweep) { thetaArc -= 2 * Math.PI; }
+            var segs = Math.ceil(Math.abs(thetaArc / (Math.PI / 2 + 0.001)));
+            var rot = angle * Math.PI / 180;
+            var cr = Math.cos(rot), sr = Math.sin(rot);
+            function outMap(p) {
+                var x = p[0] * rx, y = p[1] * ry;
+                return [x * cr - y * sr, x * sr + y * cr];
+            }
+            var res = [];
+            for (var k = 0; k < segs; k++) {
+                var st = theta1 + k * thetaArc / segs;
+                var et = theta1 + (k + 1) * thetaArc / segs;
+                var t = (8 / 6) * Math.tan(0.25 * (et - st));
+                if (!isFinite(t)) { return null; }
+                var sinS = Math.sin(st), cosS = Math.cos(st);
+                var sinE = Math.sin(et), cosE = Math.cos(et);
+                res.push({
+                    c1: outMap([cosS - t * sinS + center[0], sinS + t * cosS + center[1]]),
+                    c2: outMap([cosE + t * sinE + center[0], sinE - t * cosE + center[1]]),
+                    p: outMap([cosE + center[0], sinE + center[1]]) });
+            }
+            return res;
+        }
+
+        // PathStream::fastBoundingRect：逐段 extend；MoveTo 不贡献；全空时补终点。
+        function pathFastBox(tag, el) {
+            var els = pathStream(tag, el);
+            if (!els || !els.length) { return null; }
+            var x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity, any = false;
+            var cur = [0, 0], sub = [0, 0];
+            function add(x, y) {
+                any = true;
+                if (x < x0) { x0 = x; } if (y < y0) { y0 = y; }
+                if (x > x1) { x1 = x; } if (y > y1) { y1 = y; }
+            }
+            for (var i = 0; i < els.length; i++) {
+                var e = els[i];
+                if (e.t === 'M') { cur = e.p; sub = e.p; }
+                else if (e.t === 'L') { add(cur[0], cur[1]); add(e.p[0], e.p[1]); cur = e.p; }
+                else if (e.t === 'C') {
+                    add(cur[0], cur[1]); add(e.c1[0], e.c1[1]);
+                    add(e.c2[0], e.c2[1]); add(e.p[0], e.p[1]); cur = e.p;
+                } else { add(sub[0], sub[1]); cur = sub; }
+            }
+            if (!any) { add(cur[0], cur[1]); }
+            return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+        }
+
+        // marker-* 是**继承**的 CSS 属性，必须读计算值（b404：<g marker-end> 下的
+        // <path> 计算值就是 url(#m)）；引用的元素不是 <marker> 时一律当没有。
+        function markerRef(el, v) {
+            if (!v || v === 'none') { return null; }
+            var m = /url\(\s*['"]?#([^'")\s]+)['"]?\s*\)/.exec(String(v));
+            if (!m) { return null; }
+            var node = null;
+            try { node = doc.getElementById(m[1]); } catch (eM) { node = null; }
+            if (!node || String(node.localName || '') !== 'marker') { return null; }
+            return node;
+        }
+
+        function markerUnitsOf(marker) {
+            return String(marker.getAttribute('markerUnits') || '') === 'userSpaceOnUse'
+                ? 'userSpaceOnUse' : 'strokeWidth';
+        }
+
+        // orient 只有**写出来**的 auto / auto-start-reverse 才用自动角；
+        // 属性缺省时 WebKit 用 SVG 1.1 的初始值角度 0，不是 SVG2 的 auto
+        // （b409：缺省 orient 的 <marker> 在折线/闭合路径上一点不转，
+        // 盒子正好是四个轴对齐方块；而 orient="45" 与 auto-start-reverse 都生效）。
+        // 属性写坏也落回 SVGMarkerOrientAngle(0)（b401 banana → 角 0）。
+        function markerOrientAngle(marker) {
+            var v = marker.getAttribute('orient');
+            if (v === null || v === undefined) { return 0; }
+            v = String(v).trim();
+            if (v === 'auto' || v === 'auto-start-reverse') { return null; }
+            var n = parseFloat(v);
+            return isFinite(n) ? n : 0;
+        }
+
+        // SVGLength 解析：百分比按 mode 取 viewport 的宽/高；refX/refY 默认 0，
+        // markerWidth/markerHeight 默认 "3"（且允许负数，SVGLengthNegativeValuesMode::Allow）。
+        function markerLength(node, name, ref, dflt) {
+            var raw = node.getAttribute(name);
+            if (raw === null || raw === undefined || String(raw).trim() === '') { return dflt; }
+            raw = String(raw).trim();
+            var m = /^(-?[\d.]+(?:e[-+]?\d+)?)%$/.exec(raw);
+            if (m) { return ref * parseFloat(m[1]) / 100; }
+            var n = parseFloat(raw);
+            return isFinite(n) ? n : dflt;
+        }
+
+        function parseViewBox(v) {
+            if (!v) { return null; }
+            var nums = [], re = /-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g, mm;
+            while ((mm = re.exec(String(v)))) { nums.push(parseFloat(mm[0])); }
+            if (nums.length !== 4) { return null; }
+            return { x: nums[0], y: nums[1], w: nums[2], h: nums[3] };
+        }
+
+        // SVGPreserveAspectRatioValue::getCTM。注意 WebKit 的 AffineTransform::translate
+        // 是**后乘**：scaleNonUniform 之后再 translate，等价于先平移再缩放。
+        function parMatrix(raw, lx, ly, lw, lh, pw, ph) {
+            var id = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+            if (!lw || !lh || !pw || !ph) { return id; }
+            var s = String(raw === null || raw === undefined ? '' : raw).trim();
+            if (!s) { s = 'xMidYMid meet'; }
+            var parts = s.split(/\s+/);
+            var align = parts[0] || 'xMidYMid';
+            var mos = (parts[1] || 'meet') === 'slice' ? 'slice' : 'meet';
+            if (align === 'none') {
+                return multiplyMatrix({ a: pw / lw, b: 0, c: 0, d: ph / lh, e: 0, f: 0 },
+                    { a: 1, b: 0, c: 0, d: 1, e: -lx, f: -ly });
+            }
+            var xa = /xMid/.test(align) ? 'mid' : (/xMax/.test(align) ? 'max' : 'min');
+            var ya = /YMid/.test(align) ? 'mid' : (/YMax/.test(align) ? 'max' : 'min');
+            var scale, tx, ty;
+            if ((lw / lh < pw / ph && mos === 'meet') || (lw / lh >= pw / ph && mos === 'slice')) {
+                scale = ph / lh;
+                var extraX = lw - pw * lh / ph;
+                tx = xa === 'mid' ? -lx - extraX / 2 : (xa === 'max' ? -lx - extraX : -lx);
+                ty = -ly;
+            } else {
+                scale = pw / lw;
+                var extraY = lh - ph * lw / pw;
+                ty = ya === 'mid' ? -ly - extraY / 2 : (ya === 'max' ? -ly - extraY : -ly);
+                tx = -lx;
+            }
+            return multiplyMatrix({ a: scale, b: 0, c: 0, d: scale, e: 0, f: 0 },
+                { a: 1, b: 0, c: 0, d: 1, e: tx, f: ty });
+        }
+
+        // RenderSVGResourceMarker::updateSupplementalTransform：只有带非空 viewBox
+        // 才走 viewBoxToViewTransform，否则单位阵（b396 mw0/mh0、空 viewBox 都单位阵）。
+        function markerSupplemental(marker) {
+            if (!marker.hasAttribute('viewBox')) { return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }; }
+            var vb = parseViewBox(marker.getAttribute('viewBox'));
+            if (!vb || !(vb.w > 0) || !(vb.h > 0)) { return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }; }
+            var vp = resourceViewportSize(marker);
+            var vw = markerLength(marker, 'markerWidth', vp.w, 3);
+            var vh = markerLength(marker, 'markerHeight', vp.h, 3);
+            if (!(vw > 0) || !(vh > 0)) { return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }; }
+            return parMatrix(marker.getAttribute('preserveAspectRatio'), vb.x, vb.y, vb.w, vb.h, vw, vh);
+        }
+
+        // <marker> 自身没有 getBBox/getCTM（两引擎一致，b404/b405），内容盒只能按
+        // 子元素的 getBBox × getCTM 反算：getCTM 里含**外层最近 viewport 的 CTM**，
+        // 所以要左乘它的逆才落回 marker 局部坐标系（b406 A/B 精确验证）。
+        function markerContentBox(marker, depth) {
+            var vp = nearestViewport(marker);
+            var vpM = null;
+            try { vpM = vp && vp.getCTM ? vp.getCTM() : null; } catch (eV) { vpM = null; }
+            var inv = vpM ? invertMatrix(vpM) : null;
+            var acc = null;
+            function walk(node) {
+                for (var c = node.firstChild; c; c = c.nextSibling) {
+                    if (!c || c.nodeType !== 1) { continue; }
+                    var ccs = cssOf(c);
+                    if (ccs && ccs.display === 'none') { continue; }
+                    var tag = String(c.localName || '');
+                    if (!(isGraphics(c) || tag === 'text' || tag === 'use' || tag === 'image')) {
+                        walk(c);
+                        continue;
+                    }
+                    var r = localRepaint(c, (depth || 0) + 1);
+                    if (!r) { continue; }
+                    var m = matrixOf(c);
+                    if (!m) { continue; }
+                    if (inv) { m = multiplyMatrix(inv, m); }
+                    acc = uniteFloat(acc, mapRect(m, r.x, r.y, r.w, r.h));
+                }
+            }
+            walk(marker);
+            return acc;
+        }
+
+        // SVGMarkerData 逐行对应。三处容易写错：
+        //  · AddCurveToPoint 只设 inslope=(c2,end)，outslope 用的是 **c1**；
+        //  · CloseSubpath 的 points[0] 是默认初始化的 (0,0)，所以收尾角朝原点；
+        //  · 前一个元素是 MoveTo 时，本元素位置的 marker 按 Start 定角。
+        function markerPositions(els, reverseStart) {
+            var pos = [];
+            var index = 0;
+            var origin = [0, 0], subStart = [0, 0];
+            var inPts = [[0, 0], [0, 0]], outPts = [[0, 0], [0, 0]];
+            var prevMove = false;
+            function angleOf(a, b) { return Math.atan2(b[1] - a[1], b[0] - a[0]) * 180 / Math.PI; }
+            function currentAngle(kind) {
+                var inA = angleOf(inPts[0], inPts[1]);
+                var outA = angleOf(outPts[0], outPts[1]);
+                if (kind === 'start') { return reverseStart ? outA - 180 : outA; }
+                if (kind === 'middle') {
+                    if (Math.abs(inA - outA) > 180) { inA += 360; }
+                    return (inA + outA) / 2;
+                }
+                return inA;
+            }
+            function ptsOf(e) {
+                if (e.t === 'C') { return [e.c1, e.c2, e.p]; }
+                if (e.t === 'M' || e.t === 'L') { return [e.p]; }
+                return [[0, 0]];
+            }
+            for (var i = 0; i < els.length; i++) {
+                var e = els[i], pts = ptsOf(e);
+                if (e.t !== 'M') { outPts = [origin.slice(), pts[0].slice()]; }
+                if (index > 0) {
+                    var kind = index === 1 ? 'start' : 'middle';
+                    var orient = prevMove ? 'start' : (e.t === 'M' ? 'end' : kind);
+                    pos.push({ kind: kind, x: origin[0], y: origin[1], angle: currentAngle(orient) });
+                }
+                if (e.t === 'C') {
+                    inPts = [pts[1].slice(), pts[2].slice()];
+                    origin = pts[2].slice();
+                } else if (e.t === 'Z') {
+                    inPts = [origin.slice(), [0, 0]];
+                    origin = subStart.slice();
+                    subStart = [0, 0];
+                } else {
+                    if (e.t === 'M') { subStart = pts[0].slice(); }
+                    inPts = [origin.slice(), pts[0].slice()];
+                    origin = pts[0].slice();
+                }
+                prevMove = (e.t === 'M');
+                index++;
+            }
+            pos.push({ kind: 'end', x: origin[0], y: origin[1], angle: currentAngle('end') });
+            return pos;
+        }
+
+        // RenderSVGShape::strokeWidth()：百分比按 viewport 的**对角线**/√2 解析
+        // （SVGLengthMode::Other），其余 parseFloat；NaN → 0。
+        function markerStrokeWidth(el, cs) {
+            var s = String((cs && cs.strokeWidth) === undefined ? '' : (cs && cs.strokeWidth)).trim();
+            var m = /^(-?[\d.]+(?:e[-+]?\d+)?)%$/.exec(s);
+            if (m) {
+                var vp = resourceViewportSize(el);
+                return parseFloat(m[1]) / 100 * Math.sqrt(vp.w * vp.w + vp.h * vp.h) / Math.sqrt(2);
+            }
+            var n = parseFloat(s);
+            return isFinite(n) ? n : 0;
+        }
+
+        // computeMarkerTransform：T(origin)·R(angle)·[S(sw)]·T(-supplemental(ref))，
+        // 再 markerTransform.mapRect(supplemental.mapRect(内容盒))。
+        // 两次 mapRect 各自轴对齐，合成一个矩阵会给出更紧的盒子，不能合。
+        function markerOneBox(marker, p, sw, depth) {
+            var content = markerContentBox(marker, depth);
+            if (!content) { return null; }
+            var sup = markerSupplemental(marker);
+            var vp = resourceViewportSize(marker);
+            var ref = [markerLength(marker, 'refX', vp.w, 0), markerLength(marker, 'refY', vp.h, 0)];
+            var mrx = sup.a * ref[0] + sup.c * ref[1] + sup.e;
+            var mry = sup.b * ref[0] + sup.d * ref[1] + sup.f;
+            var ang = markerOrientAngle(marker);
+            if (ang === null) { ang = p.angle; }
+            var ra = ang * Math.PI / 180;
+            var cosA = Math.cos(ra), sinA = Math.sin(ra);
+            var k = markerUnitsOf(marker) === 'strokeWidth' ? sw : 1;
+            var m = multiplyMatrix({ a: 1, b: 0, c: 0, d: 1, e: p.x, f: p.y },
+                multiplyMatrix({ a: cosA * k, b: sinA * k, c: -sinA * k, d: cosA * k, e: 0, f: 0 },
+                    { a: 1, b: 0, c: 0, d: 1, e: -mrx, f: -mry }));
+            var box = mapRect(sup, content.x, content.y, content.w, content.h);
+            return mapRect(m, box.x, box.y, box.w, box.h);
+        }
+
+        // path/line/polyline/polygon 的 marker 包围盒（未映射到父坐标）。
+        // depth 防自引用 marker 无限递归（WebKit 用 SVGVisitedRendererTracking）。
+        function markerBox(el, depth) {
+            if ((depth || 0) > 4) { return null; }
+            var tag = String(el.localName || '');
+            if (!/^(line|polyline|polygon|path)$/.test(tag)) { return null; }
+            var cs = cssOf(el);
+            if (!cs) { return null; }
+            var ms = markerRef(el, cs.markerStart);
+            var mm = markerRef(el, cs.markerMid);
+            var me = markerRef(el, cs.markerEnd);
+            if (!ms && !mm && !me) { return null; }
+            var els = pathStream(tag, el);
+            if (!els || !els.length) { return null; }
+            var sw = markerStrokeWidth(el, cs);
+            var reverseStart = false;
+            if (ms) {
+                try { reverseStart = String(ms.getAttribute('orient') || '') === 'auto-start-reverse'; }
+                catch (eR) { reverseStart = false; }
+            }
+            var pos = markerPositions(els, reverseStart);
+            var acc = null;
+            for (var i = 0; i < pos.length; i++) {
+                var p = pos[i];
+                var marker = p.kind === 'start' ? ms : (p.kind === 'middle' ? mm : me);
+                if (!marker) { continue; }
+                acc = uniteFloat(acc, markerOneBox(marker, p, sw, depth));
+            }
+            return acc;
+        }
+
         function referencedElement(el) {
             var href = '';
             try {
@@ -6682,9 +7273,11 @@ function __svgBuildSurface(mask) {
         }
 
         // 路径真实 stroking 的包围盒（仅直线段精确）。返回 null 表示这一段算不了，
-        // 调用方退回均匀 ±sw/2。曲线（C/S/Q/T/A）一律返回 null —— 实测（b330
-        // k26~k37）曲线路径的外扩量恰好就是 sw/2、与曲线形状无关，均匀口径已是
-        // 精确解；用折线近似反而偏 2~7px（b326 a4/a5/a11）。
+        // 调用方退回均匀 ±sw/2。曲线（C/S/Q/T/A）一律返回 null：实测（b403）
+        // sw>0 时曲线的外扩量随 stroke-width 非单调（sw=4/8/20 的 y0 分别是
+        // 17.544/15.088/17.500），是 CoreGraphics 内部 stroker 的产物 —— 既不是
+        // 均匀 ±sw/2，也不是真正偏移曲线或折线近似的包围盒，无法建模。
+        // sw=0 那一半由 inflateFor 的 pathFastBox 精确处理（控制点凸包）。
         function strokeOutlineRect(tag, el, r, cs) {
             var subs = null;
             if (tag === 'line') {
