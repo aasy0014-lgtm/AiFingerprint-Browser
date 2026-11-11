@@ -8114,6 +8114,980 @@ var __ffWrap = (function () {
 """
 
 
+# ------------------------------------------------------------------ CSSStyleProperties 族
+# Safari 26 把 CSS 属性访问器从 CSSStyleDeclaration 拆到三个派生接口
+# （CSSStyleProperties / CSSFontFaceDescriptors / CSSPageDescriptors）。接口壳
+# 由 _IOS_ADD_SPEC.interfaces 建（原型链 / toStringTag / Illegal constructor
+# 已齐），_CSP_SRC 补成员表并把实例原型重指过去。名字与顺序为 Playwright
+# WebKit 26.5 实测（/tmp/f280_wk.json、/tmp/f861_wk.json）：P 1459 名（含
+# constructor）、D 11 名、F 20 名、G 11 名。仅 iOS 26+（壳存在时）生效。
+_CSP_P_NAMES = ["cssFloat","ApplePayButtonStyle","ApplePayButtonType","EpubCaptionSide","EpubHyphens","EpubTextCombine","EpubTextEmphasis","EpubTextEmphasisColor","EpubTextEmphasisStyle","EpubTextOrientation","EpubTextTransform","EpubWordBreak","EpubWritingMode","WebkitAlignContent","WebkitAlignItems","WebkitAlignSelf","WebkitAnimation","WebkitAnimationDelay","WebkitAnimationDirection","WebkitAnimationDuration","WebkitAnimationFillMode","WebkitAnimationIterationCount","WebkitAnimationName","WebkitAnimationPlayState","WebkitAnimationTimingFunction","WebkitAppearance","WebkitBackdropFilter","WebkitBackfaceVisibility","WebkitBackgroundClip","WebkitBackgroundOrigin","WebkitBackgroundSize","WebkitBorderAfter","WebkitBorderAfterColor","WebkitBorderAfterStyle","WebkitBorderAfterWidth","WebkitBorderBefore","WebkitBorderBeforeColor","WebkitBorderBeforeStyle","WebkitBorderBeforeWidth","WebkitBorderBottomLeftRadius","WebkitBorderBottomRightRadius","WebkitBorderEnd","WebkitBorderEndColor","WebkitBorderEndStyle","WebkitBorderEndWidth","WebkitBorderHorizontalSpacing","WebkitBorderImage","WebkitBorderRadius","WebkitBorderStart","WebkitBorderStartColor","WebkitBorderStartStyle","WebkitBorderStartWidth","WebkitBorderTopLeftRadius","WebkitBorderTopRightRadius","WebkitBorderVerticalSpacing","WebkitBoxAlign","WebkitBoxDecorationBreak","WebkitBoxDirection","WebkitBoxFlex","WebkitBoxFlexGroup","WebkitBoxLines","WebkitBoxOrdinalGroup","WebkitBoxOrient","WebkitBoxPack","WebkitBoxReflect","WebkitBoxShadow","WebkitBoxSizing","WebkitClipPath","WebkitColumnAxis","WebkitColumnBreakAfter","WebkitColumnBreakBefore","WebkitColumnBreakInside","WebkitColumnCount","WebkitColumnFill","WebkitColumnGap","WebkitColumnProgression","WebkitColumnRule","WebkitColumnRuleColor","WebkitColumnRuleStyle","WebkitColumnRuleWidth","WebkitColumnSpan","WebkitColumnWidth","WebkitColumns","WebkitCursorVisibility","WebkitFilter","WebkitFlex","WebkitFlexBasis","WebkitFlexDirection","WebkitFlexFlow","WebkitFlexGrow","WebkitFlexShrink","WebkitFlexWrap","WebkitFontKerning","WebkitFontSmoothing","WebkitHyphenateCharacter","WebkitHyphenateLimitAfter","WebkitHyphenateLimitBefore","WebkitHyphenateLimitLines","WebkitHyphens","WebkitInitialLetter","WebkitJustifyContent","WebkitJustifyItems","WebkitLineAlign","WebkitLineBoxContain","WebkitLineBreak","WebkitLineClamp","WebkitLineGrid","WebkitLineSnap","WebkitLocale","WebkitLogicalHeight","WebkitLogicalWidth","WebkitMarginAfter","WebkitMarginBefore","WebkitMarginEnd","WebkitMarginStart","WebkitMask","WebkitMaskBoxImage","WebkitMaskBoxImageOutset","WebkitMaskBoxImageRepeat","WebkitMaskBoxImageSlice","WebkitMaskBoxImageSource","WebkitMaskBoxImageWidth","WebkitMaskClip","WebkitMaskComposite","WebkitMaskImage","WebkitMaskOrigin","WebkitMaskPosition","WebkitMaskPositionX","WebkitMaskPositionY","WebkitMaskRepeat","WebkitMaskSize","WebkitMaskSourceType","WebkitMaxLogicalHeight","WebkitMaxLogicalWidth","WebkitMinLogicalHeight","WebkitMinLogicalWidth","WebkitNbspMode","WebkitOpacity","WebkitOrder","WebkitOverflowScrolling","WebkitPaddingAfter","WebkitPaddingBefore","WebkitPaddingEnd","WebkitPaddingStart","WebkitPerspective","WebkitPerspectiveOrigin","WebkitPerspectiveOriginX","WebkitPerspectiveOriginY","WebkitPrintColorAdjust","WebkitRtlOrdering","WebkitRubyPosition","WebkitShapeImageThreshold","WebkitShapeMargin","WebkitShapeOutside","WebkitTapHighlightColor","WebkitTextCombine","WebkitTextDecoration","WebkitTextDecorationColor","WebkitTextDecorationLine","WebkitTextDecorationSkip","WebkitTextDecorationStyle","WebkitTextDecorationsInEffect","WebkitTextEmphasis","WebkitTextEmphasisColor","WebkitTextEmphasisPosition","WebkitTextEmphasisStyle","WebkitTextFillColor","WebkitTextOrientation","WebkitTextSecurity","WebkitTextStroke","WebkitTextStrokeColor","WebkitTextStrokeWidth","WebkitTextUnderlinePosition","WebkitTextZoom","WebkitTouchCallout","WebkitTransform","WebkitTransformOrigin","WebkitTransformOriginX","WebkitTransformOriginY","WebkitTransformOriginZ","WebkitTransformStyle","WebkitTransition","WebkitTransitionDelay","WebkitTransitionDuration","WebkitTransitionProperty","WebkitTransitionTimingFunction","WebkitUserDrag","WebkitUserModify","WebkitUserSelect","WebkitWritingMode","accentColor","alignContent","alignItems","alignSelf","alignmentBaseline","all","anchorName","anchorScope","animation","animationComposition","animationDelay","animationDirection","animationDuration","animationFillMode","animationIterationCount","animationName","animationPlayState","animationRange","animationRangeEnd","animationRangeStart","animationTimeline","animationTimingFunction","appearance","aspectRatio","backdropFilter","backfaceVisibility","background","backgroundAttachment","backgroundBlendMode","backgroundClip","backgroundColor","backgroundImage","backgroundOrigin","backgroundPosition","backgroundPositionX","backgroundPositionY","backgroundRepeat","backgroundSize","baselineShift","blockSize","border","borderBlock","borderBlockColor","borderBlockEnd","borderBlockEndColor","borderBlockEndStyle","borderBlockEndWidth","borderBlockStart","borderBlockStartColor","borderBlockStartStyle","borderBlockStartWidth","borderBlockStyle","borderBlockWidth","borderBottom","borderBottomColor","borderBottomLeftRadius","borderBottomRightRadius","borderBottomStyle","borderBottomWidth","borderCollapse","borderColor","borderEndEndRadius","borderEndStartRadius","borderImage","borderImageOutset","borderImageRepeat","borderImageSlice","borderImageSource","borderImageWidth","borderInline","borderInlineColor","borderInlineEnd","borderInlineEndColor","borderInlineEndStyle","borderInlineEndWidth","borderInlineStart","borderInlineStartColor","borderInlineStartStyle","borderInlineStartWidth","borderInlineStyle","borderInlineWidth","borderLeft","borderLeftColor","borderLeftStyle","borderLeftWidth","borderRadius","borderRight","borderRightColor","borderRightStyle","borderRightWidth","borderSpacing","borderStartEndRadius","borderStartStartRadius","borderStyle","borderTop","borderTopColor","borderTopLeftRadius","borderTopRightRadius","borderTopStyle","borderTopWidth","borderWidth","bottom","boxShadow","boxSizing","breakAfter","breakBefore","breakInside","bufferedRendering","captionSide","caretColor","clear","clip","clipPath","clipRule","color","colorAdjust","colorInterpolation","colorInterpolationFilters","colorScheme","columnCount","columnFill","columnGap","columnRule","columnRuleColor","columnRuleStyle","columnRuleWidth","columnSpan","columnWidth","columns","contain","containIntrinsicBlockSize","containIntrinsicHeight","containIntrinsicInlineSize","containIntrinsicSize","containIntrinsicWidth","container","containerName","containerType","content","contentVisibility","counterIncrement","counterReset","counterSet","cursor","cx","cy","direction","display","dominantBaseline","dynamicRangeLimit","emptyCells","fieldSizing","fill","fillOpacity","fillRule","filter","flex","flexBasis","flexDirection","flexFlow","flexGrow","flexShrink","flexWrap","float","floodColor","floodOpacity","flowTolerance","font","fontFamily","fontFeatureSettings","fontKerning","fontOpticalSizing","fontPalette","fontSize","fontSizeAdjust","fontStretch","fontStyle","fontSynthesis","fontSynthesisSmallCaps","fontSynthesisStyle","fontSynthesisWeight","fontVariant","fontVariantAlternates","fontVariantCaps","fontVariantEastAsian","fontVariantLigatures","fontVariantNumeric","fontVariantPosition","fontVariationSettings","fontWeight","fontWidth","gap","glyphOrientationVertical","grid","gridArea","gridAutoColumns","gridAutoFlow","gridAutoRows","gridColumn","gridColumnEnd","gridColumnGap","gridColumnStart","gridGap","gridRow","gridRowEnd","gridRowGap","gridRowStart","gridTemplate","gridTemplateAreas","gridTemplateColumns","gridTemplateRows","hangingPunctuation","height","hyphenateCharacter","hyphens","imageOrientation","imageRendering","inlineSize","inset","insetBlock","insetBlockEnd","insetBlockStart","insetInline","insetInlineEnd","insetInlineStart","isolation","justifyContent","justifyItems","justifySelf","left","letterSpacing","lightingColor","lineBreak","lineHeight","listStyle","listStyleImage","listStylePosition","listStyleType","margin","marginBlock","marginBlockEnd","marginBlockStart","marginBottom","marginInline","marginInlineEnd","marginInlineStart","marginLeft","marginRight","marginTop","marginTrim","marker","markerEnd","markerMid","markerStart","mask","maskBorder","maskBorderOutset","maskBorderRepeat","maskBorderSlice","maskBorderSource","maskBorderWidth","maskClip","maskComposite","maskImage","maskMode","maskOrigin","maskPosition","maskRepeat","maskSize","maskType","mathDepth","mathShift","mathStyle","maxBlockSize","maxHeight","maxInlineSize","maxWidth","minBlockSize","minHeight","minInlineSize","minWidth","mixBlendMode","objectFit","objectPosition","offset","offsetAnchor","offsetDistance","offsetPath","offsetPosition","offsetRotate","opacity","order","orphans","outline","outlineColor","outlineOffset","outlineStyle","outlineWidth","overflow","overflowAnchor","overflowBlock","overflowInline","overflowWrap","overflowX","overflowY","overscrollBehavior","overscrollBehaviorBlock","overscrollBehaviorInline","overscrollBehaviorX","overscrollBehaviorY","padding","paddingBlock","paddingBlockEnd","paddingBlockStart","paddingBottom","paddingInline","paddingInlineEnd","paddingInlineStart","paddingLeft","paddingRight","paddingTop","page","pageBreakAfter","pageBreakBefore","pageBreakInside","paintOrder","perspective","perspectiveOrigin","perspectiveOriginX","perspectiveOriginY","placeContent","placeItems","placeSelf","pointerEvents","position","positionAnchor","positionArea","positionTry","positionTryFallbacks","positionTryOrder","positionVisibility","printColorAdjust","quotes","r","resize","right","rotate","rowGap","rubyAlign","rubyOverhang","rubyPosition","rx","ry","scale","scrollBehavior","scrollMargin","scrollMarginBlock","scrollMarginBlockEnd","scrollMarginBlockStart","scrollMarginBottom","scrollMarginInline","scrollMarginInlineEnd","scrollMarginInlineStart","scrollMarginLeft","scrollMarginRight","scrollMarginTop","scrollPadding","scrollPaddingBlock","scrollPaddingBlockEnd","scrollPaddingBlockStart","scrollPaddingBottom","scrollPaddingInline","scrollPaddingInlineEnd","scrollPaddingInlineStart","scrollPaddingLeft","scrollPaddingRight","scrollPaddingTop","scrollSnapAlign","scrollSnapMargin","scrollSnapMarginBottom","scrollSnapMarginLeft","scrollSnapMarginRight","scrollSnapMarginTop","scrollSnapStop","scrollSnapType","scrollTimeline","scrollTimelineAxis","scrollTimelineName","scrollbarColor","scrollbarGutter","scrollbarWidth","shapeImageThreshold","shapeMargin","shapeOutside","shapeRendering","speakAs","stopColor","stopOpacity","stroke","strokeColor","strokeDasharray","strokeDashoffset","strokeLinecap","strokeLinejoin","strokeMiterlimit","strokeOpacity","strokeWidth","supportedColorSchemes","tabSize","tableLayout","textAlign","textAlignLast","textAnchor","textAutospace","textBox","textBoxEdge","textBoxTrim","textCombineUpright","textDecoration","textDecorationColor","textDecorationLine","textDecorationSkip","textDecorationSkipInk","textDecorationStyle","textDecorationThickness","textEmphasis","textEmphasisColor","textEmphasisPosition","textEmphasisStyle","textIndent","textOrientation","textOverflow","textRendering","textShadow","textTransform","textUnderlineOffset","textUnderlinePosition","textWrap","textWrapMode","textWrapStyle","timelineScope","top","touchAction","transform","transformBox","transformOrigin","transformOriginX","transformOriginY","transformOriginZ","transformStyle","transition","transitionBehavior","transitionDelay","transitionDuration","transitionProperty","transitionTimingFunction","translate","unicodeBidi","vectorEffect","verticalAlign","viewTimeline","viewTimelineAxis","viewTimelineInset","viewTimelineName","viewTransitionClass","viewTransitionName","visibility","whiteSpace","whiteSpaceCollapse","widows","width","willChange","wordBreak","wordSpacing","wordWrap","writingMode","x","y","zIndex","zoom","webkitAlignContent","webkitAlignItems","webkitAlignSelf","webkitAnimation","webkitAnimationDelay","webkitAnimationDirection","webkitAnimationDuration","webkitAnimationFillMode","webkitAnimationIterationCount","webkitAnimationName","webkitAnimationPlayState","webkitAnimationTimingFunction","webkitAppearance","webkitBackdropFilter","webkitBackfaceVisibility","webkitBackgroundClip","webkitBackgroundOrigin","webkitBackgroundSize","webkitBorderAfter","webkitBorderAfterColor","webkitBorderAfterStyle","webkitBorderAfterWidth","webkitBorderBefore","webkitBorderBeforeColor","webkitBorderBeforeStyle","webkitBorderBeforeWidth","webkitBorderBottomLeftRadius","webkitBorderBottomRightRadius","webkitBorderEnd","webkitBorderEndColor","webkitBorderEndStyle","webkitBorderEndWidth","webkitBorderHorizontalSpacing","webkitBorderImage","webkitBorderRadius","webkitBorderStart","webkitBorderStartColor","webkitBorderStartStyle","webkitBorderStartWidth","webkitBorderTopLeftRadius","webkitBorderTopRightRadius","webkitBorderVerticalSpacing","webkitBoxAlign","webkitBoxDecorationBreak","webkitBoxDirection","webkitBoxFlex","webkitBoxFlexGroup","webkitBoxLines","webkitBoxOrdinalGroup","webkitBoxOrient","webkitBoxPack","webkitBoxReflect","webkitBoxShadow","webkitBoxSizing","webkitClipPath","webkitColumnAxis","webkitColumnBreakAfter","webkitColumnBreakBefore","webkitColumnBreakInside","webkitColumnCount","webkitColumnFill","webkitColumnGap","webkitColumnProgression","webkitColumnRule","webkitColumnRuleColor","webkitColumnRuleStyle","webkitColumnRuleWidth","webkitColumnSpan","webkitColumnWidth","webkitColumns","webkitCursorVisibility","webkitFilter","webkitFlex","webkitFlexBasis","webkitFlexDirection","webkitFlexFlow","webkitFlexGrow","webkitFlexShrink","webkitFlexWrap","webkitFontKerning","webkitFontSmoothing","webkitHyphenateCharacter","webkitHyphenateLimitAfter","webkitHyphenateLimitBefore","webkitHyphenateLimitLines","webkitHyphens","webkitInitialLetter","webkitJustifyContent","webkitJustifyItems","webkitLineAlign","webkitLineBoxContain","webkitLineBreak","webkitLineClamp","webkitLineGrid","webkitLineSnap","webkitLocale","webkitLogicalHeight","webkitLogicalWidth","webkitMarginAfter","webkitMarginBefore","webkitMarginEnd","webkitMarginStart","webkitMask","webkitMaskBoxImage","webkitMaskBoxImageOutset","webkitMaskBoxImageRepeat","webkitMaskBoxImageSlice","webkitMaskBoxImageSource","webkitMaskBoxImageWidth","webkitMaskClip","webkitMaskComposite","webkitMaskImage","webkitMaskOrigin","webkitMaskPosition","webkitMaskPositionX","webkitMaskPositionY","webkitMaskRepeat","webkitMaskSize","webkitMaskSourceType","webkitMaxLogicalHeight","webkitMaxLogicalWidth","webkitMinLogicalHeight","webkitMinLogicalWidth","webkitNbspMode","webkitOpacity","webkitOrder","webkitOverflowScrolling","webkitPaddingAfter","webkitPaddingBefore","webkitPaddingEnd","webkitPaddingStart","webkitPerspective","webkitPerspectiveOrigin","webkitPerspectiveOriginX","webkitPerspectiveOriginY","webkitPrintColorAdjust","webkitRtlOrdering","webkitRubyPosition","webkitShapeImageThreshold","webkitShapeMargin","webkitShapeOutside","webkitTapHighlightColor","webkitTextCombine","webkitTextDecoration","webkitTextDecorationColor","webkitTextDecorationLine","webkitTextDecorationSkip","webkitTextDecorationStyle","webkitTextDecorationsInEffect","webkitTextEmphasis","webkitTextEmphasisColor","webkitTextEmphasisPosition","webkitTextEmphasisStyle","webkitTextFillColor","webkitTextOrientation","webkitTextSecurity","webkitTextStroke","webkitTextStrokeColor","webkitTextStrokeWidth","webkitTextUnderlinePosition","webkitTextZoom","webkitTouchCallout","webkitTransform","webkitTransformOrigin","webkitTransformOriginX","webkitTransformOriginY","webkitTransformOriginZ","webkitTransformStyle","webkitTransition","webkitTransitionDelay","webkitTransitionDuration","webkitTransitionProperty","webkitTransitionTimingFunction","webkitUserDrag","webkitUserModify","webkitUserSelect","webkitWritingMode","-apple-pay-button-style","-apple-pay-button-type","-epub-caption-side","-epub-hyphens","-epub-text-combine","-epub-text-emphasis","-epub-text-emphasis-color","-epub-text-emphasis-style","-epub-text-orientation","-epub-text-transform","-epub-word-break","-epub-writing-mode","-webkit-align-content","-webkit-align-items","-webkit-align-self","-webkit-animation","-webkit-animation-delay","-webkit-animation-direction","-webkit-animation-duration","-webkit-animation-fill-mode","-webkit-animation-iteration-count","-webkit-animation-name","-webkit-animation-play-state","-webkit-animation-timing-function","-webkit-appearance","-webkit-backdrop-filter","-webkit-backface-visibility","-webkit-background-clip","-webkit-background-origin","-webkit-background-size","-webkit-border-after","-webkit-border-after-color","-webkit-border-after-style","-webkit-border-after-width","-webkit-border-before","-webkit-border-before-color","-webkit-border-before-style","-webkit-border-before-width","-webkit-border-bottom-left-radius","-webkit-border-bottom-right-radius","-webkit-border-end","-webkit-border-end-color","-webkit-border-end-style","-webkit-border-end-width","-webkit-border-horizontal-spacing","-webkit-border-image","-webkit-border-radius","-webkit-border-start","-webkit-border-start-color","-webkit-border-start-style","-webkit-border-start-width","-webkit-border-top-left-radius","-webkit-border-top-right-radius","-webkit-border-vertical-spacing","-webkit-box-align","-webkit-box-decoration-break","-webkit-box-direction","-webkit-box-flex","-webkit-box-flex-group","-webkit-box-lines","-webkit-box-ordinal-group","-webkit-box-orient","-webkit-box-pack","-webkit-box-reflect","-webkit-box-shadow","-webkit-box-sizing","-webkit-clip-path","-webkit-column-axis","-webkit-column-break-after","-webkit-column-break-before","-webkit-column-break-inside","-webkit-column-count","-webkit-column-fill","-webkit-column-gap","-webkit-column-progression","-webkit-column-rule","-webkit-column-rule-color","-webkit-column-rule-style","-webkit-column-rule-width","-webkit-column-span","-webkit-column-width","-webkit-columns","-webkit-cursor-visibility","-webkit-filter","-webkit-flex","-webkit-flex-basis","-webkit-flex-direction","-webkit-flex-flow","-webkit-flex-grow","-webkit-flex-shrink","-webkit-flex-wrap","-webkit-font-kerning","-webkit-font-smoothing","-webkit-hyphenate-character","-webkit-hyphenate-limit-after","-webkit-hyphenate-limit-before","-webkit-hyphenate-limit-lines","-webkit-hyphens","-webkit-initial-letter","-webkit-justify-content","-webkit-justify-items","-webkit-line-align","-webkit-line-box-contain","-webkit-line-break","-webkit-line-clamp","-webkit-line-grid","-webkit-line-snap","-webkit-locale","-webkit-logical-height","-webkit-logical-width","-webkit-margin-after","-webkit-margin-before","-webkit-margin-end","-webkit-margin-start","-webkit-mask","-webkit-mask-box-image","-webkit-mask-box-image-outset","-webkit-mask-box-image-repeat","-webkit-mask-box-image-slice","-webkit-mask-box-image-source","-webkit-mask-box-image-width","-webkit-mask-clip","-webkit-mask-composite","-webkit-mask-image","-webkit-mask-origin","-webkit-mask-position","-webkit-mask-position-x","-webkit-mask-position-y","-webkit-mask-repeat","-webkit-mask-size","-webkit-mask-source-type","-webkit-max-logical-height","-webkit-max-logical-width","-webkit-min-logical-height","-webkit-min-logical-width","-webkit-nbsp-mode","-webkit-opacity","-webkit-order","-webkit-overflow-scrolling","-webkit-padding-after","-webkit-padding-before","-webkit-padding-end","-webkit-padding-start","-webkit-perspective","-webkit-perspective-origin","-webkit-perspective-origin-x","-webkit-perspective-origin-y","-webkit-print-color-adjust","-webkit-rtl-ordering","-webkit-ruby-position","-webkit-shape-image-threshold","-webkit-shape-margin","-webkit-shape-outside","-webkit-tap-highlight-color","-webkit-text-combine","-webkit-text-decoration","-webkit-text-decoration-color","-webkit-text-decoration-line","-webkit-text-decoration-skip","-webkit-text-decoration-style","-webkit-text-decorations-in-effect","-webkit-text-emphasis","-webkit-text-emphasis-color","-webkit-text-emphasis-position","-webkit-text-emphasis-style","-webkit-text-fill-color","-webkit-text-orientation","-webkit-text-security","-webkit-text-stroke","-webkit-text-stroke-color","-webkit-text-stroke-width","-webkit-text-underline-position","-webkit-text-zoom","-webkit-touch-callout","-webkit-transform","-webkit-transform-origin","-webkit-transform-origin-x","-webkit-transform-origin-y","-webkit-transform-origin-z","-webkit-transform-style","-webkit-transition","-webkit-transition-delay","-webkit-transition-duration","-webkit-transition-property","-webkit-transition-timing-function","-webkit-user-drag","-webkit-user-modify","-webkit-user-select","-webkit-writing-mode","accent-color","align-content","align-items","align-self","alignment-baseline","anchor-name","anchor-scope","animation-composition","animation-delay","animation-direction","animation-duration","animation-fill-mode","animation-iteration-count","animation-name","animation-play-state","animation-range","animation-range-end","animation-range-start","animation-timeline","animation-timing-function","aspect-ratio","backdrop-filter","backface-visibility","background-attachment","background-blend-mode","background-clip","background-color","background-image","background-origin","background-position","background-position-x","background-position-y","background-repeat","background-size","baseline-shift","block-size","border-block","border-block-color","border-block-end","border-block-end-color","border-block-end-style","border-block-end-width","border-block-start","border-block-start-color","border-block-start-style","border-block-start-width","border-block-style","border-block-width","border-bottom","border-bottom-color","border-bottom-left-radius","border-bottom-right-radius","border-bottom-style","border-bottom-width","border-collapse","border-color","border-end-end-radius","border-end-start-radius","border-image","border-image-outset","border-image-repeat","border-image-slice","border-image-source","border-image-width","border-inline","border-inline-color","border-inline-end","border-inline-end-color","border-inline-end-style","border-inline-end-width","border-inline-start","border-inline-start-color","border-inline-start-style","border-inline-start-width","border-inline-style","border-inline-width","border-left","border-left-color","border-left-style","border-left-width","border-radius","border-right","border-right-color","border-right-style","border-right-width","border-spacing","border-start-end-radius","border-start-start-radius","border-style","border-top","border-top-color","border-top-left-radius","border-top-right-radius","border-top-style","border-top-width","border-width","box-shadow","box-sizing","break-after","break-before","break-inside","buffered-rendering","caption-side","caret-color","clip-path","clip-rule","color-adjust","color-interpolation","color-interpolation-filters","color-scheme","column-count","column-fill","column-gap","column-rule","column-rule-color","column-rule-style","column-rule-width","column-span","column-width","contain-intrinsic-block-size","contain-intrinsic-height","contain-intrinsic-inline-size","contain-intrinsic-size","contain-intrinsic-width","container-name","container-type","content-visibility","counter-increment","counter-reset","counter-set","dominant-baseline","dynamic-range-limit","empty-cells","field-sizing","fill-opacity","fill-rule","flex-basis","flex-direction","flex-flow","flex-grow","flex-shrink","flex-wrap","flood-color","flood-opacity","flow-tolerance","font-family","font-feature-settings","font-kerning","font-optical-sizing","font-palette","font-size","font-size-adjust","font-stretch","font-style","font-synthesis","font-synthesis-small-caps","font-synthesis-style","font-synthesis-weight","font-variant","font-variant-alternates","font-variant-caps","font-variant-east-asian","font-variant-ligatures","font-variant-numeric","font-variant-position","font-variation-settings","font-weight","font-width","glyph-orientation-vertical","grid-area","grid-auto-columns","grid-auto-flow","grid-auto-rows","grid-column","grid-column-end","grid-column-gap","grid-column-start","grid-gap","grid-row","grid-row-end","grid-row-gap","grid-row-start","grid-template","grid-template-areas","grid-template-columns","grid-template-rows","hanging-punctuation","hyphenate-character","image-orientation","image-rendering","inline-size","inset-block","inset-block-end","inset-block-start","inset-inline","inset-inline-end","inset-inline-start","justify-content","justify-items","justify-self","letter-spacing","lighting-color","line-break","line-height","list-style","list-style-image","list-style-position","list-style-type","margin-block","margin-block-end","margin-block-start","margin-bottom","margin-inline","margin-inline-end","margin-inline-start","margin-left","margin-right","margin-top","margin-trim","marker-end","marker-mid","marker-start","mask-border","mask-border-outset","mask-border-repeat","mask-border-slice","mask-border-source","mask-border-width","mask-clip","mask-composite","mask-image","mask-mode","mask-origin","mask-position","mask-repeat","mask-size","mask-type","math-depth","math-shift","math-style","max-block-size","max-height","max-inline-size","max-width","min-block-size","min-height","min-inline-size","min-width","mix-blend-mode","object-fit","object-position","offset-anchor","offset-distance","offset-path","offset-position","offset-rotate","outline-color","outline-offset","outline-style","outline-width","overflow-anchor","overflow-block","overflow-inline","overflow-wrap","overflow-x","overflow-y","overscroll-behavior","overscroll-behavior-block","overscroll-behavior-inline","overscroll-behavior-x","overscroll-behavior-y","padding-block","padding-block-end","padding-block-start","padding-bottom","padding-inline","padding-inline-end","padding-inline-start","padding-left","padding-right","padding-top","page-break-after","page-break-before","page-break-inside","paint-order","perspective-origin","perspective-origin-x","perspective-origin-y","place-content","place-items","place-self","pointer-events","position-anchor","position-area","position-try","position-try-fallbacks","position-try-order","position-visibility","print-color-adjust","row-gap","ruby-align","ruby-overhang","ruby-position","scroll-behavior","scroll-margin","scroll-margin-block","scroll-margin-block-end","scroll-margin-block-start","scroll-margin-bottom","scroll-margin-inline","scroll-margin-inline-end","scroll-margin-inline-start","scroll-margin-left","scroll-margin-right","scroll-margin-top","scroll-padding","scroll-padding-block","scroll-padding-block-end","scroll-padding-block-start","scroll-padding-bottom","scroll-padding-inline","scroll-padding-inline-end","scroll-padding-inline-start","scroll-padding-left","scroll-padding-right","scroll-padding-top","scroll-snap-align","scroll-snap-margin","scroll-snap-margin-bottom","scroll-snap-margin-left","scroll-snap-margin-right","scroll-snap-margin-top","scroll-snap-stop","scroll-snap-type","scroll-timeline","scroll-timeline-axis","scroll-timeline-name","scrollbar-color","scrollbar-gutter","scrollbar-width","shape-image-threshold","shape-margin","shape-outside","shape-rendering","speak-as","stop-color","stop-opacity","stroke-color","stroke-dasharray","stroke-dashoffset","stroke-linecap","stroke-linejoin","stroke-miterlimit","stroke-opacity","stroke-width","supported-color-schemes","tab-size","table-layout","text-align","text-align-last","text-anchor","text-autospace","text-box","text-box-edge","text-box-trim","text-combine-upright","text-decoration","text-decoration-color","text-decoration-line","text-decoration-skip","text-decoration-skip-ink","text-decoration-style","text-decoration-thickness","text-emphasis","text-emphasis-color","text-emphasis-position","text-emphasis-style","text-indent","text-orientation","text-overflow","text-rendering","text-shadow","text-transform","text-underline-offset","text-underline-position","text-wrap","text-wrap-mode","text-wrap-style","timeline-scope","touch-action","transform-box","transform-origin","transform-origin-x","transform-origin-y","transform-origin-z","transform-style","transition-behavior","transition-delay","transition-duration","transition-property","transition-timing-function","unicode-bidi","vector-effect","vertical-align","view-timeline","view-timeline-axis","view-timeline-inset","view-timeline-name","view-transition-class","view-transition-name","white-space","white-space-collapse","will-change","word-break","word-spacing","word-wrap","writing-mode","z-index","epubCaptionSide","epubHyphens","epubTextCombine","epubTextEmphasis","epubTextEmphasisColor","epubTextEmphasisStyle","epubTextOrientation","epubTextTransform","epubWordBreak","epubWritingMode"]
+_CSP_F_NAMES = ["src","fontFamily","font-family","fontStyle","font-style","fontWeight","font-weight","fontStretch","font-stretch","fontWidth","font-width","sizeAdjust","size-adjust","unicodeRange","unicode-range","fontFeatureSettings","font-feature-settings","fontDisplay","font-display"]
+_CSP_G_NAMES = ["margin","marginTop","marginRight","marginBottom","marginLeft","margin-top","margin-right","margin-bottom","margin-left","size"]
+
+_CSP_SRC = r"""
+// ---- F-223（§83 遗留第一条）：CSSStyleProperties 族成员表 + 原型重指 ----
+// 接口壳已由 _IOS_ADD_SPEC.interfaces 建好（链 P/F/G → CSSStyleDeclaration、
+// toStringTag、Illegal constructor 均与真机一致）。这里只做三件事：
+//  ① 按 WebKit 26.5 实测序补 P 1458 / F 19 / G 10 个属性访问器（constructor
+//     已在壳里居首），访问器统一委托 getPropertyValue/setProperty，故 F-162/
+//     F-163/F-166 的值域归一与私有存储自动同源；
+//  ② 把 CSSStyleDeclaration.prototype 收到真机的 11 名并重排（constructor
+//     居首）——驼峰/别名访问器全部迁到 P，D 只留声明 API；
+//  ③ el.style / getComputedStyle / 各规则 style 的实例原型重指到 P/F/G；
+//  ④ 补回被②删掉的 §13 iOS 专有别名、按真机序重排 D 的两个符号、
+//     定长 getPropertyCSSValue、CSSOM 六个方法的零参 TypeError。
+// 边界：Blink 的具名属性拦截器在实例上虚报 ~738 个 own 名（真机实例只有
+// 索引 own 名），属 C++ 拦截器层，JS 不可泯平，登记残留（需 Proxy 包实例，
+// 会动摇 F-98/F-184 的 WeakMap 同一性，本轮不做）。
+(function () {
+    if (!D.ios || typeof window.CSSStyleProperties !== 'function') { return; }
+    try {
+        var P = window.CSSStyleProperties.prototype;
+        var F = window.CSSFontFaceDescriptors.prototype;
+        var G = window.CSSPageDescriptors.prototype;
+        var Dp = window.CSSStyleDeclaration.prototype;
+        var c2k = function (s) {
+            return s.replace(/[A-Z]/g, function (c) { return '-' + c.toLowerCase(); });
+        };
+        var kebab = function (n) {
+            if (n === 'cssFloat' || n === 'float') { return 'float'; }
+            if (n.indexOf('-') !== -1) { return n; }
+            var pre = [['Webkit', '-webkit-'], ['webkit', '-webkit-'],
+                       ['Epub', '-epub-'], ['epub', '-epub-'],
+                       ['ApplePay', '-apple-pay-']];
+            for (var i = 0; i < pre.length; i++) {
+                if (n.indexOf(pre[i][0]) === 0) {
+                    var rest = n.slice(pre[i][0].length);
+                    return pre[i][1] + c2k(rest.charAt(0).toLowerCase() + rest.slice(1));
+                }
+            }
+            return c2k(n);
+        };
+        var acc = function (proto, name, key) {
+            Object.defineProperty(proto, name, {
+                enumerable: true, configurable: true,
+                get: __maskNative(function () {
+                    return __descStr(this, key, this.getPropertyValue(key));
+                }, 'get ' + name),
+                set: __maskNative(function (v) { this.setProperty(key, v); }, 'set ' + name),
+            });
+        };
+        var fill = function (proto, names) {
+            for (var i = 0; i < names.length; i++) { acc(proto, names[i], kebab(names[i])); }
+        };
+        fill(P, __CSP_P_NAMES__);
+        fill(F, __CSP_F_NAMES__);
+        fill(G, __CSP_G_NAMES__);
+        // D 收到 11 名并按真机序重排。先抓描述符，删全部自有串名，再按序补回；
+        // Symbol.toStringTag 不动（Reflect.ownKeys 里符号恒在串名之后）。
+        var dOrder = ['constructor', 'cssText', 'cssRules', 'length', 'parentRule',
+                      'item', 'getPropertyValue', 'getPropertyPriority', 'setProperty',
+                      'removeProperty', 'getPropertyCSSValue'];
+        var dDesc = {};
+        for (var i = 0; i < dOrder.length; i++) {
+            dDesc[dOrder[i]] = Object.getOwnPropertyDescriptor(Dp, dOrder[i]);
+        }
+        var dOwn = Object.getOwnPropertyNames(Dp);
+        for (var i = 0; i < dOwn.length; i++) {
+            try { delete Dp[dOwn[i]]; } catch (e) {}
+        }
+        for (var i = 0; i < dOrder.length; i++) {
+            if (dDesc[dOrder[i]]) { Object.defineProperty(Dp, dOrder[i], dDesc[dOrder[i]]); }
+        }
+        // ---- ④a：D 的符号按真机序重排 ----
+        // 真机（/tmp/css146）：Object.getOwnPropertySymbols(D) 恒为
+        // [Symbol.iterator, Symbol.toStringTag]，且 iterator 是名为 values、
+        // length 0 的数据属性，返回 Array Iterator（/tmp/css152：类型
+        // [object Array Iterator]），与 `values` 方法不同源——'values' in D
+        // 为 false。上面的删名循环只删串名，两个符号原样留着（且序反），
+        // 这里整体重取重挂。
+        var dSymList = [Symbol.iterator, Symbol.toStringTag];
+        var dSymDesc = [];
+        for (var i = 0; i < dSymList.length; i++) {
+            dSymDesc.push(Object.getOwnPropertyDescriptor(Dp, dSymList[i]));
+            try { delete Dp[dSymList[i]]; } catch (e) {}
+        }
+        var dIter = __maskNative(function () {
+            return __f98Merged(this).slice()[Symbol.iterator]();
+        }, 'values');
+        Object.defineProperty(dIter, 'length', { value: 0, configurable: true });
+        Object.defineProperty(Dp, Symbol.iterator, {
+            value: dIter, writable: true, enumerable: false, configurable: true,
+        });
+        if (dSymDesc[1]) { Object.defineProperty(Dp, Symbol.toStringTag, dSymDesc[1]); }
+
+        // ---- ④b：CSSValue 族包装 ----
+        // 真机口径（/tmp/css136、css144、css145、css148、css152）：
+        //   · CSSValue 只有 cssText/cssValueType 两个访问器，实例无自有名；
+        //   · CSSPrimitiveValue 加 primitiveType 与 7 个方法，全部 length 0
+        //     （WebKit IDL 里每个参数都是 optional）；setXxxValue 恒抛
+        //     NoModificationAllowedError；
+        //   · CSSValueList 带自有可枚举索引、length 非自有、item 定长 1、
+        //     零参抛 Not enough arguments、item(undefined) 按 0 处理；
+        //   · 级联关键字（inherit/initial/unset/revert）是**裸 CSSValue**
+        //     （vt 0/4/5/6，非 CSSPrimitiveValue），revert-layer 落 vt 1；
+        //     --自定义属性是 vt 3 的 CSSValue。
+        var CV = window.CSSValue.prototype;
+        var PVp = window.CSSPrimitiveValue.prototype;
+        var VLp = window.CSSValueList.prototype;
+        var cvRec = new WeakMap();
+        // @font-face / @page 规则的声明对象（由 wrapStyle 登记，见 ④d）。
+        var __csDescFF = new WeakSet();
+        var __csDescPG = new WeakSet();
+        // 描述符字符串层（④c 定义；访问器与 getPropertyValue 都要用，先占位）。
+        var __descStr = function (d, k, v) { return v; };
+        var cvSet = function (proto, name, rec, ownIdx) {
+            var o = Object.create(proto);
+            if (ownIdx) {
+                for (var i = 0; i < rec.ch.length; i++) {
+                    Object.defineProperty(o, String(i), {
+                        value: rec.ch[i], writable: false,
+                        enumerable: true, configurable: true,
+                    });
+                }
+            }
+            cvRec.set(o, rec);
+            return o;
+        };
+        // 记录 → 实例：同一记录恒得同一对象（真机 m_cssomValueWrappers 按
+        // 内部 CSSValue* 做 WeakHashMap）。列表子项在建列表时一并包成实例，
+        // 否则 item(i) 只拿到裸记录。
+        var cvInst = new WeakMap();
+        var cvWrap = function (rec) {
+            if (!rec) { return null; }
+            var o = cvInst.get(rec);
+            if (o) { return o; }
+            var proto = rec.k === 'l' ? VLp : (rec.k === 'p' ? PVp : CV);
+            o = Object.create(proto);
+            cvInst.set(rec, o);
+            cvRec.set(o, rec);
+            if (rec.k === 'l') {
+                var arr = [];
+                for (var i = 0; i < rec.ch.length; i++) {
+                    var c = cvWrap(rec.ch[i]);
+                    arr.push(c);
+                    Object.defineProperty(o, String(i), {
+                        value: c, writable: false, enumerable: true,
+                        configurable: true,
+                    });
+                }
+                rec.inst = arr;
+            }
+            return o;
+        };
+        var cvAcc = function (proto, name, getter) {
+            Object.defineProperty(proto, name, {
+                enumerable: true, configurable: true,
+                get: __maskNative(getter, 'get ' + name),
+            });
+        };
+        cvAcc(CV, 'cssText', function () {
+            var r = cvRec.get(this); return r ? r.x : '';
+        });
+        Object.defineProperty(CV, 'cssText', Object.assign(
+            Object.getOwnPropertyDescriptor(CV, 'cssText'), {
+                set: __maskNative(function () {}, 'set cssText'),
+            }));
+        cvAcc(CV, 'cssValueType', function () {
+            var r = cvRec.get(this); return r ? r.t : 0;
+        });
+        cvAcc(PVp, 'primitiveType', function () {
+            var r = cvRec.get(this); return r && r.pt !== undefined ? r.pt : 0;
+        });
+        cvAcc(VLp, 'length', function () {
+            var r = cvRec.get(this); return r && r.ch ? r.ch.length : 0;
+        });        var vlSyms = [Symbol.iterator, Symbol.toStringTag];
+        var vlSymDesc = [];
+        for (var i = 0; i < vlSyms.length; i++) {
+            vlSymDesc.push(Object.getOwnPropertyDescriptor(VLp, vlSyms[i]));
+            try { delete VLp[vlSyms[i]]; } catch (e) {}
+        }
+        var vlIter = __maskNative(function () {
+            var r = cvRec.get(this);
+            return (r && r.inst ? r.inst.slice() : [])[Symbol.iterator]();
+        }, 'values');
+        Object.defineProperty(vlIter, 'length', { value: 0, configurable: true });
+        Object.defineProperty(VLp, Symbol.iterator, {
+            value: vlIter, writable: true, enumerable: false, configurable: true,
+        });
+        if (vlSymDesc[1]) {
+            Object.defineProperty(VLp, Symbol.toStringTag, vlSymDesc[1]);
+        }
+        // 单位表：pt（CSSPrimitiveValue 常量）与换算到规范单位的系数。
+        // 系数 0 表示 WebKit 的 conversionToCanonicalUnitsScaleFactor 无解
+        // （em/ex/百分比/视口单位），跨类换算时报 InvalidAccessError。
+        var cvUni = { px: [5, 1], cm: [6, 96 / 2.54], mm: [7, 96 / 25.4],
+                      'in': [8, 96], pt: [9, 96 / 72], pc: [10, 16],
+                      deg: [11, 1], rad: [12, 180 / Math.PI], grad: [13, 0.9],
+                      ms: [14, 0.001], s: [15, 1], hz: [16, 1], khz: [17, 1000],
+                      em: [3, 0], ex: [4, 0], '%': [2, 0] };
+        var cvCat = function (u) {
+            if (u === 'px' || u === 'cm' || u === 'mm' || u === 'in'
+                    || u === 'pt' || u === 'pc') { return 'L'; }
+            if (u === 'deg' || u === 'rad' || u === 'grad') { return 'A'; }
+            if (u === 's' || u === 'ms') { return 'T'; }
+            if (u === 'hz' || u === 'khz') { return 'F'; }
+            if (u === '%') { return 'P'; }
+            if (u === 'num') { return 'N'; }
+            return '';
+        };
+        var cvCanon = { L: 'px', A: 'deg', T: 's', F: 'hz', P: '%', N: 'num' };
+        var cvReq = [0, 'num', '%', 'em', 'ex', 'px', 'cm', 'mm', 'in', 'pt',
+                     'pc', 'deg', 'rad', 'grad', 'ms', 's', 'hz', 'khz'];
+        var cvInvalid = function () {
+            return new DOMException(
+                'The object does not support the operation or argument.',
+                'InvalidAccessError');
+        };
+        var cvNoMod = function () {
+            return new DOMException('The object can not be modified.',
+                                    'NoModificationAllowedError');
+        };
+        var cvFloat = function (rec, unitType) {
+            if (rec.u === undefined || rec.n === undefined) { throw cvInvalid(); }
+            if (unitType === 18) { return Math.fround(rec.n); }
+            var t = cvReq[unitType];
+            if (!t) { throw cvInvalid(); }
+            var u = rec.u;
+            if (u === t) { return Math.fround(rec.n); }
+            var sc = cvCat(u), tc = cvCat(t);
+            if (!sc || !tc) { throw cvInvalid(); }
+            if (sc !== tc && sc !== 'N' && tc !== 'N') { throw cvInvalid(); }
+            if (tc === 'N') {
+                if (sc === 'P') { throw cvInvalid(); }
+                t = cvCanon[sc];
+            }
+            if (u === 'num') {
+                if (tc === 'P') { throw cvInvalid(); }
+                u = cvCanon[tc];
+            }
+            if (u === t) { return Math.fround(rec.n); }
+            var sf = cvUni[u] && cvUni[u][1], tf = cvUni[t] && cvUni[t][1];
+            if (!sf || !tf) { throw cvInvalid(); }
+            return Math.fround(rec.n * sf / tf);
+        };
+        var cvMethod = function (proto, name, fn) {
+            var w = __maskNative(fn, name);
+            Object.defineProperty(w, 'length', { value: 0, configurable: true });
+            Object.defineProperty(proto, name, {
+                value: w, writable: true, enumerable: true, configurable: true,
+            });
+        };
+        cvMethod(PVp, 'setFloatValue', function () { throw cvNoMod(); });
+        cvMethod(PVp, 'setStringValue', function () { throw cvNoMod(); });
+        cvMethod(PVp, 'getFloatValue', function (u) {
+            return cvFloat(cvRec.get(this) || {}, Number(u) | 0);
+        });
+        cvMethod(PVp, 'getStringValue', function () {
+            var r = cvRec.get(this) || {};
+            if (r.s === undefined) { throw cvInvalid(); }
+            return r.s;
+        });
+        cvMethod(PVp, 'getCounterValue', function () {
+            var r = cvRec.get(this) || {};
+            if (!r.ctr) { throw cvInvalid(); }
+            return cvSetCtr(r.ctr);
+        });
+        cvMethod(PVp, 'getRectValue', function () { throw cvInvalid(); });
+        cvMethod(PVp, 'getRGBColorValue', function () {
+            var r = cvRec.get(this) || {};
+            if (!r.col) { throw cvInvalid(); }
+            return cvSetRGB(r.col);
+        });
+        var vlItem = __maskNative(function (i) {
+            if (arguments.length < 1) { throw new TypeError('Not enough arguments'); }
+            var r = cvRec.get(this);
+            var a = r && r.inst ? r.inst : [];
+            var n = Number(i) | 0;
+            return (n < 0 || n >= a.length) ? null : a[n];
+        }, 'item');
+        Object.defineProperty(vlItem, 'length', { value: 1, configurable: true });
+        Object.defineProperty(VLp, 'item', {
+            value: vlItem, writable: true, enumerable: true, configurable: true,
+        });
+        var cvSetCtr = function (c) {
+            var o = Object.create(window.Counter.prototype);
+            var put = function (k, v) {
+                Object.defineProperty(o, k, {
+                    value: v, writable: false, enumerable: true, configurable: true,
+                });
+            };
+            put('identifier', c.id);
+            put('listStyle', c.style);
+            put('separator', c.sep);
+            return o;
+        };
+        var cvSetRGB = function (c) {
+            var o = Object.create(window.RGBColor.prototype);
+            var mk = function (v) {
+                return cvSet(PVp, 'num', { k: 'p', x: String(v), t: 1, pt: 1,
+                                           u: 'num', n: v }, false);
+            };
+            var put = function (k, v) {
+                Object.defineProperty(o, k, {
+                    value: mk(v), writable: false, enumerable: true,
+                    configurable: true,
+                });
+            };
+            put('red', c[0]);
+            put('green', c[1]);
+            put('blue', c[2]);
+            put('alpha', c[3]);
+            return o;
+        };
+        var cvColorRe = /^(rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color)\(/i;
+        var cvFnRe = /^[-a-z]+\(/i;
+        var cvNumRe = /^([+-]?(?:\d+\.?\d*|\.\d+))([a-z%]*)$/i;
+        var cvSplitTop = function (s, sep) {
+            var out = [], depth = 0, q = '', cur = '';
+            for (var i = 0; i < s.length; i++) {
+                var ch = s.charAt(i);
+                if (q) {
+                    cur += ch;
+                    if (ch === q) { q = ''; }
+                    continue;
+                }
+                if (ch === '"' || ch === "'") { q = ch; cur += ch; continue; }
+                if (ch === '(') { depth++; cur += ch; continue; }
+                if (ch === ')') { depth--; cur += ch; continue; }
+                if (ch === sep && depth === 0) {
+                    if (cur.trim()) { out.push(cur.trim()); }
+                    cur = '';
+                    continue;
+                }
+                cur += ch;
+            }
+            if (cur.trim()) { out.push(cur.trim()); }
+            return out;
+        };
+        var cvQuoteParts = function (s) {
+            var m = s.match(/"[^"]*"|'[^']*'/g);
+            return m ? m : [s];
+        };
+        // 真机恒为 CSSValueList 的长期属性（即使只有一个分量）。
+        var cvListProp = { transform: 1, filter: 1, 'box-shadow': 1,
+                           'text-shadow': 1, content: 1, 'font-family': 1,
+                           'text-decoration-line': 1, rotate: 1, scale: 1,
+                           translate: 1, 'font-feature-settings': 1,
+                           'font-variation-settings': 1, 'counter-reset': 1,
+                           'counter-increment': 1, quotes: 1 };
+        var cvSpaceProp = { transform: 1, 'text-decoration-line': 1,
+                            'font-feature-settings': 1,
+                            'font-variation-settings': 1 };
+        var cvCustomItem = { 'font-feature-settings': 1,
+                             'font-variation-settings': 1 };
+        // 真机 computed 对这些属性的 url() 分量包成 CSSValueList，即使只有
+        // 一个分量；inline 声明层不包（/tmp/css194）。border-image-source /
+        // list-style-image 反过来两层都是单个 CSSPrimitiveValue（pt 20）。
+        var cvUrlListProp = { 'background-image': 1, 'mask-image': 1,
+                              '-webkit-mask-image': 1, 'mask': 1,
+                              '-webkit-mask': 1, 'content': 1, 'cursor': 1 };
+        var cvShadowProp = { 'box-shadow': 1, 'text-shadow': 1 };
+        var cvWholeCustom = { 'grid-template-columns': 1,
+                              'grid-template-areas': 1, 'aspect-ratio': 1 };
+        // 级联关键字是裸 CSSValue（原型即 CSSValue.prototype），cssValueType
+        // 取 CSSValue 的常量：inherit 0 / initial 4 / unset 5 / revert 6；
+        // revert-layer 例外，落 vt 1（/tmp/css171 wide）。null 原型避免
+        // 'constructor' / 'toString' 之类属性名误命中。
+        var cvWide = Object.create(null);
+        cvWide.inherit = 0; cvWide.initial = 4; cvWide.unset = 5;
+        cvWide.revert = 6; cvWide['revert-layer'] = 1;
+        var cvItem = function (prop, t) {
+            if (cvCustomItem[prop]) { return { k: 'v', x: t, t: 3 }; }
+            var m = /^url\((.*)\)$/i.exec(t);
+            if (m) {
+                if (prop === 'cursor') { return { k: 'v', x: t, t: 3 }; }
+                return { k: 'p', x: t, t: 1, pt: 20,
+                         s: m[1].replace(/^['"]|['"]$/g, '') };
+            }
+            if (/^"[^"]*"$/.test(t) || /^'[^']*'$/.test(t)) {
+                // font-family 的 FontFamilyName 序列化不带引号（/tmp/css136）。
+                return { k: 'p', x: prop === 'font-family' ? t.slice(1, -1) : t,
+                         t: 1, pt: 19, s: t.slice(1, -1) };
+            }
+            m = cvNumRe.exec(t);
+            if (m) {
+                var u = m[2].toLowerCase(), n = parseFloat(m[1]);
+                if (!u) { return { k: 'p', x: t, t: 1, pt: 1, u: 'num', n: n }; }
+                var d = cvUni[u];
+                if (d) { return { k: 'p', x: t, t: 1, pt: d[0], u: u, n: n }; }
+                return { k: 'p', x: t, t: 1, pt: 0 };
+            }
+            if (/^counter\(/i.test(t)) {
+                var cid = /^counter\(\s*([^,)]+)/i.exec(t);
+                return { k: 'p', x: t, t: 1, pt: 23,
+                         ctr: { id: cid ? cid[1].trim() : '', style: 'decimal',
+                                sep: '' } };
+            }
+            if (/^counters\(/i.test(t)) {
+                var cm = /^counters\(\s*([^,]+),\s*("(?:[^"]*)"|'(?:[^']*)')/i.exec(t);
+                return { k: 'p', x: t, t: 1, pt: 23,
+                         ctr: { id: cm ? cm[1].trim() : '',
+                                style: 'decimal',
+                                sep: cm ? cm[2].slice(1, -1) : '' } };
+            }
+            if (cvColorRe.test(t) || /^#/.test(t)) {
+                return { k: 'p', x: t, t: 1, pt: 25, col: cvRGBA(t) };
+            }
+            if (cvFnRe.test(t)) { return { k: 'v', x: t, t: 3 }; }
+            // 标识符允许首字符之后出现数字（jis78 / jis04 / jis90 / jis83）。
+            if (/^-?[a-zA-Z][-a-zA-Z0-9]*$/.test(t)) {
+                return { k: 'p', x: t, t: 1, pt: 21, s: t };
+            }
+            return { k: 'v', x: t, t: 3 };
+        };
+        var cvRGBA = function (t) {
+            var m = /^#([0-9a-f]{3,8})$/i.exec(t);
+            if (m) {
+                var h = m[1];
+                if (h.length === 3 || h.length === 4) {
+                    h = h.split('').map(function (c) { return c + c; }).join('');
+                }
+                var r = parseInt(h.slice(0, 2), 16);
+                var g = parseInt(h.slice(2, 4), 16);
+                var b = parseInt(h.slice(4, 6), 16);
+                var a = h.length >= 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1;
+                return [r, g, b, a];
+            }
+            var f = /^rgba?\(([^)]*)\)$/i.exec(t);
+            if (f) {
+                var p = f[1].split(/[,\s\/]+/).filter(function (x) { return x; });
+                var num = function (x) {
+                    if (x.charAt(x.length - 1) === '%') {
+                        return parseFloat(x) * 2.55;
+                    }
+                    return parseFloat(x);
+                };
+                return [num(p[0]), num(p[1]), num(p[2]),
+                        p.length > 3 ? parseFloat(p[3]) : 1];
+            }
+            return [0, 0, 0, 1];
+        };
+        var cvBuild = function (prop, val) {
+            var v = String(val == null ? '' : val).trim();
+            if (!v || v === 'none') {
+                return v === 'none' ? cvItem(prop, v) : null;
+            }
+            var wk = cvWide[v.toLowerCase()];
+            if (wk !== undefined) { return { k: 'v', x: v, t: wk }; }
+            if (cvWholeCustom[prop]) { return { k: 'v', x: v, t: 3 }; }
+            if (/gradient\(/i.test(v)) { return { k: 'v', x: v, t: 3 }; }
+            var sep = cvSpaceProp[prop] ? ' ' : ',';
+            var parts = prop === 'quotes' ? cvQuoteParts(v) : cvSplitTop(v, sep);
+            var ch = [];
+            for (var i = 0; i < parts.length; i++) {
+                var t = parts[i];
+                if (prop === 'counter-reset' || prop === 'counter-increment') {
+                    ch.push({ k: 'p', x: t, t: 1, pt: 0 });
+                    continue;
+                }
+                if (cvShadowProp[prop] && cvSplitTop(t, ' ').length > 1) {
+                    var comp = cvSplitTop(t, ' ');
+                    // 真机把颜色分量提前序列化（"1px 1px red" → "red 1px 1px"）。
+                    if (comp.length > 2) { comp.unshift(comp.pop()); }
+                    var sub = [];
+                    for (var j = 0; j < comp.length; j++) {
+                        sub.push(cvItem(prop, comp[j]));
+                    }
+                    ch.push({ k: 'l', x: comp.join(' '), t: 2, ch: sub });
+                    continue;
+                }
+                ch.push(cvItem(prop, t));
+            }
+            if (ch.length === 1 && !cvListProp[prop]) { return ch[0]; }
+            var txt = prop === 'quotes'
+                ? ch.map(function (x) { return x.x; }).join(' ')
+                : ch.map(function (x) { return x.x; }).join(sep === ',' ? ', ' : ' ');
+            return { k: 'l', x: txt, t: 2, ch: ch };
+        };
+        var cvMake = function (rec) {
+            return cvWrap(rec);
+        };
+        // WebKit 的 shorthand 集合（CSSPropertyParser）：其 getPropertyCSSValue
+        // 恒为 null（findPropertyIndex 对 shorthand 返回 -1）。
+        var cvShorthand = Object.create(null);
+        ('block-step text-box font-synthesis font font-variant -webkit-text-orientation all '
+         + 'animation animation-range background background-position border border-block '
+         + 'border-block-color border-block-end border-block-end-radius border-block-start '
+         + 'border-block-start-radius border-block-style border-block-width border-bottom '
+         + 'border-bottom-radius border-color border-image border-inline border-inline-color '
+         + 'border-inline-end border-inline-end-radius border-inline-start '
+         + 'border-inline-start-radius border-inline-style border-inline-width border-left '
+         + 'border-left-radius border-radius border-right border-right-radius border-spacing '
+         + 'border-style border-top border-top-radius border-width corner-shape '
+         + 'corner-top-shape corner-right-shape corner-bottom-shape corner-left-shape '
+         + 'corner-block-start-shape corner-block-end-shape corner-inline-start-shape '
+         + 'corner-inline-end-shape corner-top-left corner-top-right corner-bottom-right '
+         + 'corner-bottom-left corner-start-start corner-start-end corner-end-start '
+         + 'corner-end-end corner-top corner-right corner-bottom corner-left '
+         + 'corner-block-start corner-block-end corner-inline-start corner-inline-end corner '
+         + 'inset inset-block inset-inline list-style margin margin-block margin-inline '
+         + 'marker mask mask-border mask-position -webkit-mask-position offset outline '
+         + 'overflow overscroll-behavior padding padding-block padding-inline page-break-after '
+         + 'page-break-before page-break-inside text-wrap transition white-space '
+         + 'contain-intrinsic-size container -webkit-background-size -webkit-border-image '
+         + '-webkit-border-radius -webkit-column-break-after -webkit-column-break-before '
+         + '-webkit-column-break-inside gap column-rule columns flex flex-flow place-content '
+         + 'place-items place-self grid grid-area grid-template grid-column grid-row '
+         + 'hyphenate-limit-chars line-clamp -webkit-line-clamp -webkit-mask '
+         + '-webkit-mask-box-image -webkit-perspective perspective-origin text-decoration '
+         + 'text-decoration-skip text-emphasis -webkit-text-stroke transform-origin '
+         + 'scroll-margin scroll-margin-block scroll-margin-inline scroll-padding '
+         + 'scroll-padding-block scroll-padding-inline scroll-timeline view-timeline '
+         + 'timeline-trigger-activation-range timeline-trigger-active-range position-try '
+         + 'size min-size max-size outline-color').split(' ')
+            .forEach(function (k) { cvShorthand[k] = 1; });
+        var cvSysFont = /^(caption|icon|menu|message-box|small-caption|status-bar|-webkit-[a-z-]+)$/i;
+        // computed 简写：WebKit 的 ExtractorGenerated 会按键组合重建一个值，
+        // 形状随属性而异（/tmp/css144 compSh、/tmp/css152 plainSh/uniform/four）。
+        var cvCompKind = Object.create(null);
+        var cvKind = function (names, kind) {
+            names.split(' ').forEach(function (k) { cvCompKind[k] = kind; });
+        };
+        cvKind('margin padding border-width border-style border-color inset '
+               + 'margin-block margin-inline padding-block padding-inline '
+               + 'inset-block inset-inline scroll-margin scroll-padding border-spacing',
+               'flat');
+        cvKind('border-radius -webkit-border-radius', 'arc');
+        cvKind('gap overflow place-content place-items place-self '
+               + 'overscroll-behavior', 'raw0');
+        cvKind('columns', 'words');
+        // animation/transition/text-decoration/font-variant 的 computed 简写
+        // 恒为 CSSValueList，且每个分量是「关键字 primitive」还是「裸
+        // CSSValue」按分量而异（/tmp/css177、/tmp/css178）。
+        cvKind('animation', 'anim');
+        cvKind('transition', 'trans');
+        cvKind('text-decoration', 'td');
+        cvKind('font-variant', 'fv');
+        // flex-flow：真机丢默认分量（direction=row、wrap=nowrap），只留非默认
+        // 的那个；两个都非默认才成列表（/tmp/css159 fRowWrap/fColWrap/fBoth）。
+        cvKind('flex-flow', 'flex');
+        // outline：真机序是 width/style/color，Blink 是 color/style/width
+        // （/tmp/css159 oDef/oRed/oAuto）。
+        cvKind('outline', 'outline');
+        cvKind('list-style border border-top border-right border-bottom '
+               + 'border-left border-block border-inline', 'flat');
+        cvKind('background', 'bg');
+        cvKind('grid-template-columns grid-template-rows grid-template-areas '
+               + 'grid-template grid grid-column grid-row grid-area font '
+               + '-webkit-border-image', 'custom');
+        cvKind('border-image', 'bimg');
+        cvKind('transform translate rotate scale filter offset', 'fx');
+        var cvNestOf = function (prop, s) {
+            var parts = cvSplitTop(s, ' ');
+            var ch = [];
+            for (var i = 0; i < parts.length; i++) { ch.push(cvItem(prop, parts[i])); }
+            return { k: 'l', x: s, t: 2, ch: ch };
+        };
+        var cvSplitHalf = function (prop, s, sep) {
+            var parts = cvSplitTop(s, sep);
+            var ch = [];
+            for (var i = 0; i < parts.length; i++) {
+                ch.push(cvNestOf(prop, parts[i]));
+            }
+            return { k: 'l', x: s, t: 2, ch: ch };
+        };
+        var cvCompVal = function (prop, v) {
+            var kind = cvCompKind[prop] || 'flat';
+            if (kind === 'raw0') { return { k: 'p', x: v, t: 1, pt: 0 }; }
+            if (kind === 'custom') {
+                return v === 'none' ? cvItem(prop, v) : { k: 'v', x: v, t: 3 };
+            }
+            if (kind === 'ident') {
+                return /^[^\s,]+$/.test(v) ? cvItem(prop, v) : cvSplitHalf(prop, v, ',');
+            }
+            if (kind === 'nest') {
+                return /^[^\s,]+$/.test(v) ? cvItem(prop, v) : cvSplitHalf(prop, v, ',');
+            }
+            if (kind === 'fx') {
+                return v === 'none' ? cvItem(prop, v) : cvNestOf(prop, v);
+            }
+            if (kind === 'bg') {
+                return cvSplitHalf(prop, v, '/');
+            }
+            if (kind === 'arc') {
+                var half = cvSplitTop(v, '/');
+                var ch = [cvNestOf(prop, half[0])];
+                if (half.length > 1) { ch.push(cvNestOf(prop, half[1])); }
+                return { k: 'l', x: v, t: 2, ch: ch };
+            }
+            if (kind === 'flex') {
+                // 真机 CSSPropertyParser 的 flex-flow 简写只输出非默认分量：
+                // row nowrap → "row"，row wrap → "wrap"，column nowrap →
+                // "column"；两个都非默认才是二元列表。Blink 恒出二元串。
+                var fp = cvSplitTop(v, ' ');
+                var fd = 'row', fw = 'nowrap', i0;
+                for (i0 = 0; i0 < fp.length; i0++) {
+                    var t0 = fp[i0].toLowerCase();
+                    if (t0 === 'row' || t0 === 'row-reverse'
+                            || t0 === 'column' || t0 === 'column-reverse') {
+                        fd = t0;
+                    } else if (t0 === 'wrap' || t0 === 'wrap-reverse'
+                            || t0 === 'nowrap') {
+                        fw = t0;
+                    }
+                }
+                if (fw === 'nowrap') { return cvItem(prop, fd); }
+                if (fd === 'row') { return cvItem(prop, fw); }
+                return { k: 'l', x: fd + ' ' + fw, t: 2, ch: [
+                    cvItem(prop, fd), cvItem(prop, fw),
+                ] };
+            }
+            if (kind === 'outline') {
+                // 真机序 width/style/color（CSSPropertyParser 按 CSSPropertyOutline
+                // 的长写顺序重建）；Blink 是 color/style/width。
+                var oc = '', ow = '', os = '';
+                var op = cvSplitTop(v, ' ');
+                for (var oi = 0; oi < op.length; oi++) {
+                    var ot = op[oi];
+                    if (/^(thin|medium|thick)$/i.test(ot)
+                            || /^-?(?:\d+\.?\d*|\.\d+)(px|em|rem|pt|cm|mm|in|pc|q|vw|vh|%)$/i.test(ot)) {
+                        ow = ot;
+                    } else if (/^(auto|none|hidden|dotted|dashed|solid|double|groove|ridge|inset|outset)$/i.test(ot)) {
+                        os = ot;
+                    } else {
+                        oc = ot;
+                    }
+                }
+                var oParts = [ow, os, oc], oCh = [];
+                for (var oj = 0; oj < oParts.length; oj++) {
+                    if (oParts[oj] !== '') { oCh.push(cvItem(prop, oParts[oj])); }
+                }
+                return { k: 'l', x: oParts.filter(function (x) {
+                    return x !== '';
+                }).join(' '), t: 2, ch: oCh };
+            }
+            if (kind === 'anim' || kind === 'trans') {
+                // 真机 animation/transition 的每个逗号分量是一个嵌套
+                // CSSValueList；唯一例外是整段为 animation:none / transition:all
+                // 时该分量直接落关键字 primitive（/tmp/css180、css184）。
+                var ac = cvSplitTop(v, ','), ach = [];
+                var kwHit = kind === 'anim' ? 'none' : 'all';
+                for (var ai = 0; ai < ac.length; ai++) {
+                    if (ac[ai] === kwHit) { ach.push(cvItem(prop, ac[ai])); continue; }
+                    var aw = cvSplitTop(ac[ai], ' '), asc = [];
+                    for (var aj = 0; aj < aw.length; aj++) { asc.push(cvItem(prop, aw[aj])); }
+                    ach.push({ k: 'l', x: ac[ai], t: 2, ch: asc });
+                }
+                return { k: 'l', x: v, t: 2, ch: ach };
+            }
+            if (kind === 'td') {
+                // 真机 text-decoration 恒为列表（none 除外）：装饰线全部收进
+                // 第一个嵌套列表，厚度/样式/颜色按计算串原序逐个成 primitive
+                // （/tmp/css184 td）。
+                if (v === 'none') { return cvItem(prop, v); }
+                var dw = cvSplitTop(v, ' '), dl = [], dr = [];
+                for (var di = 0; di < dw.length; di++) {
+                    if (/^(underline|overline|line-through|blink|spelling-error|grammar-error)$/.test(dw[di])) {
+                        dl.push(dw[di]);
+                    } else { dr.push(dw[di]); }
+                }
+                var dch = [];
+                if (dl.length) {
+                    var dlc = [];
+                    for (var dj = 0; dj < dl.length; dj++) { dlc.push(cvItem(prop, dl[dj])); }
+                    dch.push({ k: 'l', x: dl.join(' '), t: 2, ch: dlc });
+                }
+                for (var dk = 0; dk < dr.length; dk++) { dch.push(cvItem(prop, dr[dk])); }
+                return { k: 'l', x: v, t: 2, ch: dch };
+            }
+            if (kind === 'fv') {
+                // 真机 font-variant（normal 除外）恒为列表：连字/数字/东亚三组
+                // 特性各聚成一个嵌套列表（同组相邻才合并），大小写与上下标类
+                // 关键字直接落 primitive。计算串的分量顺序已由内核排好，
+                // 这里只按分组切分（/tmp/css180 fv、css190、css192）。
+                if (v === 'normal') { return cvItem(prop, v); }
+                var fkw = { 'small-caps': 1, 'all-small-caps': 1, 'petite-caps': 1,
+                            'all-petite-caps': 1, 'unicase': 1, 'titling-caps': 1,
+                            'historical-forms': 1, 'sub': 1, 'super': 1 };
+                var fgrp = Object.create(null);
+                ('common-ligatures no-common-ligatures discretionary-ligatures '
+                 + 'historical-ligatures contextual no-contextual').split(' ')
+                    .forEach(function (x) { fgrp[x] = 1; });
+                ('lining-nums oldstyle-nums proportional-nums tabular-nums '
+                 + 'diagonal-fractions stacked-fractions ordinal slashed-zero').split(' ')
+                    .forEach(function (x) { fgrp[x] = 2; });
+                ('jis78 jis83 jis90 jis04 simplified traditional full-width '
+                 + 'proportional-width ruby').split(' ')
+                    .forEach(function (x) { fgrp[x] = 3; });
+                var fw2 = cvSplitTop(v, ' '), fch = [], fcur = [], fcg = 0;
+                var fflush = function () {
+                    if (!fcur.length) { return; }
+                    var fc = [];
+                    for (var q = 0; q < fcur.length; q++) { fc.push(cvItem(prop, fcur[q])); }
+                    fch.push({ k: 'l', x: fcur.join(' '), t: 2, ch: fc });
+                    fcur = []; fcg = 0;
+                };
+                for (var fi = 0; fi < fw2.length; fi++) {
+                    var ft = fw2[fi], fg = fgrp[ft] || 0;
+                    if (fkw[ft] || !fg) {
+                        fflush();
+                        fch.push(cvItem(prop, ft));
+                        continue;
+                    }
+                    if (fg !== fcg) { fflush(); fcg = fg; }
+                    fcur.push(ft);
+                }
+                fflush();
+                return { k: 'l', x: v, t: 2, ch: fch };
+            }
+            if (kind === 'bimg') {
+                // 真机 border-image 恒为三元列表：source（url 落 pt 20、渐变落
+                // 裸 vt 3）/ 切片嵌套列表（按 " / " 分段的裸 vt 3）/ repeat
+                // 裸 vt 3（/tmp/css189）。
+                if (v === 'none') { return cvItem(prop, v); }
+                var bs = cvSplitTop(v, '/');
+                var bw = cvSplitTop(bs[bs.length - 1], ' '), brep = '';
+                if (bw.length > 1) { brep = bw.pop(); bs[bs.length - 1] = bw.join(' '); }
+                var bfw = cvSplitTop(bs[0], ' '), bsrc = bfw.shift();
+                bs[0] = bfw.join(' ');
+                var bsl = [];
+                for (var bj = 0; bj < bs.length; bj++) { if (bs[bj] !== '') { bsl.push(bs[bj]); } }
+                var bslice = bsl.join(' / '), bsch = [];
+                for (var bk = 0; bk < bsl.length; bk++) {
+                    bsch.push({ k: 'v', x: bsl[bk], t: 3 });
+                }
+                var bch = [cvItem(prop, bsrc)];
+                if (bsch.length) { bch.push({ k: 'l', x: bslice, t: 2, ch: bsch }); }
+                if (brep) { bch.push({ k: 'v', x: brep, t: 3 }); }
+                return { k: 'l', x: v, t: 2, ch: bch };
+            }
+            if (kind === 'words') {
+                // 真机把每个分量平铺成 primitive（columns: "100px 2"）。
+                var ww = cvSplitTop(v, ' ');
+                if (ww.length < 2) { return cvItem(prop, v); }
+                var wch = [];
+                for (var wi = 0; wi < ww.length; wi++) { wch.push(cvItem(prop, ww[wi])); }
+                return { k: 'l', x: v, t: 2, ch: wch };
+            }
+            return cvNestOf(prop, v);
+        };
+        // ---- ④d：描述符（@font-face / @page）的值形状 ----
+        // 真机（/tmp/css171–css174）：
+        //   · @font-face 的 src / unicode-range / font-feature-settings 恒为
+        //     CSSValueList，子项是 vt 3 的裸 CSSValue（不是 primitive）；
+        //     unicode-range 的十六进制小写化；
+        //   · @font-face 的 font-family 是单个 CSSPrimitiveValue（pt 19），
+        //     cssText 去引号；
+        //   · @font-face 的 font-style 是裸 CSSValue（vt 3）；
+        //   · @font-face 的 font-weight 是 primitive，数值与区间都落 pt 0
+        //     （不是普通数值的 pt 1）；
+        //   · @page 的 size 是 primitive：长度取单位常量（210mm→pt 7），
+        //     双长度落 pt 0，关键字 a4/landscape/portrait/auto 落 pt 21。
+        var cvDescFF = function (prop, v) {
+            if (prop === 'src' || prop === 'unicode-range'
+                    || prop === 'font-feature-settings') {
+                var parts = cvSplitTop(v, ','), ch = [];
+                for (var i = 0; i < parts.length; i++) {
+                    // 真机序列化是 U+ 大写、十六进制小写（U+0-7f）。
+                    var p = prop === 'unicode-range'
+                        ? parts[i].toLowerCase().replace(/^u\+/, 'U+') : parts[i];
+                    ch.push({ k: 'v', x: p, t: 3 });
+                }
+                return { k: 'l', x: ch.map(function (x) { return x.x; }).join(', '),
+                         t: 2, ch: ch };
+            }
+            if (prop === 'font-family') {
+                var fam = /^"[^"]*"$/.test(v) || /^'[^']*'$/.test(v)
+                    ? v.slice(1, -1) : v;
+                return { k: 'p', x: fam, t: 1, pt: 19, s: fam };
+            }
+            if (prop === 'font-style') { return { k: 'v', x: v, t: 3 }; }
+            if (prop === 'font-weight') {
+                if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:\s+[+-]?(?:\d+\.?\d*|\.\d+))?$/.test(v)) {
+                    return { k: 'p', x: v, t: 1, pt: 0 };
+                }
+                return { k: 'p', x: v, t: 1, pt: 21, s: v };
+            }
+            return cvBuild(prop, v);
+        };
+        var cvDescPG = function (prop, v) {
+            if (prop === 'size') {
+                // 长度取单位常量；单关键字（a4/landscape/portrait/auto）
+                // 落 pt 21；多分量（"210mm 297mm"、"a4 landscape"）落 pt 0。
+                if (cvNumRe.test(v)) { return cvItem(prop, v); }
+                if (/\s/.test(v)) { return { k: 'p', x: v, t: 1, pt: 0 }; }
+                return { k: 'p', x: v, t: 1, pt: 21, s: v };
+            }
+            return cvBuild(prop, v);
+        };
+        // 身份缓存：真机按内部 CSSValue* 复用包装对象，属性变更时清空。
+        // 用当前序列化串作失效依据，免去挂接全部 camel 别名的 setter。
+        var cvCache = new WeakMap();
+        var cvCpgv = function (decl, name) {
+            var n = String(name);
+            var comp = __csOwner.has(decl);
+            var dFF = __csDescFF.has(decl), dPG = __csDescPG.has(decl);
+            var k = n;
+            if (n.slice(0, 2) !== '--') {
+                k = n.toLowerCase();
+                if (k !== k.trim()) { return null; }
+                // @page 的 size 在普通声明里是简写（恒 null），但在 @page
+                // 描述符里是真属性（/tmp/css172 pg.size）。
+                if (cvShorthand[k] && !comp && !(dPG && k === 'size')) { return null; }
+                // 系统字体：font 简写取系统关键字时，font 本身与全部 font 长期属性
+                // 都返回 null（/tmp/css148 sysfont、/tmp/css152 sys）。
+                try {
+                    var fv = decl.getPropertyValue('font');
+                    if (fv && cvSysFont.test(fv.trim())) { return null; }
+                } catch (e) {}
+            }
+            var txt;
+            try { txt = decl.getPropertyValue(k); } catch (e) { txt = ''; }
+            if (txt === '' || txt == null) { return null; }
+            txt = descStr(decl, k, txt);
+            var m = cvCache.get(decl), hit = m && m[k];
+            if (hit && hit[0] === txt) { return hit[1]; }
+            var out = (k.slice(0, 2) === '--')
+                ? cvMake({ k: 'v', x: txt, t: 3 })
+                : cvMake(comp && cvShorthand[k] ? cvCompVal(k, txt.trim())
+                    : __csDescFF.has(decl) ? cvDescFF(k, txt.trim())
+                    : __csDescPG.has(decl) ? cvDescPG(k, txt.trim())
+                    : (comp && cvUrlListProp[k] && /^url\(/i.test(txt.trim()))
+                        ? { k: 'l', x: txt.trim(), t: 2,
+                            ch: [cvItem(k, txt.trim())] }
+                        : cvBuild(k, txt));
+            if (out) {
+                if (!m) { m = Object.create(null); cvCache.set(decl, m); }
+                m[k] = [txt, out];
+            }
+            return out;
+        };
+        // ---- ④c：零参 TypeError + 定长 getPropertyCSSValue + computed 只读 ----
+        // 描述符（@font-face / @page）的字符串层：真机 font-family 去引号、
+        // unicode-range 的 U+ 前缀大写而十六进制小写（/tmp/css197）。Blink
+        // 两侧都原样回引号/大写，getPropertyValue、驼峰访问器、cssText 三条
+        // 旁路都要盖住。
+        var descStr = __descStr = function (decl, key, v) {
+            if (typeof v !== 'string' || v === '') { return v; }
+            if (__csDescFF.has(decl)) {
+                if (key === 'font-family') {
+                    return /^"[^"]*"$/.test(v) || /^'[^']*'$/.test(v)
+                        ? v.slice(1, -1) : v;
+                }
+                if (key === 'unicode-range') {
+                    return v.replace(/u\+[0-9a-f?]+(?:-[0-9a-f?]+)?/gi, function (m) {
+                        return 'U+' + m.slice(2).toLowerCase();
+                    });
+                }
+            }
+            return v;
+        };
+        var descCssText = function (decl, txt) {
+            if (!__csDescFF.has(decl)) { return txt; }
+            return String(txt).replace(/(font-family|unicode-range)\s*:\s*([^;]*);?/gi,
+                function (m, k, v) {
+                    return k + ': ' + descStr(decl, k.toLowerCase(), v.trim()) + ';';
+                });
+        };
+        var needArgs = function (name, n, arity, noMod) {
+            var orig = Dp[name];
+            if (typeof orig !== 'function') { return null; }
+            var w = __maskNative(function () {
+                if (arguments.length < n) { throw new TypeError('Not enough arguments'); }
+                if (noMod && __csOwner.has(this)) {
+                    throw new DOMException('The object can not be modified.',
+                                           'NoModificationAllowedError');
+                }
+                return orig.apply(this, arguments);
+            }, name);
+            Object.defineProperty(w, 'length', { value: arity, configurable: true });
+            Object.defineProperty(Dp, name, {
+                value: w, writable: true, enumerable: true, configurable: true,
+            });
+            return w;
+        };
+        needArgs('setProperty', 2, 2, true);
+        needArgs('removeProperty', 1, 1, true);
+        needArgs('item', 1, 1, false);
+        var dGpvOrig = Dp.getPropertyValue;
+        var dGpv = __maskNative(function (name) {
+            if (arguments.length < 1) { throw new TypeError('Not enough arguments'); }
+            var k = String(name).toLowerCase();
+            return descStr(this, k, dGpvOrig.call(this, name));
+        }, 'getPropertyValue');
+        Object.defineProperty(dGpv, 'length', { value: 1, configurable: true });
+        Object.defineProperty(Dp, 'getPropertyValue', {
+            value: dGpv, writable: true, enumerable: true, configurable: true,
+        });
+        needArgs('getPropertyPriority', 1, 1, false);
+        var dGpcv = __maskNative(function (name) {
+            if (arguments.length < 1) { throw new TypeError('Not enough arguments'); }
+            return cvCpgv(this, name);
+        }, 'getPropertyCSSValue');
+        Object.defineProperty(dGpcv, 'length', { value: 1, configurable: true });
+        Object.defineProperty(Dp, 'getPropertyCSSValue', {
+            value: dGpcv, writable: true, enumerable: true, configurable: true,
+        });
+        var dCt = Object.getOwnPropertyDescriptor(Dp, 'cssText');
+        if (dCt && dCt.set) {
+            Object.defineProperty(Dp, 'cssText', {
+                enumerable: dCt.enumerable, configurable: true,
+                get: __maskNative(function () {
+                    return descCssText(this, dCt.get.call(this));
+                }, 'get cssText'),
+                set: __maskNative(function (v) {
+                    if (__csOwner.has(this)) {
+                        throw new DOMException('The object can not be modified.',
+                                               'NoModificationAllowedError');
+                    }
+                    return dCt.set.call(this, v);
+                }, 'set cssText'),
+            });
+        }
+        // 实例原型重指：getter 包一层（setter 保留原生解析 cssText 的行为）。
+        // F-223：F-98 会给收到 WebKit 专有写入的声明套一层索引中间原型，
+        // 直接 setPrototypeOf(obj, proto) 会把那层连同数字访问器扔掉
+        // （/tmp/css206：一次 hanging-punctuation 写入就让别名访问器全丢）。
+        // 命中中间原型时只把它的父换到目标原型。__f98IdxParents 是同一 IIFE
+        // 里的 var，本段虽在它之前展开，运行时已赋值。
+        var repoint = function (obj, proto) {
+            if (obj) {
+                var cur = null;
+                try { cur = Object.getPrototypeOf(obj); } catch (e) {}
+                if (cur !== proto) {
+                    try {
+                        if (cur && __f98IdxParents.has(cur)) {
+                            Object.setPrototypeOf(cur, proto);
+                            __f98IdxParents.set(cur, proto);
+                        } else {
+                            Object.setPrototypeOf(obj, proto);
+                        }
+                    } catch (e) {}
+                }
+            }
+            return obj;
+        };
+        var wrapStyle = function (proto, target, descSet) {
+            var d = Object.getOwnPropertyDescriptor(proto, 'style');
+            if (!d || !d.get) { return; }
+            var origGet = d.get;
+            Object.defineProperty(proto, 'style', {
+                enumerable: d.enumerable, configurable: d.configurable, set: d.set,
+                get: __maskNative(function () {
+                    var o = repoint(origGet.call(this), target);
+                    if (descSet && o) { try { descSet.add(o); } catch (e) {} }
+                    return o;
+                }, 'get style'),
+            });
+        };
+        wrapStyle(window.HTMLElement.prototype, P);
+        wrapStyle(window.SVGElement.prototype, P);
+        if (window.MathMLElement) { wrapStyle(window.MathMLElement.prototype, P); }
+        wrapStyle(window.CSSStyleRule.prototype, P);
+        wrapStyle(window.CSSKeyframeRule.prototype, P);
+        wrapStyle(window.CSSFontFaceRule.prototype, F, __csDescFF);
+        wrapStyle(window.CSSPageRule.prototype, G, __csDescPG);
+    } catch (e) {}
+})();
+"""
+_CSP_SRC = (_CSP_SRC
+          .replace("__CSP_P_NAMES__", json.dumps(_CSP_P_NAMES))
+          .replace("__CSP_F_NAMES__", json.dumps(_CSP_F_NAMES))
+          .replace("__CSP_G_NAMES__", json.dumps(_CSP_G_NAMES)))
+
+
 _PATCH_TEMPLATE = r"""
 (function () {
     var D;
@@ -8928,6 +9902,11 @@ __SVG_SRC__
         // F-98：computed 声明 → 所属元素。CSSOM 补丁里按 inline 存储键查值，
         // computed 声明是另一个对象，靠这张表回落到元素 inline 样式。
         var __csOwner = new WeakMap();
+        // F-223：F-98 的索引中间原型 → 父原型。_CSP_SRC 在 F-98 之后才装
+        // P（CSSStyleProperties.prototype），repoint 换原型时必须先跨过索引
+        // 层、把它的父改成目标原型，否则索引层被整层丢弃（/tmp/css206
+        // step1：一次 hanging-punctuation 写入就让 body 的别名访问器全丢）。
+        var __f98IdxParents = new WeakMap();
         // ---- navigator 基础字段（原型级定义，实例上不留 own property）----
         defineGet(N, 'maxTouchPoints', D.maxTouchPoints);
         if (D.platform) { defineGet(N, 'platform', D.platform); }
@@ -10437,11 +11416,30 @@ __SVG_SRC__
                 // .getPrototypeOf(decl) 对该声明不再是 CSSStyleDeclaration
                 // .prototype——但方法身份、instanceof、品牌检查、toString 全部
                 // 保持，且未涉及 WebKit 专有属性的声明完全不受影响。
-                var __f98IdxProto = null;
+                // F-223：中间原型的父必须取**声明当前的原型**，不能固定成
+                // CSSStyleDeclaration.prototype——_CSP_SRC 在其后把 P
+                // （CSSStyleProperties.prototype，别名访问器都在那儿）插进
+                // 实例链，且把 Dp 裁到 11 名。写死 __csProto 会把实例重新挂
+                // 回 Dp 那一侧，整条 P 丢失（/tmp/css201 vs /tmp/css202）。
+                // 按父原型缓存，未重指过的声明仍走同一份。
+                var __f98IdxCache = new WeakMap();
                 var __f98IdxAttach = function (decl) {
                     try {
+                        var parent = __csProto;
+                        var cur = null;
+                        try { cur = Object.getPrototypeOf(decl) || null; } catch (e) {}
+                        // 已经是中间原型：父由 repoint 维护，别套娃、也别换父。
+                        if (cur && __f98IdxParents.has(cur)) { return; }
+                        if (cur) { parent = cur; }
+                        var __f98IdxProto = __f98IdxCache.get(parent) || null;
+                        // repoint 可能已把这个中间原型的父换走（Dp→P），
+                        // 命中缓存也要先验父，否则新声明会挂到改过的链上。
+                        if (__f98IdxProto
+                            && __f98IdxParents.get(__f98IdxProto) !== parent) {
+                            __f98IdxProto = null;
+                        }
                         if (!__f98IdxProto) {
-                            var proto = Object.create(__csProto, {
+                            var proto = Object.create(parent, {
                                 constructor: {
                                     value: CSSStyleDeclaration,
                                     writable: true, configurable: true,
@@ -10464,6 +11462,10 @@ __SVG_SRC__
                                 })(__f98i);
                             }
                             __f98IdxProto = proto;
+                            try {
+                                __f98IdxCache.set(parent, proto);
+                                __f98IdxParents.set(proto, parent);
+                            } catch (e) {}
                         }
                         if (Object.getPrototypeOf(decl) !== __f98IdxProto) {
                             Object.setPrototypeOf(decl, __f98IdxProto);
@@ -15579,6 +16581,14 @@ __SVG_SRC__
                 // 死了 `overflow:clip !important`，CSS 改不动——回读层改写。
                 defineFn(window, 'getComputedStyle', function (el, pseudo) {
                     var cs = __gcsOrig.call(window, el, pseudo);
+                    // F-223：Safari 26+ 的 computed 声明原型是 CSSStyleProperties；
+                    // 壳存在时把内核对象重指过去（Proxy 的 getPrototypeOf 透传）。
+                    try {
+                        var __cspP = window.CSSStyleProperties;
+                        if (__cspP && Object.getPrototypeOf(cs) !== __cspP.prototype) {
+                            Object.setPrototypeOf(cs, __cspP.prototype);
+                        }
+                    } catch (e) {}
                     try { __csOwner.set(cs, el); } catch (e) {}
                     try {
                         var ovFix = !!(el && el.tagName === 'INPUT'
@@ -15620,12 +16630,34 @@ __SVG_SRC__
                             });
                         } catch (e2) {}
                         bound.getPropertyValue = gpv;
-                        return new Proxy(cs, {
+                        var csSelf = { p: null };
+                        var csProxy = new Proxy(cs, {
                             get: function (t, k) {
                                 if (typeof k !== 'string') {
                                     return Reflect.get(t, k, t);
                                 }
                                 if (k === 'getPropertyValue') { return gpv; }
+                                // getPropertyCSSValue 要以 Proxy 作 this：内部
+                                // 读值必须走归一化后的 gpv，否则 computed 的
+                                // 简写序列化（outline 顺序、font 族、flex-flow
+                                // 折叠）会漏出内核原样。
+                                if (k === 'getPropertyCSSValue') {
+                                    var b0 = bound.getPropertyCSSValue;
+                                    if (!b0) {
+                                        var f0 = Reflect.get(t, k, t);
+                                        if (typeof f0 !== 'function') { return f0; }
+                                        b0 = __maskNative(function () {
+                                            return f0.apply(csSelf.p, arguments);
+                                        }, 'getPropertyCSSValue');
+                                        try {
+                                            Object.defineProperty(b0, 'length', {
+                                                value: f0.length, configurable: true,
+                                            });
+                                        } catch (e4) {}
+                                        bound.getPropertyCSSValue = b0;
+                                    }
+                                    return b0;
+                                }
                                 if (ovFix && __ovKeys[k]) { return 'visible'; }
                                 // F-162：computed 的两个驼峰名同源。
                                 if (k === 'webkitTextOrientation'
@@ -15660,6 +16692,11 @@ __SVG_SRC__
                                 };
                             },
                         });
+                        // 调用方拿到的 this 是 Proxy，不是登记过的 cs——
+                        // getPropertyCSSValue 的 computed 分支要认它。
+                        try { __csOwner.set(csProxy, el); } catch (e3) {}
+                        csSelf.p = csProxy;
+                        return csProxy;
                     } catch (e) { return cs; }
                 }, true);
             } catch (e) {}
@@ -19020,6 +20057,11 @@ __SVG_SRC__
             } catch (e) {}
         }
 
+        // F-223：CSSStyleProperties 族成员表 + 原型重指。放在 protos 补成员与
+        // protoOrder 重排之后——CSSStyleDeclaration 的 cssRules/getPropertyCSSValue
+        // 由 protos 段补入，D 原型裁剪重排必须先看到它们才能落成 WebKit 11 名序。
+__CSP_SRC__
+
         // ---- FontFace：裁掉宿主本地字体（F-163）----
         // 放在最后：包装器复用原生原型对象，前面的成员差集/顺序重排都作用在
         // 同一个原型上，先装后删/后装都不影响结果。
@@ -19119,6 +20161,7 @@ def build_mobile_patch(spec: Dict[str, Any]) -> str:
             .replace("__MC_SRC__", _MC_SRC)
             .replace("__FF_SRC__", _FONT_FACE_SRC)
             .replace("__SVG_SRC__", _SVG_SRC)
+            .replace("__CSP_SRC__", _CSP_SRC)
             .replace("__SPEC__", json.dumps(payload, ensure_ascii=False)))
 
 
