@@ -1084,6 +1084,83 @@ STATE_JS = """async () => {
                 s.removeProperty('-webkit-touch-callout');
                 return v;
             })(),
+            // F-223：CSSStyleProperties / CSSFontFaceDescriptors /
+            // CSSPageDescriptors 三族的形状面。存在性在 gated26 里，这里验
+            // 实例重指、描述符字符串层与 CSSValue 形状，以及「别处写一次
+            // WebKit 专有属性后描述符声明不掉原型」（F-98 索引层冲突回归）。
+            cspDesc: (() => {
+                const R = (f) => { try { return f(); }
+                                  catch (e) { return 'ERR:' + (e && e.name); } };
+                const has = (n) => { try { return typeof window[n] === 'function'; }
+                                     catch (e) { return false; } };
+                const o = { P: has('CSSStyleProperties'),
+                            F: has('CSSFontFaceDescriptors'),
+                            G: has('CSSPageDescriptors') };
+                if (!(o.P && o.F && o.G)) return o;
+                const st = document.createElement('style');
+                (document.head || document.documentElement).appendChild(st);
+                const sh = st.sheet;
+                if (!sh) return o;
+                o.ins = R(() => {
+                    sh.insertRule('@font-face{font-family:"Arial Black";'
+                        + 'src:url(a.woff);unicode-range:U+0-FF}', 0);
+                    sh.insertRule('@page{size:a4;margin:1cm}', 1);
+                    sh.insertRule('.z{color:rgb(0,128,0)}', 2);
+                    return sh.cssRules.length;
+                });
+                const ff = sh.cssRules[0], pg = sh.cssRules[1], ru = sh.cssRules[2];
+                o.ruleNames = R(() => [ff.constructor.name, pg.constructor.name,
+                                       ru.constructor.name]);
+                o.proto = R(() => [
+                    Object.getPrototypeOf(ru.style) === CSSStyleProperties.prototype,
+                    Object.getPrototypeOf(ff.style) === CSSFontFaceDescriptors.prototype,
+                    Object.getPrototypeOf(pg.style) === CSSPageDescriptors.prototype]);
+                o.names = R(() => [ru.style.constructor.name,
+                                   ff.style.constructor.name,
+                                   pg.style.constructor.name]);
+                o.ff = R(() => [ff.style.getPropertyValue('font-family'),
+                                ff.style.fontFamily,
+                                ff.style.getPropertyValue('src'),
+                                ff.style.getPropertyValue('unicode-range'),
+                                ff.style.unicodeRange, ff.style.length,
+                                ff.style.cssText]);
+                o.pg = R(() => [pg.style.getPropertyValue('size'), pg.style.size,
+                                pg.style.margin, pg.style.cssText]);
+                const vs = (v) => { try {
+                    if (!v) return null;
+                    if (v.cssValueType === 2) {
+                        const i0 = v.length > 0 ? v.item(0) : null;
+                        return [2, v.length, i0 ? i0.cssValueType : null];
+                    }
+                    return [v.cssValueType, v.primitiveType];
+                } catch (e) { return 'ERR:' + (e && e.name); } };
+                o.vals = R(() => [
+                    vs(ff.style.getPropertyCSSValue('src')),
+                    vs(ff.style.getPropertyCSSValue('font-family')),
+                    vs(ff.style.getPropertyCSSValue('unicode-range')),
+                    vs(pg.style.getPropertyCSSValue('size')),
+                    vs(pg.style.getPropertyCSSValue('margin'))]);
+                // 同一文档里对另一元素的 style 写一次 WebKit 专有属性
+                // （F-98 的索引中间原型路径），描述符声明必须原样存活。
+                o.after = R(() => {
+                    const d = document.createElement('div');
+                    document.body.appendChild(d);
+                    d.style.setProperty('hanging-punctuation', 'last');
+                    d.style.removeProperty('hanging-punctuation');
+                    d.remove();
+                    ff.style.setProperty('font-weight', '700');
+                    return [Object.getPrototypeOf(ff.style)
+                                === CSSFontFaceDescriptors.prototype,
+                            Object.getPrototypeOf(pg.style)
+                                === CSSPageDescriptors.prototype,
+                            ff.style.getPropertyValue('font-weight'),
+                            ff.style.getPropertyValue('font-family'),
+                            ff.style.length,
+                            pg.style.margin];
+                });
+                st.remove();
+                return o;
+            })(),
             // 传感器构造器（WebKit 不可构造）与 iOS 专有罗盘属性。
             // 两个构造器都带 [SecureContext]：非安全上下文（start_url 外网不通时
             // 页面停在 chrome-error://chromewebdata/）上真机 WebKit 同样缺席
@@ -6848,6 +6925,33 @@ async def main() -> int:
                 and eng.get("tcRoundtrip") == ["", "none", "", "touch"]),
             "CSS：非法值静默忽略（不覆盖旧值）": (
                 eng.get("tcSetterInvalidIgnored") == "none"),
+            # F-223：三族的形状面（存在性在 gated26「44 名」里）。低版本
+            # profile 上三族缺席，探针只回 {P,F,G: false}，这里整条不作判据。
+            "CSS 描述符三族：实例重指 + 字符串层 + CSSValue 形状（F-223）": (
+                (lambda d: (not d.get("P") and not d.get("F")
+                            and not d.get("G"))
+                           or (
+                    d.get("ins") == 3
+                    and d.get("ruleNames") == ["CSSFontFaceRule", "CSSPageRule",
+                                               "CSSStyleRule"]
+                    and d.get("proto") == [True, True, True]
+                    and d.get("names") == ["CSSStyleProperties",
+                                           "CSSFontFaceDescriptors",
+                                           "CSSPageDescriptors"]
+                    and d.get("ff") == ["Arial Black", "Arial Black",
+                                        'url("a.woff")', "U+0-ff", "U+0-ff", 3,
+                                        "font-family: Arial Black; "
+                                        'src: url("a.woff"); '
+                                        "unicode-range: U+0-ff;"]
+                    and d.get("pg") == ["a4", "a4", "1cm",
+                                        "size: a4; margin: 1cm;"]
+                    and d.get("vals") == [[2, 1, 3], [1, 19], [2, 1, 3],
+                                          [1, 21], None]
+                    # 别处一次 WebKit 专有写入后，描述符声明的原型与内容
+                    # 都必须原样（F-98 索引层与三族重指的同链冲突回归）。
+                    and d.get("after") == [True, True, "700",
+                                           "Arial Black", 4, "1cm"]))
+                (eng.get("cspDesc") or {})),
             "传感器：new DeviceMotionEvent/DeviceOrientationEvent 抛 TypeError": (
                 eng.get("dmeCtorThrows") == "TypeError"
                 and eng.get("doeCtorThrows") == "TypeError"),
