@@ -16937,6 +16937,9 @@ __SVG_SRC__
             } catch (e) {}
         }
 
+        // F-224：处理器安装器在补成员段内定义，但重排要等成员删除之后再补调
+        // 一次（见 __protoOrder 上方），故提升到本作用域。
+        var __installHandlers = null;
         // ---- 补成员：真机有、Chromium 没有的 WebKit 面（F-25 / F-36）----
         // 与下面的删除清单是反向机制。清单与取值口径见指纹库 _IOS_ADD_SPEC
         // （全部取自 macOS WebKit 27 实测，与 iPhone Safari 同一 WebKit 源码）：
@@ -18406,7 +18409,7 @@ __SVG_SRC__
                 // 访问器（实测 fp-chromium 148：init 脚本里改完立即生效，但 DCL
                 // 一到又回到 enumerable:true），因此安装函数要能重入，并在 DCL
                 // 与 load 时各补一次。
-                var __installHandlers = function () {
+                __installHandlers = function () {
                     (__add.handlers || []).forEach(function (h) {
                         var host = (h.ctor === 'window') ? window
                             : (window[h.ctor] && window[h.ctor].prototype);
@@ -20026,6 +20029,14 @@ __SVG_SRC__
                 }
             }
         }
+
+        // F-224：处理器安装器在补成员段里已经跑过一轮，但那时 onbeforecopy/
+        // cut/paste 还能从 Element.prototype 继承到，`in` 判定为真，只纠正
+        // 可枚举性、不建自有访问器。上面删除段把父类那三个删掉后，它们要等
+        // 微任务/DCL/load 的补装才落到 HTMLElement 上——晚于下面的重排，只能
+        // 排在表尾（真机第 23–25 位，仿真第 149–151 位）。这里补调一次，让
+        // 重排能看到它们；后续补装命中已有自有访问器，只动可枚举性，位置不变。
+        try { if (__installHandlers) { __installHandlers(); } } catch (e) {}
 
         // ---- 原型成员枚举顺序 ----
         // 放在删除段之后：按目标顺序重定义时，已被删掉的成员自然缺席。

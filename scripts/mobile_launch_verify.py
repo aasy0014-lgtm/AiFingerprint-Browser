@@ -2283,6 +2283,11 @@ STATE_JS = """async () => {
                     return {hosts: out, before: String(before),
                             assign: after === fn, reset: window.oncopy === null};
                 })(),
+                // F-224：HTMLElement.prototype 的自有成员顺序。Blink 自有序
+                // （constructor 排尾、offset* 与 popover 位置全错），重排表
+                // （_IOS_PROTO_ORDER）与前后时序（处理器安装 vs 成员删除 vs
+                // 重排）任一环节出错都会在这里显形。
+                htOrder: Object.getOwnPropertyNames(HTMLElement.prototype),
                 globals: (() => {
                     // F-77 D3 三个全局项的真机形态：webkitIndexedDB 是只读
                     // getter（同一对象）、openDatabase 是 get/set 访问器且
@@ -4016,6 +4021,47 @@ HEAL_PROBE_JS = (
     " coarse: matchMedia('(pointer: coarse)').matches,"
     " plat: (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform }))()"
 )
+
+# F-224：HTMLElement.prototype 的目标自有成员序。真机 WebKit 27.2 移动上下文
+# 实测 151 名（/tmp/htkeys2/wk.json），此处在其第 12 位插 autocapitalize——
+# 真机基线里没有它（BCD safari_ios=10.3，§60 决定保留），按 HTMLElement.idl
+# 的位置（spellcheck 之后）。顺序表同时是成员白名单：缺一个就会被重排删掉。
+_HTM_PROTO_ORDER = [
+    "constructor", "title", "lang", "translate", "dir", "cue", "cuebackground",
+    "hidden", "accessKey", "accessKeyLabel", "draggable", "spellcheck",
+    "autocapitalize", "innerText", "inert", "headingOffset", "headingReset",
+    "popover", "outerText", "autocorrect", "webkitdropzone", "writingSuggestions",
+    "style", "attributeStyleMap", "onbeforecopy", "onbeforecut", "onbeforepaste",
+    "contentEditable", "enterKeyHint", "isContentEditable", "inputMode",
+    "onabort", "onauxclick", "onbeforeinput", "onbeforematch", "onbeforetoggle",
+    "onblur", "oncancel", "oncanplay", "oncanplaythrough", "onchange", "onclick",
+    "onclose", "oncommand", "oncontentvisibilityautostatechange", "oncontextmenu",
+    "oncopy", "oncuechange", "oncut", "ondblclick", "ondrag", "ondragend",
+    "ondragenter", "ondragleave", "ondragover", "ondragstart", "ondrop",
+    "ondurationchange", "onemptied", "onended", "onerror", "onfocus",
+    "onformdata", "oninput", "oninvalid", "onkeydown", "onkeypress", "onkeyup",
+    "onload", "onloadeddata", "onloadedmetadata", "onloadstart", "onmousedown",
+    "onmouseenter", "onmouseleave", "onmousemove", "onmouseout", "onmouseover",
+    "onmouseup", "onpaste", "onpause", "onplay", "onplaying", "onprogress",
+    "onratechange", "onreset", "onresize", "onscroll", "onscrollend",
+    "onsecuritypolicyviolation", "onseeked", "onseeking", "onselect",
+    "onslotchange", "onstalled", "onsubmit", "onsuspend", "ontimeupdate",
+    "ontoggle", "onvolumechange", "onwaiting", "onwebkitanimationend",
+    "onwebkitanimationiteration", "onwebkitanimationstart",
+    "onwebkittransitionend", "onwheel", "onmousewheel", "ontouchcancel",
+    "ontouchend", "ontouchmove", "ontouchstart", "ontouchforcechange",
+    "onwebkitmouseforcechanged", "onwebkitmouseforcedown",
+    "onwebkitmouseforcewillbegin", "onwebkitmouseforceup", "onanimationstart",
+    "onanimationiteration", "onanimationend", "onanimationcancel",
+    "ontransitionrun", "ontransitionstart", "ontransitionend",
+    "ontransitioncancel", "ongotpointercapture", "onlostpointercapture",
+    "onpointerdown", "onpointermove", "onpointerup", "onpointercancel",
+    "onpointerover", "onpointerout", "onpointerenter", "onpointerleave",
+    "onselectstart", "onselectionchange", "offsetParent", "offsetTop",
+    "offsetLeft", "offsetWidth", "offsetHeight", "dataset", "nonce", "autofocus",
+    "tabIndex", "click", "attachInternals", "showPopover", "hidePopover",
+    "togglePopover", "focus", "blur",
+]
 
 
 async def heal_test(manager, profile_id: str, ws_endpoint: str) -> dict:
@@ -5909,6 +5955,17 @@ async def main() -> int:
                               "onwebkitmouseforceup", "onwebkitmouseforcewillbegin",
                               "ontouchforcechange", "ontouchstart", "ontouchmove",
                               "ontouchend", "ontouchcancel"))),
+            # F-224：HTMLElement.prototype 的自有成员顺序。真机 151 名 +
+            # autocapitalize（§60 保留），顺序取自 HTMLElement.idl 与各 mixin
+            # 的 include 序。/tmp/htkeys2 实测过三种回归：重排表缺行（成员被
+            # 当白名单外删掉）、处理器安装晚于重排（onbeforecopy/cut/paste
+            # 落到表尾而非 23–25）、constructor 排尾（Blink 自有序）。
+            # headingOffset/headingReset 走 HeadingOffsetEnabled（iOS 26 起，
+            # 注入器按行级 min 门控），低版本档案上必须缺席。
+            "补成员：HTMLElement.prototype 成员顺序为 WebKit 序（F-224）": (
+                (state.get("addMembers") or {}).get("htOrder")
+                == [n for n in _HTM_PROTO_ORDER
+                    if _ios_at_least(26) or n not in ("headingOffset", "headingReset")]),
             "补成员：媒体面 fastSeek / audioTracks / getStartDate / 播放质量": (
                 (state.get("addMembers") or {}).get("media", {}).get("fastSeek") is True
                 and (state.get("addMembers") or {}).get("media", {}).get("audioTracks")

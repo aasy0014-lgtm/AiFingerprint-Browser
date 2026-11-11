@@ -2057,6 +2057,28 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "HTMLCollection":          "constructor,length,item,namedItem",
     "HTMLDivElement":          "constructor,align",
     "HTMLFormElement":         "constructor,acceptCharset,action,autocomplete,enctype,encoding,method,name,noValidate,target,rel,relList,elements,length,submit,requestSubmit,reset,checkValidity,reportValidity",
+    # F-224：HTMLElement 的顺序此前没收录（§83 遗留第三条），仿真实例按 Blink
+    # 自有序枚举（152 名，constructor 排尾、offset* 与 popover 位置全错，逐位可判）。
+    # 真机 151 名（/tmp/htkeys2 的 WebKit 27.2 移动上下文实测），顺序取自
+    # HTMLElement.idl 的 IDL 序 + 各 mixin 的 include 序。
+    # 唯一不一致是 `autocapitalize`：真机基线缺席（BCD safari_ios=10.3，保留，
+    # 见 §60「已排除对照」），按 IDL 位置（spellcheck 之后）插入白名单，
+    # 否则重排会把它整块删掉。
+    # 顺序表同时是成员白名单：Blink 侧多出来的成员会被这段重排删掉，所以这里
+    # 必须把真机 151 名 + autocapitalize 一个不落地列全。
+    "HTMLElement":             (
+        "constructor,title,lang,translate,dir,cue,cuebackground,hidden,accessKey,accessKeyLabel,draggable,spellcheck,autocapitalize,"
+        "innerText,inert,headingOffset,headingReset,popover,outerText,autocorrect,webkitdropzone,writingSuggestions,style,attributeStyleMap,onbeforecopy,onbeforecut,"
+        "onbeforepaste,contentEditable,enterKeyHint,isContentEditable,inputMode,onabort,onauxclick,onbeforeinput,onbeforematch,onbeforetoggle,onblur,oncancel,oncanplay,"
+        "oncanplaythrough,onchange,onclick,onclose,oncommand,oncontentvisibilityautostatechange,oncontextmenu,oncopy,oncuechange,oncut,ondblclick,ondrag,ondragend,"
+        "ondragenter,ondragleave,ondragover,ondragstart,ondrop,ondurationchange,onemptied,onended,onerror,onfocus,onformdata,oninput,oninvalid,"
+        "onkeydown,onkeypress,onkeyup,onload,onloadeddata,onloadedmetadata,onloadstart,onmousedown,onmouseenter,onmouseleave,onmousemove,onmouseout,onmouseover,"
+        "onmouseup,onpaste,onpause,onplay,onplaying,onprogress,onratechange,onreset,onresize,onscroll,onscrollend,onsecuritypolicyviolation,onseeked,"
+        "onseeking,onselect,onslotchange,onstalled,onsubmit,onsuspend,ontimeupdate,ontoggle,onvolumechange,onwaiting,onwebkitanimationend,onwebkitanimationiteration,onwebkitanimationstart,"
+        "onwebkittransitionend,onwheel,onmousewheel,ontouchcancel,ontouchend,ontouchmove,ontouchstart,ontouchforcechange,onwebkitmouseforcechanged,onwebkitmouseforcedown,onwebkitmouseforcewillbegin,onwebkitmouseforceup,onanimationstart,"
+        "onanimationiteration,onanimationend,onanimationcancel,ontransitionrun,ontransitionstart,ontransitionend,ontransitioncancel,ongotpointercapture,onlostpointercapture,onpointerdown,onpointermove,onpointerup,onpointercancel,"
+        "onpointerover,onpointerout,onpointerenter,onpointerleave,onselectstart,onselectionchange,offsetParent,offsetTop,offsetLeft,offsetWidth,offsetHeight,dataset,nonce,"
+        "autofocus,tabIndex,click,attachInternals,showPopover,hidePopover,togglePopover,focus,blur"),
     "HTMLIFrameElement":       "constructor,src,srcdoc,name,sandbox,allow,allowFullscreen,width,height,referrerPolicy,loading,contentDocument,contentWindow,align,scrolling,frameBorder,longDesc,marginHeight,marginWidth,getSVGDocument",
     "HTMLImageElement":        "constructor,alt,src,srcset,sizes,crossOrigin,useMap,isMap,width,height,naturalHeight,naturalWidth,complete,currentSrc,referrerPolicy,decoding,loading,name,lowsrc,align,hspace,vspace,longDesc,border,fetchPriority,x,y,decode",
     "HTMLScriptElement":       "constructor,text,innerText,textContent,htmlFor,event,charset,async,defer,src,type,crossOrigin,noModule,integrity,referrerPolicy,fetchPriority,blocking",
