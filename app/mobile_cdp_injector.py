@@ -20053,7 +20053,10 @@ __SVG_SRC__
             var __poProto = __poCtor.prototype;
             var __poWant = String(__protoOrder[__poName]).split(',');
             try {
-                var __poDescs = {};
+                // 无原型缓存：重排 Object.prototype 时 __proto__ 是自有键，
+                // 用 {} 会走继承的 setter（__proto__ 成不了自有键，且缓存自身
+                // 的 [[Prototype]] 被改写），重排后 Object.prototype 丢 __proto__。
+                var __poDescs = Object.create(null);
                 var __poNames = Object.getOwnPropertyNames(__poProto);
                 for (var __pi = 0; __pi < __poNames.length; __pi++) {
                     var __pd = Object.getOwnPropertyDescriptor(__poProto, __poNames[__pi]);

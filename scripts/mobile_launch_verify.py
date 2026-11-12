@@ -61,7 +61,27 @@ from app.mobile_cdp_injector import (
     derive_spec,
     sec_ch_headers,
 )
-from app.mobile_fingerprints import _ios_av1_capable, _IOS_WORKER_NAV_PROTO
+from app.mobile_fingerprints import (
+    _ios_av1_capable, _IOS_PROTO_ORDER, _IOS_PROTO_ORDER_IPAD, _IOS_WORKER_NAV_PROTO,
+)
+
+# F-225：原型成员序批量探针。只回传顺序表里那些构造器的自有成员名——全量
+# 无排序扫描约 390 KB，没必要。构造器取不到（版本门控删掉了全局）或
+# prototype 为空时回 null，与「表里还有、版本上应缺席」的期望对齐。
+PROTO_ORDER_PROBE_JS = """(names) => {
+  const out = {};
+  for (const n of names) {
+    let v = null;
+    try { v = window[n]; } catch (e) { out[n] = null; continue; }
+    let p = null;
+    try { p = v && v.prototype; } catch (e) { out[n] = null; continue; }
+    if (!p) { out[n] = null; continue; }
+    let pn = null;
+    try { pn = Object.getOwnPropertyNames(p); } catch (e) {}
+    out[n] = pn;
+  }
+  return out;
+}"""
 
 STATE_JS = """async () => {
     const nav = navigator;
@@ -4281,6 +4301,17 @@ async def main() -> int:
         await page.route("https://probe.test/**", on_route)
         await page.goto("https://probe.test/", wait_until="domcontentloaded")
         state = await page.evaluate(STATE_JS)
+        # F-225：原型成员序全量核对。构造器名单取本轮下发的顺序表
+        # （iPad 档案上 Element 那一行多出全屏族），按 derive_spec 的结果再
+        # 剔一遍版本门控——removeGlobals 里的构造器在真机上整个不存在。
+        try:
+            _po_spec = derive_spec(fpd, target_os)
+            _po_table = _po_spec.get("protoOrder") or {}
+            _po_gone = set(_po_spec.get("removeGlobals") or [])
+            _po_probe = sorted(k for k in _po_table if k not in _po_gone)
+            state["protoNames"] = await page.evaluate(PROTO_ORDER_PROBE_JS, _po_probe)
+        except Exception as exc:  # noqa: BLE001
+            state["protoNames"] = {"__error__": str(exc)}
         # WebAuthn 平台认证器两个口径（同步采样点拿不到 Promise 值）
         try:
             state["uvpaa"] = await page.evaluate(
@@ -4505,6 +4536,33 @@ async def main() -> int:
         """F-86：读仿真会话的 UA 竞态兜底次数（环境已停止 → 取 0）。"""
         sess = (heal_state or {}).get("ua_guard_count")
         return int(sess or 0)
+
+    def _proto_order_ok() -> bool:
+        """F-225：顺序表逐构造器核对实测成员序。"""
+        table = runtime_spec.get("protoOrder") or {}
+        if not table:
+            return True
+        seen = state.get("protoNames") or {}
+        drops = runtime_spec.get("dropMembers") or {}
+        gone = set(runtime_spec.get("removeGlobals") or [])
+        # 顺序表只重排既有成员、不补建，故「表里有、实现上刻意不定义」的
+        # 成员必须从期望里剔掉，否则顺序对也会判假。目前只有一处：CriOS 是
+        # WKWebView 壳，navigator.standalone 未定义（见注入器 D.iosChrome 分支，
+        # 真机校准另案）。
+        absent = {("Navigator", "standalone")} if runtime_spec.get("iosChrome") else set()
+        for ctor, want in table.items():
+            if ctor in gone:
+                if seen.get(ctor) is not None:
+                    return False
+                continue
+            got = seen.get(ctor)
+            if not isinstance(got, list):
+                return False
+            drop = set(drops.get(ctor) or []) | {
+                m for (c, m) in absent if c == ctor}
+            if got != [n for n in str(want).split(",") if n not in drop]:
+                return False
+        return True
 
     checks: dict[str, bool] = {
         "已按 start_url 导航": "example.com" in (start_url_href or ""),
@@ -5966,6 +6024,14 @@ async def main() -> int:
                 (state.get("addMembers") or {}).get("htOrder")
                 == [n for n in _HTM_PROTO_ORDER
                     if _ios_at_least(26) or n not in ("headingOffset", "headingReset")]),
+            # F-225：顺序表全量核对。期望直接取自运行时下发的 protoOrder
+            # （唯一真源；Android 是 {}，断言恒真），按 dropMembers 剔掉该
+            # 版本上被删除的成员（只有 MediaDevices/getDisplayMedia 在 <27 分叉），
+            # removeGlobals 里的构造器整个不存在、探针必须回 null。
+            # 顺序表同时是成员白名单，所以「少一个成员」和「顺序错一位」都在
+            # 这里显形。
+            "补成员：原型成员序为 WebKit 序（F-225，%d 个构造器）"
+            % len(runtime_spec.get("protoOrder") or {}): _proto_order_ok(),
             "补成员：媒体面 fastSeek / audioTracks / getStartDate / 播放质量": (
                 (state.get("addMembers") or {}).get("media", {}).get("fastSeek") is True
                 and (state.get("addMembers") or {}).get("media", {}).get("audioTracks")
