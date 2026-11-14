@@ -156,7 +156,7 @@ def _kernel_browser() -> Optional[Dict[str, Any]]:
     """内核实测的 Chromium 版本（首选）。
 
     UA / UA-CH 声称的 Chrome 版本必须与内核引擎一致：检测站会做
-    feature 探测（引擎实际版本）与 UA 版本比对，声称 156 而引擎是 148
+    feature 探测（引擎实际版本）与 UA 版本比对，声称 160 而引擎是 152
     会直接命中「浏览器版本不同」。内核版本随安装包变化，这里动态读取，
     未安装内核时回退到库内版本池（仅用于无内核环境生成指纹）。
     """
@@ -734,7 +734,9 @@ _IOS_REMOVE_NAV_PROPS = [
     "connection", "userAgentData", "getBattery", "deviceMemory",
     "serial", "usb", "hid", "bluetooth", "keyboard", "requestMIDIAccess",
     "presentation", "getInstalledRelatedApps", "vibrate",
-    # F-04：WebKit 27.2 实测已无、桌面 Chromium 148 仍带的成员。前两项
+    # F-04：WebKit 27.2 实测已无、桌面 Chromium 148 仍带的成员（152 原生内核实测
+    # 仍在：本清单 25 项逐条 `'x' in navigator` 全为 true，删除无一成为冗余）。
+    # 前两项
     # 在 BCD 里记的是「移除」（doNotTrack 7、getUserMedia 12），后三项
     # 是 Chromium 专有面（Scheduling API / Storage Buckets / PWA 标题栏）。
     "doNotTrack", "getUserMedia", "webkitGetUserMedia",
@@ -750,6 +752,10 @@ _IOS_REMOVE_NAV_PROPS = [
     # navigator.setAppBadge/clearAppBadge 均为 undefined。BCD 记的 16.4 是
     # Home Screen Web App 口径，普通浏览上下文不暴露。
     "setAppBadge", "clearAppBadge",
+    # F-220：cpuPerformance 是 Chromium 专有的 CPU 性能档位（BCD
+    # safari=false），真机取 undefined；仿真侧是 number——`typeof
+    # navigator.cpuPerformance` 一行判据。
+    "cpuPerformance",
 ]
 
 # Android Chrome 不存在、需从桌面内核上抹掉的 Navigator 属性（WebHID 仅桌面，
@@ -923,6 +929,8 @@ _ANDROID_DOWNLINK_MAX_MBPS = 1300.0
 # 扩展集来源：内核在移动 GPU 上会导出的 WebGL1 扩展（Chrome 148 实测集
 # 合中剔除桌面专属项）。缺失项由注入层从 getSupportedExtensions() 过滤，
 # getExtension() 对过滤项返回 null（与「驱动不导出」同语义）。
+# 152 复核：原始内核（ANGLE Metal，无注入）getSupportedExtensions() 共 39 项，
+# 下方 _GL_EXT_DESKTOP_ONLY 的 7 项全部仍在，过滤依旧必要——剔除清单未过时。
 _GL_EXT_DESKTOP_ONLY = (
     # 桌面 D3D/OpenGL 纹理压缩（DXT/BC 家族）——移动 GPU 不导出
     "WEBGL_compressed_texture_s3tc",
@@ -1114,6 +1122,13 @@ _IOS_REMOVE_GLOBALS = [
     "External", "external", "crashReport", "viewport", "credentialless",
     "InputDeviceCapabilities", "isExtended",
     "NavigatorUAData", "NetworkInformation",
+    # F-220：Blink 专有的接口对象，WebKit main 与 iOS 27 均无（基线
+    # `typeof window.X === 'undefined'`，仿真侧 `function`——一行即可判出）。
+    # 逐项过 BCD：全部 chrome=true、safari=false；`NodeRange`/`OpaqueRange`
+    # 无 BCD 记录，按运行期基线取差集。
+    "CSSPseudoElement", "HTMLUserMediaElement", "InteractionContentfulPaint",
+    "PerformanceSoftNavigation", "PermissionsPolicy",
+    "NodeRange", "OpaqueRange",
     "BackgroundFetchManager", "SyncManager", "BeforeInstallPromptEvent",
     "WindowControlsOverlay", "requestIdleCallback", "cancelIdleCallback",
     "EditContext", "TextFormat", "TextUpdateEvent", "CharacterBoundsUpdateEvent",
@@ -1361,9 +1376,35 @@ _ANDROID_REMOVE_WORKER_GLOBALS = ["FileSystemObserver"]
 #              instances of X / Can only call X.m on instances of X）；
 #              缺省沿用注入器既有的 DOM 文案 'Illegal invocation'
 #   noBrand    真机不做接收者校验的成员（传 {} 也照常返回，实测）
+#   repair     内核已原生暴露同名接口：保留它的原型和成员，只换构造语义 +
+#              补缺口成员。不带 repair 的条目会被注入器的
+#              `existing && !repair` 直接跳过，规格就成了死条目。
+#   native     repair 的构造交回原生构造器（Reflect.construct）。用于
+#              「每个访问器都带 C++ 品牌校验、合成实例读属性直接抛」的接口
+#              （WebCodecs 四个）——这类接口只错文案，不能连实例一起换掉。
 _IOS_WORKER_ADD_INTERFACES: Dict[str, Any] = {
-    # ---- WebCodecs（WebKit 的 Worker 侧比 Chromium 多 Audio/VideoDecoder+Encoder）----
+    # ---- WebCodecs ----
+    # 原注释「WebKit 的 Worker 侧比 Chromium 多 Audio/VideoDecoder+Encoder」
+    # 是 148 时代的差集口径，已失效：152 内核实测这四个名字在
+    # DedicatedWorkerGlobalScope 上自有存在。逐轴对比（152 原生 vs
+    # Playwright WebKit 26.5，同一探针 /tmp/fb152s/shape.py、wk_shape.py）：
+    # length / 父构造器(EventTarget) / Symbol.toStringTag / 静态
+    # isConfigSupported / 9 个原型成员（含 ondequeue）/ 全局描述符
+    # {w:true,e:false,c:true} 全部相同，唯一差异是两条构造器 TypeError 的
+    # 措辞（Blink 带 Failed to construct 'X': 前缀，真机是裸文案）。
+    # 因此只补 repair+native：换文案、保留原生实例。若只加 repair 不加
+    # native，注入器会 Object.create(原型) 造合成对象，`.state` 直接抛
+    # Illegal invocation——比现状更糟。页面侧同一口径由 _IOS_ADD_SPEC
+    # 的四个同名 repair 条目负责（F-132 已把静态面换成 WebKit 真值表）。
+    # ⚠️ 时序（/tmp/fb152s 直播复测，见清单 §69）：这四个名字是内核在
+    # 「Worker 首脚本开始」时才装到全局上的，暂停态 Runtime.evaluate 里
+    # `typeof self.AudioDecoder` 恒为 undefined——所以暂停态那层的 repair
+    # 对它们走不到（只会补出一个随后被原生安装覆盖的合成构造器）。真正生效
+    # 的是插桩断点晚层：build_worker_late_patch 把 repair 条目下发成
+    # `D.ctorMsg`，由 _WORKER_LATE_TEMPLATE 换文案。本表的 repair+native
+    # 仍是数据源与低层保险（内核若在某个版本提前安装，暂停态即刻接管）。
     "AudioDecoder": {"construct": "args", "length": 1, "extends": "EventTarget",
+                     "repair": True, "native": True,
                      "init": {"state": "unconfigured", "decodeQueueSize": 0},
                      "members": ["state", "decodeQueueSize", "=ondequeue",
                                  "!configure:1", "!decode:1", "!flush",
@@ -1371,6 +1412,7 @@ _IOS_WORKER_ADD_INTERFACES: Dict[str, Any] = {
                      "noBrand": ["flush"],
                      "statics": ["!isConfigSupported"]},
     "AudioEncoder": {"construct": "args", "length": 1, "extends": "EventTarget",
+                     "repair": True, "native": True,
                      "init": {"state": "unconfigured", "encodeQueueSize": 0},
                      "members": ["state", "encodeQueueSize", "=ondequeue",
                                  "!configure:1", "!encode:1", "!flush",
@@ -1378,6 +1420,7 @@ _IOS_WORKER_ADD_INTERFACES: Dict[str, Any] = {
                      "noBrand": ["flush"],
                      "statics": ["!isConfigSupported"]},
     "VideoDecoder": {"construct": "args", "length": 1, "extends": "EventTarget",
+                     "repair": True, "native": True,
                      "init": {"state": "unconfigured", "decodeQueueSize": 0},
                      "members": ["state", "decodeQueueSize", "=ondequeue",
                                  "!configure:1", "!decode:1", "!flush",
@@ -1385,6 +1428,7 @@ _IOS_WORKER_ADD_INTERFACES: Dict[str, Any] = {
                      "noBrand": ["flush"],
                      "statics": ["!isConfigSupported"]},
     "VideoEncoder": {"construct": "args", "length": 1, "extends": "EventTarget",
+                     "repair": True, "native": True,
                      "init": {"state": "unconfigured", "encodeQueueSize": 0},
                      "members": ["state", "encodeQueueSize", "=ondequeue",
                                  "!configure:1", "!encode:1", "!flush",
@@ -1430,14 +1474,31 @@ _IOS_WORKER_ADD_INTERFACES: Dict[str, Any] = {
                             "init": {"muted": False},
                             "members": ["writable", "=muted", "track"]},
     # ---- 规范内、Chromium Worker 侧缺失的杂项 ----
+    # NavigationPreloadManager 在 152 的 Worker 作用域里已自有存在（原注释
+    # 「Chromium Worker 侧缺失」对它不成立），5 个成员和 length 0 都与真机
+    # 一致，只差 new 的文案（Blink `Failed to construct 'X': Illegal
+    # constructor` vs 真机裸 `Illegal constructor`）。construct 是 illegal，
+    # 构造陷阱在造合成对象之前就抛，所以 repair 无需 native。
+    # 同 WebCodecs：本名也是内核在「Worker 首脚本开始」时才装的，接管实际
+    # 发生在晚层 ctorMsg。另注意 Blink 的 illegal 构造器 [[Call]] 抛裸
+    # `Illegal constructor`、[[Construct]] 才抛长句——只探 [[Call]] 会漏掉
+    # 这一类（§69 的第一版就栽在这里），判定要以无参 `new` 的文案为准。
     "NavigationPreloadManager": {"construct": "illegal", "length": 0,
+                                 "repair": True,
                                  "members": ["!enable", "!disable",
                                              "!setHeaderValue:1", "!getState"],
                                  "noBrand": ["enable", "disable",
                                              "setHeaderValue", "getState"]},
     "Report": {"construct": "illegal", "length": 0,
                "members": ["type", "url", "body", "!toJSON"]},
+    # 与页面同名条目同口径（见 _IOS_ADD_SPEC 里 FontFaceSet 的 repair 注释）：
+    # 152 的 Worker 作用域也自有 FontFaceSet，length 仍是 Blink 的 0、两条
+    # 构造文案都带 Blink 前缀，而真机 WebKit 26.5 实测 length 1、
+    # new → Illegal constructor、无 new → Constructor requires 'new' operator。
+    # 17 个原型成员与真机逐字相同，repair 只动构造语义，self.fonts 的
+    # 原型恒等关系保持原生。
     "FontFaceSet": {"construct": "illegal", "length": 1, "noNew": "args",
+                    "repair": True,
                     "extends": "EventTarget",
                     "members": ["size", "=onloading", "=onloadingdone",
                                 "=onloadingerror", "ready", "status",
@@ -1659,7 +1720,7 @@ _IOS_DROP_PROTO_MEMBERS: Dict[str, List[str]] = {
         "variationSettings", "variant",
     ],
     # BCD incremental：safari_ios removed 17.2
-    "HTMLInputElement": ["incremental"],
+    "HTMLInputElement": ["incremental", "createValueRange"],
     # BCD pointerevents.persistentDeviceId：safari_ios=false
     "PointerEvent": ["persistentDeviceId"],
     # BCD 均 safari_ios=false
@@ -1710,7 +1771,8 @@ _IOS_DROP_PROTO_MEMBERS: Dict[str, List[str]] = {
     # also makes the injected type/angle state look internally inconsistent.
     "ScreenOrientation": ["lock", "unlock"],
     "OffscreenCanvas": ["oncontextlost", "oncontextrestored"],
-    "ShadowRoot": ["getSelection", "pointerLockElement", "setHTML"],
+    "ShadowRoot": ["getSelection", "pointerLockElement", "setHTML",
+                   "referenceTarget"],
     "VideoFrame": ["flip", "rotation", "metadata"],
     # F-102：Blink 的 ServiceWorkerRegistration 扩展成员。前五项是 BCD
     # safari_ios=false 的 Blink 专有面；pushManager / cookies 同为 pref 门控
@@ -1765,24 +1827,39 @@ _IOS_DROP_PROTO_MEMBERS: Dict[str, List[str]] = {
     ],
     # F-103：Capture Handle 是桌面 Chrome 专有面——BCD 对 safari_ios 与
     # chrome_android 都是 false，因此这是少数「Android 也漏」的成员。
-    "MediaStreamTrack": ["getCaptureHandle", "oncapturehandlechange"],
-    # F-104：Canvas 2D 的 Blink 专有属性面。filter 自 iOS 18 起真机有
-    # （BCD safari_ios=18），不在此列。
+    "MediaStreamTrack": ["getCaptureHandle", "oncapturehandlechange", "stats"],
+    # F-104：Canvas 2D 的 Blink 专有属性面。
+    # F-226：filter 也在此列。它的 IDL 来自 `includes CanvasFilters`
+    # （CanvasRenderingContext2D.idl:73），而 WebKit 的 Unified.yaml
+    # 里 `CanvasFiltersEnabled: defaultValue: false`（:1460-1467），
+    # 该 mixin 永不生成——真机原型与实例两侧都没有 filter
+    # （p_f226c / r41 实测）。旧注释「filter 自 iOS 18 起真机有」是
+    # BCD 的 `canvas_filter` 误读，已证伪。
     "CanvasRenderingContext2D": [
         "fontKerning", "fontStretch", "fontVariantCaps", "isContextLost",
-        "lang", "textRendering",
+        "lang", "textRendering", "filter",
     ],
     # F-105：零散 Blink 原型成员。Element.ariaNotify 自 iOS 27 起真机有，
     # 不在此列；Element 与 Document 的 startViewTransition 见上方。
     "MediaMetadata": ["chapterInfo"],
     "MediaRecorder": ["audioBitrateMode"],
     "MediaKeys": ["getStatusForPolicy"],
-    "Request": ["isHistoryNavigation", "targetAddressSpace"],
-    # F-108：Blink 的媒体元素扩展。webkit*Decoded* 计数器是真机面，勿删。
-    "HTMLMediaElement": ["captureStream", "controlsList", "loading"],
+    "Request": ["isHistoryNavigation", "targetAddressSpace", "duplex"],
+    # F-108：Blink 的媒体元素扩展。F-226 修正：webkit*Decoded* 四位计数器
+    # 在真机上也没有——它们挂在 `[Conditional=MEDIA_STATISTICS]` 下，
+    # 而 `ENABLE_MEDIA_STATISTICS` 全局为 0（PlatformEnable.h:382-383，
+    # Cocoa 无覆写），故 MEDIA_STATISTICS 永不定义。旧注释「真机面，勿删」
+    # 是错的，已按 WebKit 源码 + p_f226c 实测（原型与实例两向皆缺）纠正。
+    "HTMLMediaElement": [
+        "captureStream", "controlsList", "loading",
+        "webkitAudioDecodedByteCount", "webkitVideoDecodedByteCount",
+    ],
     # F-109：webkitSpeechRecognition 构造器本身 iOS 真机有，只清成员；
     # grammars 在 Chrome Android 33 起是真机面，Android 侧另表处理。
-    "webkitSpeechRecognition": ["grammars", "phrases", "processLocally"],
+    "webkitSpeechRecognition": [
+        "grammars", "phrases", "processLocally",
+        "unspokenPunctuation", "quality",
+    ],
     # F-114：HTMLElement 落点的事件处理器（F-08/F-71 只删了 window/Document）。
     # ontouch*/ongesture* 是 iOS 真机面，勿删。
     "HTMLElement": [
@@ -1790,6 +1867,9 @@ _IOS_DROP_PROTO_MEMBERS: Dict[str, List[str]] = {
         "onpointerrawupdate", "onscrollsnapchange", "onscrollsnapchanging",
         # F-105：Chromium 的 EditContext / 虚拟键盘策略反射属性。
         "editContext", "virtualKeyboardPolicy",
+        # F-220：focusGroup* 是 Blink 的焦点组 API（BCD safari=false，
+        # chrome=132+ 的 `focusgroup` 属性面），WebKit 无。
+        "focusGroup", "focusGroupStart",
     ],
     # F-17 附带项：Chromium 的 AudioContext 输出设备选择 / 播放统计面
     # （BCD safari_ios=false）。注意这些成员实际定义在 BaseAudioContext /
@@ -1827,6 +1907,110 @@ _IOS_DROP_PROTO_MEMBERS: Dict[str, List[str]] = {
     # _IOS_REMOVE_GLOBALS 里 GamepadHapticActuator 的取证）。WebKit 是
     # partial 接口声明，成员落在 Gamepad.prototype 上；Blink 同位置，按名删。
     "Gamepad": ["vibrationActuator"],
+    # ---- F-226：成员集合差集普查的「多成员」侧 ----
+    # 口径：oracle = Playwright WebKit（iPhone 14 profile，iOS 27.0.1），
+    # sim = fp-chromium 常驻会话，两边对同一批全局原型取
+    # Object.getOwnPropertyNames。81 个原型集合不同；本轮先处理「仿真多出」
+    # 的成员（这里是全部 44 个多成员原型），同轮补上「仿真缺失」的成员
+    # （见 _IOS_ADD_SPEC['protos'] / ['constants'] / ['handlers']）。
+    # 下列每一名都在 /tmp/ord216 的 setdiff2.json + p_final.py 里双向核过：
+    # WebKit 原型上既非自有、也不在原型链的任何一级（`n in proto` = false）。
+    #
+    # 删除是永久且不可逆的（表外的可配置成员会被 __protoOrder 一并清掉），
+    # 所以「方向存疑」的一律不进表——见下方 _IOS_KEEP 说明。
+    "AnimationEvent": ["pseudoTarget"],
+    "TransitionEvent": ["pseudoTarget"],
+    # Blink 的 CSSFontFeatureValuesRule 把六个 font-variant 子描述符直接挂
+    # 在规则原型上；WebKit 只把它们放在 CSSFontFeatureValuesMap 里。
+    "CSSFontFeatureValuesRule": [
+        "annotation", "ornaments", "stylistic", "swash",
+        "characterVariant", "styleset",
+    ],
+    "DataTransferItem": ["getAsFileSystemHandle"],
+    "DocumentFragment": ["moveBefore"],
+    # 文件系统整族在 WebKit 里只有读面（kind/name/isSameEntry）；查询/移动
+    # 权限与 remove 是 Chromium 的 File System Access 扩展。
+    "FileSystemFileHandle": ["move"],
+    "FileSystemHandle": ["queryPermission", "remove", "requestPermission"],
+    "FileSystemWritableFileStream": ["mode"],
+    "GPURenderBundleEncoder": ["setImmediates"],
+    "GamepadButton": ["touched"],
+    # 真机 HTMLFrameSetElement 没有 onorientationchange（p_risk.py 实测
+    # 描述符为 null，而 HTMLBodyElement 与 window 上都有）。
+    "HTMLFrameSetElement": ["onorientationchange"],
+    "HTMLTemplateElement": ["htmlFor", "shadowRootReferenceTarget"],
+    "HTMLTextAreaElement": ["createValueRange"],
+    "IDBVersionChangeEvent": ["dataLoss", "dataLossMessage"],
+    "IntersectionObserverEntry": ["isVisible"],
+    # MathMLElement / SVGElement 在 WebKit 是 Element 的子类但不是
+    # HTMLElement 的子类，Blink 的焦点组/滚动捕捉/指针原始事件等八项
+    # 只挂在 HTMLElement 上。两边实测同一份八名清单（setdiff2.json）。
+    "MathMLElement": [
+        "oncontextlost", "oncontextrestored", "onbeforexrselect",
+        "onscrollsnapchange", "onscrollsnapchanging",
+        "focusGroup", "focusGroupStart", "onpointerrawupdate",
+    ],
+    "SVGElement": [
+        "oncontextlost", "oncontextrestored", "onbeforexrselect",
+        "onscrollsnapchange", "onscrollsnapchanging",
+        "focusGroup", "focusGroupStart", "onpointerrawupdate",
+    ],
+    "MessageEvent": ["userActivation"],
+    # F-58 的延续：真机的 pageX/pageY/layerX/layerY 在 UIEvent.prototype
+    # （p_risk.py 实测 `'pageX' in new UIEvent('x')` = true），MouseEvent 上
+    # 完全没有自有项。Blink 把它们放在 MouseEvent，UIEvent 上另有同一批
+    # 成员的 F-58 补装（见 mobile_cdp_injector.py 的 F-58 块），所以这里删
+    # 真机 MouseEvent 的那一份不会让实例读不到——沿原型链命中 UIEvent。
+    "MouseEvent": ["pageX", "pageY", "layerX", "layerY"],
+    "OffscreenCanvasRenderingContext2D": [
+        "lang", "fontKerning", "fontStretch", "fontVariantCaps",
+        "textRendering", "filter", "isContextLost", "getContextAttributes",
+    ],
+    "PerformanceEntry": ["navigationId"],
+    "PerformanceNavigationTiming": [
+        "confidence", "criticalCHRestart", "activationStart", "notRestoredReasons",
+    ],
+    "PerformancePaintTiming": ["toJSON", "paintTime", "presentationTime"],
+    "PerformanceResourceTiming": [
+        "renderBlockingStatus", "responseStatus", "contentType",
+        "contentEncoding", "workerMatchedSourceType", "workerFinalSourceType",
+    ],
+    # WebKit 的 ProcessingInstruction 不继承 Element（真机原型链是
+    # CharacterData ← Node），Blink 的实现也如此，但 BP 在 Blink 侧额外
+    # 混入了 Element 的属性访问器（实测七个）。
+    "ProcessingInstruction": [
+        "getAttribute", "getAttributeNames", "hasAttribute", "hasAttributes",
+        "removeAttribute", "setAttribute", "toggleAttribute",
+    ],
+    "RTCEncodedAudioFrame": ["toString"],
+    "RTCEncodedVideoFrame": ["toString"],
+    "RTCError": ["httpRequestStatusCode"],
+    "RTCIceCandidate": ["relayProtocol", "url"],
+    "RTCIceTransport": [
+        "role", "getLocalCandidates", "getLocalParameters",
+        "getRemoteCandidates", "getRemoteParameters",
+    ],
+    "RTCPeerConnectionIceErrorEvent": ["hostCandidate"],
+    "RTCRtpReceiver": ["rtcpTransport", "playoutDelayHint", "createEncodedStreams"],
+    "RTCRtpSender": ["rtcpTransport", "createEncodedStreams"],
+    "RTCRtpTransceiver": [
+        "getHeaderExtensionsToNegotiate", "getNegotiatedHeaderExtensions",
+        "setHeaderExtensionsToNegotiate",
+    ],
+    "ResizeObserverEntry": ["devicePixelContentBoxSize"],
+    "SVGAElement": ["download", "ping", "referrerPolicy", "interestForElement"],
+    "SVGImageElement": ["decoding"],
+    "ViewTransition": ["transitionRoot", "waitUntil"],
+    "WheelEvent": ["momentum"],
+    # F-226：MediaStream 的 IDL 只声明 onaddtrack/onremovetrack
+    # （MediaStream.idl）；onactive/oninactive 是 Blink 的扩展。
+    # p_f226cc 实测真机原型自有名单为
+    # [constructor,id,active,onaddtrack,onremovetrack,getAudioTracks,
+    #  getVideoTracks,getTracks,getTrackById,addTrack,removeTrack,clone]。
+    "MediaStream": ["onactive", "oninactive"],
+    "Clipboard": ["onclipboardchange"],
+    # 与 HTMLMediaElement 的 MEDIA_STATISTICS 同源（见上）。
+    "HTMLVideoElement": ["webkitDecodedFrameCount", "webkitDroppedFrameCount"],
 }
 
 
@@ -2035,9 +2219,12 @@ def _pick_default_voice(rows: List[List[Any]], locale: str) -> Optional[int]:
 _IOS_PROTO_ORDER: Dict[str, str] = {
     "AbortController":         "constructor,signal,abort",
     "AbortSignal":             "constructor,aborted,reason,onabort,throwIfAborted",
+    "AnimationEvent":                        "constructor,animation,animationName,elapsedTime,pseudoElement",
     "Attr":                    "constructor,namespaceURI,prefix,localName,name,value,ownerElement,specified",
     "Blob":                    "constructor,size,type,slice,stream,text,arrayBuffer,bytes",
     "BroadcastChannel":        "constructor,name,onmessage,onmessageerror,postMessage,close",
+    "CSSContainerRule":                      "constructor,containerName,containerQuery",
+    "CSSFontFeatureValuesRule":              "constructor,fontFamily",
     "CookieStore":             "constructor,onchange,get,getAll,set,delete",
     "Crypto":                  "constructor,subtle,getRandomValues,randomUUID",
     "CustomEvent":             "constructor,detail,initCustomEvent",
@@ -2051,7 +2238,14 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "ElementInternals":        "constructor,shadowRoot,form,willValidate,validity,validationMessage,labels,states,role,ariaActiveDescendantElement,ariaAtomic,ariaAutoComplete,ariaBrailleLabel,ariaBrailleRoleDescription,ariaBusy,ariaChecked,ariaColCount,ariaColIndex,ariaColSpan,ariaControlsElements,ariaCurrent,ariaDescribedByElements,ariaDetailsElements,ariaDisabled,ariaErrorMessageElements,ariaExpanded,ariaFlowToElements,ariaHasPopup,ariaHidden,ariaInvalid,ariaKeyShortcuts,ariaLabel,ariaLabelledByElements,ariaLevel,ariaLive,ariaModal,ariaMultiLine,ariaMultiSelectable,ariaOrientation,ariaOwnsElements,ariaPlaceholder,ariaPosInSet,ariaPressed,ariaReadOnly,ariaRelevant,ariaRequired,ariaRoleDescription,ariaRowCount,ariaRowIndex,ariaRowSpan,ariaSelected,ariaSetSize,ariaSort,ariaValueMax,ariaValueMin,ariaValueNow,ariaValueText,setFormValue,setValidity,checkValidity,reportValidity",
     "EventTarget":             "constructor,addEventListener,removeEventListener,dispatchEvent",
     "File":                    "constructor,name,lastModified,webkitRelativePath",
+    # F-221：FontFaceSet 的顺序此前没收录，`document.fonts` 的原型因此按 Blink
+    # 的自有顺序枚举（size 在第 3 位、constructor 排尾），与真机
+    # `constructor,size,onloading,…,forEach` 逐位可判（实测 /tmp/f279）。
+    # 顺序表同时是白名单：Blink 侧多出来的成员会被这段重排整块删掉，
+    # 所以这里必须把真机的 17 名一个不落地列全。
+    "FontFaceSet":             "constructor,size,onloading,onloadingdone,onloadingerror,ready,status,has,add,delete,clear,load,check,entries,keys,values,forEach",
     "FormData":                "constructor,append,delete,get,getAll,has,set,entries,keys,values,forEach",
+    "Gamepad":                               "constructor,id,index,connected,timestamp,mapping,axes,buttons",
     "Geolocation":             "constructor,getCurrentPosition,watchPosition,clearWatch",
     "HTMLCanvasElement":       "constructor,width,height,getContext,toDataURL,toBlob,transferControlToOffscreen,captureStream",
     "HTMLCollection":          "constructor,length,item,namedItem",
@@ -2126,6 +2320,7 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     # 成员集合，一个不落，否则重排会把它整块删掉。成员集合不同的 81 个
     # 原型不在本轮（另开一轮走 _IOS_DROP_PROTO_MEMBERS + _IOS_ADD_SPEC）。
     # ------------------------------------------------------------------
+    "AbstractRange":                         "constructor,startContainer,startOffset,endContainer,endOffset,collapsed",
     "AggregateError":                        "name,message,constructor",
     "AnalyserNode":                          "constructor,fftSize,frequencyBinCount,minDecibels,maxDecibels,smoothingTimeConstant,getFloatFrequencyData,getByteFrequencyData,getFloatTimeDomainData,getByteTimeDomainData",
     "Animation":                             "constructor,id,effect,timeline,startTime,currentTime,rangeStart,rangeEnd,playbackRate,overallProgress,playState,replaceState,pending,onfinish,oncancel,onremove,ready,finished,cancel,finish,play,pause,updatePlaybackRate,reverse,persist,commitStyles",
@@ -2219,9 +2414,12 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "CanvasCaptureMediaStreamTrack":         "constructor,canvas,requestFrame",
     "CanvasGradient":                        "constructor,addColorStop",
     "CanvasPattern":                         "constructor,setTransform",
+    "CanvasRenderingContext2D":              "constructor,canvas,webkitLineDash,webkitLineDashOffset,globalAlpha,globalCompositeOperation,strokeStyle,fillStyle,imageSmoothingEnabled,imageSmoothingQuality,lineWidth,lineCap,lineJoin,miterLimit,lineDashOffset,shadowOffsetX,shadowOffsetY,shadowBlur,shadowColor,font,textAlign,textBaseline,direction,letterSpacing,wordSpacing,getContextAttributes,setStrokeColor,setFillColor,setLineWidth,setLineCap,setLineJoin,setMiterLimit,setShadow,clearShadow,drawImage,beginPath,fill,stroke,clip,isPointInPath,isPointInStroke,createLinearGradient,createRadialGradient,createConicGradient,createPattern,createImageData,getImageData,putImageData,closePath,moveTo,lineTo,quadraticCurveTo,bezierCurveTo,arcTo,rect,roundRect,arc,ellipse,setLineDash,getLineDash,clearRect,fillRect,strokeRect,save,restore,reset,fillText,strokeText,measureText,scale,rotate,translate,transform,getTransform,setTransform,resetTransform,drawFocusIfNeeded",
     "CaretPosition":                         "constructor,offsetNode,offset,getClientRect",
     "CharacterData":                         "constructor,data,length,previousElementSibling,nextElementSibling,substringData,appendData,insertData,deleteData,replaceData,before,after,replaceWith,remove",
+    "Clipboard":                             "constructor,read,readText,write,writeText",
     "ClipboardEvent":                        "constructor,clipboardData",
+    "ClipboardItem":                         "constructor,types,presentationStyle,getType",
     "CloseEvent":                            "constructor,wasClean,code,reason",
     "CloseWatcher":                          "constructor,oncancel,onclose,requestClose,close,destroy",
     "CommandEvent":                          "constructor,source,command",
@@ -2244,11 +2442,16 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "DOMRectList":                           "constructor,length,item",
     "DOMStringList":                         "constructor,length,item,contains",
     "DataTransfer":                          "constructor,dropEffect,effectAllowed,items,types,files,setDragImage,getData,setData,clearData",
+    "DataTransferItem":                      "constructor,kind,type,getAsString,getAsFile,webkitGetAsEntry",
+    "DataTransferItemList":                  "constructor,length,item,add,remove,clear",
     "DataView":                              "getInt8,getUint8,getInt16,getUint16,getInt32,getUint32,getFloat16,getFloat32,getFloat64,getBigInt64,getBigUint64,setInt8,setUint8,setInt16,setUint16,setInt32,setUint32,setFloat16,setFloat32,setFloat64,setBigInt64,setBigUint64,buffer,byteOffset,byteLength,constructor",
     "Date":                                  "toString,toISOString,toDateString,toTimeString,toLocaleString,toLocaleDateString,toLocaleTimeString,valueOf,getTime,getFullYear,getUTCFullYear,getMonth,getUTCMonth,getDate,getUTCDate,getDay,getUTCDay,getHours,getUTCHours,getMinutes,getUTCMinutes,getSeconds,getUTCSeconds,getMilliseconds,getUTCMilliseconds,getTimezoneOffset,getYear,setTime,setMilliseconds,setUTCMilliseconds,setSeconds,setUTCSeconds,setMinutes,setUTCMinutes,setHours,setUTCHours,setDate,setUTCDate,setMonth,setUTCMonth,setFullYear,setUTCFullYear,setYear,toJSON,toUTCString,toGMTString,toTemporalInstant,constructor",
     "DecompressionStream":                   "constructor,readable,writable",
     "DelayNode":                             "constructor,delayTime",
     "DeviceMotionEvent":                     "constructor,acceleration,accelerationIncludingGravity,rotationRate,interval,initDeviceMotionEvent",
+    "DeviceOrientationEvent":                "constructor,alpha,beta,gamma,webkitCompassHeading,webkitCompassAccuracy,initDeviceOrientationEvent",
+    "Document":                              "constructor,fragmentDirective,implementation,URL,documentURI,compatMode,characterSet,charset,inputEncoding,contentType,doctype,documentElement,customElementRegistry,xmlEncoding,xmlVersion,xmlStandalone,pictureInPictureEnabled,timeline,fonts,scrollingElement,domain,referrer,cookie,lastModified,readyState,title,dir,body,head,images,embeds,plugins,links,forms,scripts,currentScript,defaultView,designMode,onreadystatechange,fgColor,linkColor,vlinkColor,alinkColor,bgColor,anchors,applets,all,hidden,visibilityState,onvisibilitychange,activeViewTransition,onbeforecopy,onbeforecut,onbeforepaste,activeElement,pictureInPictureElement,styleSheets,adoptedStyleSheets,onabort,onauxclick,onbeforeinput,onbeforematch,onbeforetoggle,onblur,oncancel,oncanplay,oncanplaythrough,onchange,onclick,onclose,oncommand,oncontentvisibilityautostatechange,oncontextmenu,oncopy,oncuechange,oncut,ondblclick,ondrag,ondragend,ondragenter,ondragleave,ondragover,ondragstart,ondrop,ondurationchange,onemptied,onended,onerror,onfocus,onformdata,oninput,oninvalid,onkeydown,onkeypress,onkeyup,onload,onloadeddata,onloadedmetadata,onloadstart,onmousedown,onmouseenter,onmouseleave,onmousemove,onmouseout,onmouseover,onmouseup,onpaste,onpause,onplay,onplaying,onprogress,onratechange,onreset,onresize,onscroll,onscrollend,onsecuritypolicyviolation,onseeked,onseeking,onselect,onslotchange,onstalled,onsubmit,onsuspend,ontimeupdate,ontoggle,onvolumechange,onwaiting,onwebkitanimationend,onwebkitanimationiteration,onwebkitanimationstart,onwebkittransitionend,onwheel,onmousewheel,ontouchcancel,ontouchend,ontouchmove,ontouchstart,ontouchforcechange,onwebkitmouseforcechanged,onwebkitmouseforcedown,onwebkitmouseforcewillbegin,onwebkitmouseforceup,onanimationstart,onanimationiteration,onanimationend,onanimationcancel,ontransitionrun,ontransitionstart,ontransitionend,ontransitioncancel,ongotpointercapture,onlostpointercapture,onpointerdown,onpointermove,onpointerup,onpointercancel,onpointerover,onpointerout,onpointerenter,onpointerleave,onselectstart,onselectionchange,children,firstElementChild,lastElementChild,childElementCount,rootElement,createElement,createElementNS,getElementsByTagName,getElementsByTagNameNS,getElementsByClassName,createDocumentFragment,createTextNode,createCDATASection,createComment,createProcessingInstruction,importNode,adoptNode,createAttribute,createAttributeNS,createEvent,createRange,createNodeIterator,createTreeWalker,caretRangeFromPoint,getCSSCanvasContext,exitPictureInPicture,caretPositionFromPoint,getElementsByName,open,close,write,writeln,hasFocus,execCommand,queryCommandEnabled,queryCommandIndeterm,queryCommandState,queryCommandSupported,queryCommandValue,clear,captureEvents,releaseEvents,getSelection,hasStorageAccess,requestStorageAccess,createTouch,createTouchList,startViewTransition,elementFromPoint,elementsFromPoint,getAnimations,getElementById,prepend,append,replaceChildren,querySelector,querySelectorAll,createExpression,createNSResolver,evaluate",
+    "DocumentFragment":                      "constructor,children,firstElementChild,lastElementChild,childElementCount,getElementById,prepend,append,replaceChildren,querySelector,querySelectorAll",
     "DocumentType":                          "constructor,name,publicId,systemId,before,after,replaceWith,remove",
     "DragEvent":                             "constructor,dataTransfer",
     "DynamicsCompressorNode":                "constructor,threshold,knee,ratio,attack,release,reduction",
@@ -2260,6 +2463,9 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "EventCounts":                           "constructor,size,get,has,entries,keys,values,forEach",
     "FileList":                              "constructor,length,item",
     "FileSystemDirectoryHandle":             "constructor,getFileHandle,getDirectoryHandle,removeEntry,resolve,entries,keys,values",
+    "FileSystemFileHandle":                  "constructor,getFile,createWritable",
+    "FileSystemHandle":                      "constructor,kind,name,isSameEntry,move",
+    "FileSystemWritableFileStream":          "constructor,write,seek,truncate",
     "FinalizationRegistry":                  "register,unregister,constructor",
     "Float16Array":                          "BYTES_PER_ELEMENT,constructor",
     "Float32Array":                          "BYTES_PER_ELEMENT,constructor",
@@ -2272,15 +2478,20 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "GPUCompilationMessage":                 "constructor,message,type,lineNum,linePos,offset,length",
     "GPUExternalTexture":                    "constructor,label",
     "GPURenderBundle":                       "constructor,label",
+    "GPURenderBundleEncoder":                "constructor,label,finish,pushDebugGroup,popDebugGroup,insertDebugMarker,setBindGroup,setPipeline,setIndexBuffer,setVertexBuffer,draw,drawIndexed,drawIndirect,drawIndexedIndirect",
     "GPUTextureView":                        "constructor,label",
     "GPUUncapturedErrorEvent":               "constructor,error",
     "GainNode":                              "constructor,gain",
+    "GamepadButton":                         "constructor,pressed,value",
     "GamepadEvent":                          "constructor,gamepad",
+    "GeolocationCoordinates":                "constructor,latitude,longitude,altitude,accuracy,altitudeAccuracy,heading,speed,floorLevel,toJSON",
     "GeolocationPosition":                   "constructor,coords,timestamp,toJSON",
     "HTMLAllCollection":                     "constructor,length,namedItem,item",
+    "HTMLAnchorElement":                     "constructor,attributionSourceId,attributionDestination,attributionSourceNonce,charset,coords,download,hreflang,name,ping,rel,rev,shape,type,text,relList,referrerPolicy,href,target,origin,protocol,username,password,host,hostname,port,pathname,search,hash,toString",
     "HTMLAreaElement":                       "constructor,alt,coords,noHref,ping,rel,shape,download,referrerPolicy,relList,href,target,origin,protocol,username,password,host,hostname,port,pathname,search,hash,toString",
     "HTMLBRElement":                         "constructor,clear",
     "HTMLBaseElement":                       "constructor,href,target",
+    "HTMLBodyElement":                       "constructor,aLink,background,bgColor,link,text,vLink,onblur,onerror,onfocus,onload,onresize,onscroll,onfocusin,onfocusout,onwebkitmouseforcechanged,onwebkitmouseforcedown,onwebkitmouseforcewillbegin,onwebkitmouseforceup,onorientationchange,onafterprint,onbeforeprint,onbeforeunload,onhashchange,onlanguagechange,onmessage,onmessageerror,onoffline,ononline,onpagehide,onpagereveal,onpageshow,onpageswap,onpopstate,onrejectionhandled,onstorage,onunhandledrejection,onunload,ongamepadconnected,ongamepaddisconnected",
     "HTMLButtonElement":                     "constructor,disabled,form,formAction,formEnctype,formMethod,type,formNoValidate,formTarget,name,value,commandForElement,command,willValidate,validity,validationMessage,labels,popoverTargetElement,popoverTargetAction,checkValidity,reportValidity,setCustomValidity",
     "HTMLDListElement":                      "constructor,compact",
     "HTMLDataElement":                       "constructor,value",
@@ -2293,9 +2504,11 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "HTMLFontElement":                       "constructor,color,face,size",
     "HTMLFormControlsCollection":            "constructor,namedItem",
     "HTMLFrameElement":                      "constructor,name,scrolling,src,frameBorder,longDesc,noResize,contentDocument,contentWindow,marginHeight,marginWidth",
+    "HTMLFrameSetElement":                   "constructor,cols,rows,onblur,onerror,onfocus,onload,onresize,onscroll,onfocusin,onfocusout,onafterprint,onbeforeprint,onbeforeunload,onhashchange,onlanguagechange,onmessage,onmessageerror,onoffline,ononline,onpagehide,onpagereveal,onpageshow,onpageswap,onpopstate,onrejectionhandled,onstorage,onunhandledrejection,onunload,ongamepadconnected,ongamepaddisconnected",
     "HTMLHRElement":                         "constructor,align,color,noShade,size,width",
     "HTMLHeadingElement":                    "constructor,align",
     "HTMLHtmlElement":                       "constructor,version",
+    "HTMLInputElement":                      "constructor,accept,alpha,alt,autocomplete,defaultChecked,checked,colorSpace,dirName,disabled,form,files,formAction,formEnctype,formMethod,formNoValidate,formTarget,height,indeterminate,list,max,minLength,maxLength,min,multiple,name,pattern,placeholder,readOnly,required,size,src,step,switch,type,defaultValue,value,valueAsDate,valueAsNumber,width,willValidate,validity,validationMessage,labels,selectionStart,selectionEnd,selectionDirection,align,useMap,webkitdirectory,webkitEntries,popoverTargetElement,popoverTargetAction,stepUp,stepDown,checkValidity,reportValidity,setCustomValidity,select,setRangeText,setSelectionRange,showPicker",
     "HTMLLIElement":                         "constructor,type,value",
     "HTMLLabelElement":                      "constructor,form,htmlFor,control",
     "HTMLLegendElement":                     "constructor,form,align",
@@ -2310,6 +2523,7 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "HTMLObjectElement":                     "constructor,data,type,name,form,width,height,contentDocument,contentWindow,willValidate,validity,validationMessage,align,archive,code,declare,hspace,standby,vspace,codeBase,codeType,useMap,border,getSVGDocument,checkValidity,reportValidity,setCustomValidity",
     "HTMLOptGroupElement":                   "constructor,disabled,label",
     "HTMLOptionElement":                     "constructor,disabled,form,label,defaultSelected,selected,value,text,index",
+    "HTMLOptionsCollection":                 "constructor,length,selectedIndex,add,remove,item,namedItem",
     "HTMLOutputElement":                     "constructor,htmlFor,form,name,type,defaultValue,value,willValidate,validity,validationMessage,labels,checkValidity,reportValidity,setCustomValidity",
     "HTMLParagraphElement":                  "constructor,align",
     "HTMLParamElement":                      "constructor,name,type,value,valueType",
@@ -2326,9 +2540,12 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "HTMLTableElement":                      "constructor,caption,tHead,tFoot,tBodies,rows,align,border,frame,rules,summary,width,bgColor,cellPadding,cellSpacing,createCaption,deleteCaption,createTHead,deleteTHead,createTFoot,deleteTFoot,createTBody,insertRow,deleteRow",
     "HTMLTableRowElement":                   "constructor,rowIndex,sectionRowIndex,cells,align,bgColor,ch,chOff,vAlign,insertCell,deleteCell",
     "HTMLTableSectionElement":               "constructor,rows,align,ch,chOff,vAlign,insertRow,deleteRow",
+    "HTMLTemplateElement":                   "constructor,content,shadowRootMode,shadowRootDelegatesFocus,shadowRootSlotAssignment,shadowRootClonable,shadowRootSerializable,shadowRootCustomElementRegistry",
+    "HTMLTextAreaElement":                   "constructor,dirName,disabled,form,minLength,maxLength,name,placeholder,readOnly,required,rows,cols,wrap,type,defaultValue,value,textLength,willValidate,validity,validationMessage,labels,selectionStart,selectionEnd,selectionDirection,autocomplete,checkValidity,reportValidity,setCustomValidity,select,setRangeText,setSelectionRange",
     "HTMLTimeElement":                       "constructor,dateTime",
     "HTMLTitleElement":                      "constructor,text",
     "HTMLUListElement":                      "constructor,compact,type",
+    "HTMLVideoElement":                      "constructor,width,height,videoWidth,videoHeight,poster,playsInline,webkitSupportsFullscreen,webkitDisplayingFullscreen,webkitWirelessVideoPlaybackDisabled,webkitPresentationMode,onenterpictureinpicture,onleavepictureinpicture,autoPictureInPicture,disablePictureInPicture,webkitEnterFullscreen,webkitExitFullscreen,webkitEnterFullScreen,webkitExitFullScreen,getVideoPlaybackQuality,webkitSupportsPresentationMode,webkitSetPresentationMode,requestPictureInPicture,requestVideoFrameCallback,cancelVideoFrameCallback",
     "HashChangeEvent":                       "constructor,oldURL,newURL",
     "Highlight":                             "constructor,priority,type,size,has,entries,keys,values,forEach,add,clear,delete",
     "HighlightRegistry":                     "constructor,size,get,has,entries,keys,values,forEach,set,clear,delete",
@@ -2343,6 +2560,7 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "IDBRecord":                             "constructor,key,primaryKey,value",
     "IDBRequest":                            "constructor,result,error,source,transaction,readyState,onsuccess,onerror",
     "IDBTransaction":                        "constructor,objectStoreNames,mode,durability,db,error,onabort,oncomplete,onerror,objectStore,abort,commit",
+    "IDBVersionChangeEvent":                 "constructor,oldVersion,newVersion",
     "IIRFilterNode":                         "constructor,getFrequencyResponse",
     "ImageBitmap":                           "constructor,width,height,close",
     "ImageBitmapRenderingContext":           "constructor,canvas,transferFromImageBitmap",
@@ -2352,11 +2570,14 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "Int16Array":                            "BYTES_PER_ELEMENT,constructor",
     "Int32Array":                            "BYTES_PER_ELEMENT,constructor",
     "Int8Array":                             "BYTES_PER_ELEMENT,constructor",
+    "IntersectionObserverEntry":             "constructor,time,rootBounds,boundingClientRect,intersectionRect,isIntersecting,intersectionRatio,target",
     "Iterator":                              "constructor,toArray,forEach,some,every,find,reduce,map,filter,take,drop,flatMap",
+    "KeyframeEffect":                        "constructor,target,pseudoElement,iterationComposite,composite,getKeyframes,setKeyframes",
     "LargestContentfulPaint":                "constructor,loadTime,renderTime,size,id,url,element,paintTime,presentationTime,toJSON",
     "Lock":                                  "constructor,name,mode",
     "LockManager":                           "constructor,request,query",
     "Map":                                   "clear,delete,entries,forEach,get,has,keys,set,getOrInsert,getOrInsertComputed,size,values,constructor",
+    "MathMLElement":                         "constructor,style,attributeStyleMap,onbeforecopy,onbeforecut,onbeforepaste,onabort,onauxclick,onbeforeinput,onbeforematch,onbeforetoggle,onblur,oncancel,oncanplay,oncanplaythrough,onchange,onclick,onclose,oncommand,oncontentvisibilityautostatechange,oncontextmenu,oncopy,oncuechange,oncut,ondblclick,ondrag,ondragend,ondragenter,ondragleave,ondragover,ondragstart,ondrop,ondurationchange,onemptied,onended,onerror,onfocus,onformdata,oninput,oninvalid,onkeydown,onkeypress,onkeyup,onload,onloadeddata,onloadedmetadata,onloadstart,onmousedown,onmouseenter,onmouseleave,onmousemove,onmouseout,onmouseover,onmouseup,onpaste,onpause,onplay,onplaying,onprogress,onratechange,onreset,onresize,onscroll,onscrollend,onsecuritypolicyviolation,onseeked,onseeking,onselect,onslotchange,onstalled,onsubmit,onsuspend,ontimeupdate,ontoggle,onvolumechange,onwaiting,onwebkitanimationend,onwebkitanimationiteration,onwebkitanimationstart,onwebkittransitionend,onwheel,onmousewheel,ontouchcancel,ontouchend,ontouchmove,ontouchstart,ontouchforcechange,onwebkitmouseforcechanged,onwebkitmouseforcedown,onwebkitmouseforcewillbegin,onwebkitmouseforceup,onanimationstart,onanimationiteration,onanimationend,onanimationcancel,ontransitionrun,ontransitionstart,ontransitionend,ontransitioncancel,ongotpointercapture,onlostpointercapture,onpointerdown,onpointermove,onpointerup,onpointercancel,onpointerover,onpointerout,onpointerenter,onpointerleave,onselectstart,onselectionchange,dataset,nonce,autofocus,tabIndex,focus,blur",
     "MediaCapabilities":                     "constructor,decodingInfo,encodingInfo",
     "MediaDeviceInfo":                       "constructor,deviceId,kind,label,groupId,toJSON",
     "MediaDevices":                          "constructor,ondevicechange,enumerateDevices,getSupportedConstraints,getUserMedia,getDisplayMedia",
@@ -2371,9 +2592,13 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "MediaMetadata":                         "constructor,title,artist,album,artwork",
     "MediaQueryListEvent":                   "constructor,media,matches",
     "MediaRecorder":                         "constructor,stream,mimeType,state,onstart,onstop,ondataavailable,onpause,onresume,onerror,videoBitsPerSecond,audioBitsPerSecond,start,stop,pause,resume,requestData",
+    "MediaSession":                          "constructor,metadata,playbackState,setActionHandler,callActionHandler,setPositionState,setMicrophoneActive,setCameraActive,setScreenshareActive",
+    "MediaStream":                           "constructor,id,active,onaddtrack,onremovetrack,getAudioTracks,getVideoTracks,getTracks,getTrackById,addTrack,removeTrack,clone",
     "MediaStreamAudioDestinationNode":       "constructor,stream",
     "MediaStreamAudioSourceNode":            "constructor,mediaStream",
+    "MediaStreamTrack":                      "constructor,kind,id,label,enabled,contentHint,muted,onmute,onunmute,onconfigurationchange,readyState,onended,clone,stop,getCapabilities,getConstraints,getSettings,applyConstraints",
     "MediaStreamTrackEvent":                 "constructor,track",
+    "MessageEvent":                          "constructor,origin,lastEventId,source,data,ports,initMessageEvent",
     "MimeType":                              "constructor,type,suffixes,description,enabledPlugin",
     "MimeTypeArray":                         "constructor,length,item,namedItem",
     "MutationRecord":                        "constructor,type,target,addedNodes,removedNodes,previousSibling,nextSibling,attributeName,attributeNamespace,oldValue",
@@ -2384,12 +2609,14 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "NavigationDestination":                 "constructor,url,key,id,index,sameDocument,getState",
     "NavigationHistoryEntry":                "constructor,url,key,id,index,sameDocument,ondispose,getState",
     "NavigationPreloadManager":              "constructor,enable,disable,setHeaderValue,getState",
+    "NavigationTransition":                  "constructor,navigationType,from,finished",
     "Navigator":                             "constructor,standalone,hardwareConcurrency,gpu,clipboard,audioSession,credentials,geolocation,mediaCapabilities,mediaSession,mediaDevices,permissions,wakeLock,locks,webdriver,maxTouchPoints,userActivation,cookieEnabled,globalPrivacyControl,appCodeName,appName,appVersion,platform,product,productSub,userAgent,vendor,vendorSub,language,languages,onLine,plugins,mimeTypes,pdfViewerEnabled,serviceWorker,storage,sendBeacon,requestMediaKeySystemAccess,getGamepads,javaEnabled,canShare,share",
     "NodeIterator":                          "constructor,root,referenceNode,pointerBeforeReferenceNode,whatToShow,filter,nextNode,previousNode,detach",
     "Number":                                "toLocaleString,valueOf,toFixed,toExponential,toPrecision,toString,constructor",
     "Object":                                "toString,toLocaleString,valueOf,hasOwnProperty,propertyIsEnumerable,isPrototypeOf,__defineGetter__,__defineSetter__,__lookupGetter__,__lookupSetter__,__proto__,constructor",
     "OfflineAudioCompletionEvent":           "constructor,renderedBuffer",
     "OffscreenCanvas":                       "constructor,width,height,getContext,transferToImageBitmap,convertToBlob",
+    "OffscreenCanvasRenderingContext2D":     "constructor,canvas,globalAlpha,globalCompositeOperation,strokeStyle,fillStyle,imageSmoothingEnabled,imageSmoothingQuality,lineWidth,lineCap,lineJoin,miterLimit,lineDashOffset,shadowOffsetX,shadowOffsetY,shadowBlur,shadowColor,font,textAlign,textBaseline,direction,letterSpacing,wordSpacing,drawImage,beginPath,fill,stroke,clip,isPointInPath,isPointInStroke,createLinearGradient,createRadialGradient,createConicGradient,createPattern,createImageData,getImageData,putImageData,closePath,moveTo,lineTo,quadraticCurveTo,bezierCurveTo,arcTo,rect,roundRect,arc,ellipse,setLineDash,getLineDash,clearRect,fillRect,strokeRect,save,restore,reset,fillText,strokeText,measureText,scale,rotate,translate,transform,getTransform,setTransform,resetTransform",
     "Option":                                "constructor,disabled,form,label,defaultSelected,selected,value,text,index",
     "Origin":                                "constructor,opaque,isSameOrigin,isSameSite",
     "OscillatorNode":                        "constructor,type,frequency,detune,setPeriodicWave",
@@ -2399,10 +2626,13 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "PageTransitionEvent":                   "constructor,persisted",
     "PannerNode":                            "constructor,panningModel,distanceModel,refDistance,maxDistance,rolloffFactor,coneInnerAngle,coneOuterAngle,coneOuterGain,positionX,positionY,positionZ,orientationX,orientationY,orientationZ,setPosition,setOrientation",
     "Path2D":                                "constructor,addPath,closePath,moveTo,lineTo,quadraticCurveTo,bezierCurveTo,arcTo,rect,roundRect,arc,ellipse",
+    "PerformanceEntry":                      "constructor,name,entryType,startTime,duration,toJSON",
     "PerformanceEventTiming":                "constructor,processingStart,processingEnd,cancelable,target,interactionId,toJSON",
     "PerformanceMark":                       "constructor,detail",
     "PerformanceMeasure":                    "constructor,detail",
+    "PerformanceNavigationTiming":           "constructor,unloadEventStart,unloadEventEnd,domInteractive,domContentLoadedEventStart,domContentLoadedEventEnd,domComplete,loadEventStart,loadEventEnd,type,redirectCount,toJSON",
     "PerformanceObserverEntryList":          "constructor,getEntries,getEntriesByType,getEntriesByName",
+    "PerformanceResourceTiming":             "constructor,initiatorType,nextHopProtocol,workerStart,redirectStart,redirectEnd,fetchStart,domainLookupStart,domainLookupEnd,connectStart,connectEnd,secureConnectionStart,requestStart,finalResponseHeadersStart,firstInterimResponseStart,responseStart,responseEnd,transferSize,encodedBodySize,decodedBodySize,workerRouterEvaluationStart,workerCacheLookupStart,workerMatchedRouterSource,workerFinalRouterSource,deliveryType,serverTiming,toJSON",
     "PerformanceServerTiming":               "constructor,name,duration,description,toJSON",
     "PermissionStatus":                      "constructor,state,name,onchange",
     "PictureInPictureEvent":                 "constructor,pictureInPictureWindow",
@@ -2410,6 +2640,7 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "Plugin":                                "constructor,name,filename,description,length,item,namedItem",
     "PluginArray":                           "constructor,length,item,namedItem,refresh",
     "PopStateEvent":                         "constructor,state,hasUAVisualTransition",
+    "ProcessingInstruction":                 "constructor,target,sheet",
     "ProgressEvent":                         "constructor,lengthComputable,loaded,total",
     "Promise":                               "finally,then,catch,constructor",
     "PromiseRejectionEvent":                 "constructor,promise,reason",
@@ -2417,9 +2648,20 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "RTCCertificate":                        "constructor,expires,getFingerprints",
     "RTCDTMFSender":                         "constructor,ontonechange,canInsertDTMF,toneBuffer,insertDTMF",
     "RTCDTMFToneChangeEvent":                "constructor,tone",
+    "RTCDataChannel":                        "constructor,label,ordered,maxPacketLifeTime,maxRetransmits,protocol,negotiated,id,readyState,bufferedAmount,priority,bufferedAmountLowThreshold,binaryType,onopen,onerror,onclose,onclosing,onmessage,onbufferedamountlow,send,close",
     "RTCDataChannelEvent":                   "constructor,channel",
     "RTCDtlsTransport":                      "constructor,iceTransport,state,onstatechange,onerror,getRemoteCertificates",
+    "RTCEncodedAudioFrame":                  "constructor,timestamp,data,getMetadata",
+    "RTCEncodedVideoFrame":                  "constructor,type,timestamp,data,getMetadata",
+    "RTCError":                              "constructor,errorDetail,sdpLineNumber,sctpCauseCode,receivedAlert,sentAlert",
     "RTCErrorEvent":                         "constructor,error",
+    "RTCIceCandidate":                       "constructor,candidate,sdpMid,sdpMLineIndex,foundation,component,priority,address,protocol,port,type,tcpType,relatedAddress,relatedPort,usernameFragment,toJSON",
+    "RTCIceTransport":                       "constructor,state,gatheringState,onstatechange,ongatheringstatechange,onselectedcandidatepairchange,getSelectedCandidatePair",
+    "RTCPeerConnectionIceErrorEvent":        "constructor,address,port,url,errorCode,errorText",
+    "RTCPeerConnectionIceEvent":             "constructor,candidate,url",
+    "RTCRtpReceiver":                        "constructor,track,transport,jitterBufferTarget,transform,getParameters,getContributingSources,getSynchronizationSources,getStats",
+    "RTCRtpSender":                          "constructor,track,transport,dtmf,transform,getParameters,setParameters,replaceTrack,setStreams,getStats",
+    "RTCRtpTransceiver":                     "constructor,mid,sender,receiver,stopped,direction,currentDirection,stop,setCodecPreferences",
     "RTCSctpTransport":                      "constructor,transport,state,maxMessageSize,maxChannels,onstatechange",
     "RTCSessionDescription":                 "constructor,type,sdp,toJSON",
     "RTCStatsReport":                        "constructor,size,get,has,entries,keys,values,forEach",
@@ -2437,7 +2679,9 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "RemotePlayback":                        "constructor,state,onconnecting,onconnect,ondisconnect,watchAvailability,cancelWatchAvailability,prompt",
     "ReportBody":                            "constructor,toJSON",
     "ReportingObserver":                     "constructor,observe,disconnect,takeRecords",
+    "ResizeObserverEntry":                   "constructor,target,contentRect,borderBoxSize,contentBoxSize",
     "ResizeObserverSize":                    "constructor,inlineSize,blockSize",
+    "SVGAElement":                           "constructor,target,hreflang,rel,relList,type,href",
     "SVGAnimatedBoolean":                    "constructor,baseVal,animVal",
     "SVGAnimatedEnumeration":                "constructor,baseVal,animVal",
     "SVGAnimatedInteger":                    "constructor,baseVal,animVal",
@@ -2448,6 +2692,7 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "SVGAnimationElement":                   "constructor,targetElement,onbegin,onend,onrepeat,requiredExtensions,systemLanguage,getStartTime,getCurrentTime,getSimpleDuration,beginElement,beginElementAt,endElement,endElementAt",
     "SVGCircleElement":                      "constructor,cx,cy,r",
     "SVGClipPathElement":                    "constructor,clipPathUnits,transform",
+    "SVGElement":                            "constructor,className,ownerSVGElement,viewportElement,style,attributeStyleMap,onbeforecopy,onbeforecut,onbeforepaste,onabort,onauxclick,onbeforeinput,onbeforematch,onbeforetoggle,onblur,oncancel,oncanplay,oncanplaythrough,onchange,onclick,onclose,oncommand,oncontentvisibilityautostatechange,oncontextmenu,oncopy,oncuechange,oncut,ondblclick,ondrag,ondragend,ondragenter,ondragleave,ondragover,ondragstart,ondrop,ondurationchange,onemptied,onended,onerror,onfocus,onformdata,oninput,oninvalid,onkeydown,onkeypress,onkeyup,onload,onloadeddata,onloadedmetadata,onloadstart,onmousedown,onmouseenter,onmouseleave,onmousemove,onmouseout,onmouseover,onmouseup,onpaste,onpause,onplay,onplaying,onprogress,onratechange,onreset,onresize,onscroll,onscrollend,onsecuritypolicyviolation,onseeked,onseeking,onselect,onslotchange,onstalled,onsubmit,onsuspend,ontimeupdate,ontoggle,onvolumechange,onwaiting,onwebkitanimationend,onwebkitanimationiteration,onwebkitanimationstart,onwebkittransitionend,onwheel,onmousewheel,ontouchcancel,ontouchend,ontouchmove,ontouchstart,ontouchforcechange,onwebkitmouseforcechanged,onwebkitmouseforcedown,onwebkitmouseforcewillbegin,onwebkitmouseforceup,onanimationstart,onanimationiteration,onanimationend,onanimationcancel,ontransitionrun,ontransitionstart,ontransitionend,ontransitioncancel,ongotpointercapture,onlostpointercapture,onpointerdown,onpointermove,onpointerup,onpointercancel,onpointerover,onpointerout,onpointerenter,onpointerleave,onselectstart,onselectionchange,dataset,nonce,autofocus,tabIndex,focus,blur",
     "SVGEllipseElement":                     "constructor,cx,cy,rx,ry",
     "SVGFEComponentTransferElement":         "constructor,in1,x,y,width,height,result",
     "SVGFEDiffuseLightingElement":           "constructor,in1,surfaceScale,diffuseConstant,kernelUnitLengthX,kernelUnitLengthY,x,y,width,height,result",
@@ -2464,6 +2709,7 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "SVGFETileElement":                      "constructor,in1,x,y,width,height,result",
     "SVGFilterElement":                      "constructor,filterUnits,primitiveUnits,x,y,width,height,href",
     "SVGForeignObjectElement":               "constructor,x,y,width,height",
+    "SVGImageElement":                       "constructor,x,y,width,height,preserveAspectRatio,crossOrigin,href,decode",
     "SVGLengthList":                         "constructor,length,numberOfItems,clear,initialize,getItem,insertItemBefore,replaceItem,removeItem,appendItem",
     "SVGLineElement":                        "constructor,x1,y1,x2,y2",
     "SVGLinearGradientElement":              "constructor,x1,y1,x2,y2",
@@ -2486,10 +2732,12 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "ScreenOrientation":                     "constructor,type,angle,onchange",
     "ScriptProcessorNode":                   "constructor,onaudioprocess,bufferSize",
     "ScrollTimeline":                        "constructor,source,axis",
+    "SecurityPolicyViolationEvent":          "constructor,documentURI,referrer,blockedURI,effectiveDirective,violatedDirective,originalPolicy,sourceFile,sample,disposition,statusCode,lineno,lineNumber,colno,columnNumber",
     "Selection":                             "constructor,anchorNode,anchorOffset,focusNode,focusOffset,isCollapsed,rangeCount,type,direction,baseNode,baseOffset,extentNode,extentOffset,getRangeAt,addRange,removeRange,removeAllRanges,getComposedRanges,empty,collapse,setPosition,collapseToStart,collapseToEnd,extend,setBaseAndExtent,selectAllChildren,deleteFromDocument,containsNode,toString,modify",
     "ServiceWorker":                         "constructor,scriptURL,state,onstatechange,onerror,postMessage",
     "ServiceWorkerRegistration":             "constructor,installing,waiting,active,navigationPreload,scope,updateViaCache,onupdatefound,update,unregister,showNotification,getNotifications",
     "Set":                                   "add,clear,delete,entries,forEach,has,keys,size,values,union,intersection,difference,symmetricDifference,isSubsetOf,isSupersetOf,isDisjointFrom,constructor",
+    "ShadowRoot":                            "constructor,mode,delegatesFocus,slotAssignment,clonable,serializable,host,customElementRegistry,onslotchange,activeElement,pictureInPictureElement,styleSheets,adoptedStyleSheets,innerHTML,elementFromPoint,elementsFromPoint,getAnimations,setHTMLUnsafe,getHTML",
     "SpeechRecognitionErrorEvent":           "constructor,error,message",
     "SpeechRecognitionEvent":                "constructor,resultIndex,results",
     "SpeechSynthesisErrorEvent":             "constructor,error",
@@ -2512,11 +2760,13 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "TextMetrics":                           "constructor,width,actualBoundingBoxLeft,actualBoundingBoxRight,fontBoundingBoxAscent,fontBoundingBoxDescent,actualBoundingBoxAscent,actualBoundingBoxDescent,emHeightAscent,emHeightDescent,hangingBaseline,alphabeticBaseline,ideographicBaseline",
     "TextTrack":                             "constructor,kind,label,language,id,inBandMetadataTrackDispatchType,mode,cues,activeCues,oncuechange,sourceBuffer,addCue,removeCue",
     "TextTrackCue":                          "constructor,track,id,startTime,endTime,pauseOnExit,onenter,onexit,getCueAsHTML",
+    "TextTrackCueList":                      "constructor,length,item,getCueById",
     "TimeRanges":                            "constructor,length,start,end",
     "ToggleEvent":                           "constructor,oldState,newState,source",
     "TrackEvent":                            "constructor,track",
     "TransformStream":                       "constructor,readable,writable",
     "TransformStreamDefaultController":      "constructor,desiredSize,enqueue,error,terminate",
+    "TransitionEvent":                       "constructor,animation,propertyName,elapsedTime,pseudoElement",
     "TreeWalker":                            "constructor,root,whatToShow,filter,currentNode,parentNode,firstChild,lastChild,previousSibling,nextSibling,previousNode,nextNode",
     "TrustedHTML":                           "constructor,toJSON,toString",
     "TrustedScript":                         "constructor,toJSON,toString",
@@ -2531,6 +2781,7 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "Uint8Array":                            "BYTES_PER_ELEMENT,setFromBase64,setFromHex,toBase64,toHex,constructor",
     "Uint8ClampedArray":                     "BYTES_PER_ELEMENT,constructor",
     "UserActivation":                        "constructor,hasBeenActive,isActive",
+    "VTTCue":                                "constructor,region,vertical,snapToLines,line,lineAlign,position,positionAlign,size,align,text,getCueAsHTML",
     "ValidityState":                         "constructor,valueMissing,typeMismatch,patternMismatch,tooShort,tooLong,rangeUnderflow,rangeOverflow,stepMismatch,badInput,customError,valid",
     "VideoColorSpace":                       "constructor,primaries,transfer,matrix,fullRange,toJSON",
     "VideoDecoder":                          "constructor,state,decodeQueueSize,ondequeue,configure,decode,flush,reset,close",
@@ -2538,6 +2789,7 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "VideoFrame":                            "constructor,format,codedWidth,codedHeight,codedRect,visibleRect,displayWidth,displayHeight,duration,timestamp,colorSpace,allocationSize,copyTo,clone,close",
     "VideoPlaybackQuality":                  "constructor,creationTime,droppedVideoFrames,totalVideoFrames,corruptedVideoFrames,totalFrameDelay",
     "ViewTimeline":                          "constructor,subject,startOffset,endOffset",
+    "ViewTransition":                        "constructor,updateCallbackDone,ready,finished,types,skipTransition",
     "ViewTransitionTypeSet":                 "constructor,size,has,entries,keys,values,forEach,add,clear,delete",
     "WGSLLanguageFeatures":                  "constructor,size,has,entries,keys,values,forEach",
     "WakeLock":                              "constructor,request",
@@ -2558,6 +2810,7 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
     "XPathEvaluator":                        "constructor,createExpression,createNSResolver,evaluate",
     "XPathExpression":                       "constructor,evaluate",
     "XSLTProcessor":                         "constructor,importStylesheet,transformToFragment,transformToDocument,setParameter,getParameter,removeParameter,clearParameters,reset",
+    "webkitSpeechRecognition":               "constructor,lang,continuous,interimResults,maxAlternatives,onaudiostart,onsoundstart,onspeechstart,onspeechend,onsoundend,onaudioend,onresult,onnomatch,onerror,onstart,onend,start,stop,abort",
 }
 
 # iPad 的 Element 面比 iPhone 多一整块全屏族（BCD：safari_ios 16.4 注
@@ -2615,6 +2868,15 @@ def _drop_proto_members(target_os: str,
     if version is not None and version < (18, 4):
         hm = table.setdefault("HTMLMediaElement", [])
         hm.extend(n for n in ("setSinkId", "sinkId") if n not in hm)
+    # F-226：这两族是 iOS 27.3 起的真机面（BCD safari_ios=27.3），
+    # 静态表不能承载版本门控（≥27.3 必须保留）。
+    if version is not None and version < (27, 3):
+        table.setdefault("CSSContainerRule", []).extend(
+            n for n in ("conditions",)
+            if n not in table["CSSContainerRule"])
+        table.setdefault("NavigationTransition", []).extend(
+            n for n in ("to", "committed")
+            if n not in table["NavigationTransition"])
     return table
 
 
@@ -2678,6 +2940,9 @@ _IOS_ADD_SPEC: Dict[str, Any] = {
         # undefined）；Chromium 内核没有，且 BCD chrome_android=false，只补 iOS。
         {"ctor": "MediaSession", "name": "setScreenshareActive", "kind": "fn",
          "value": None},
+        # F-25：SVGPathElement 的 SVG 路径段面在注入器里真实实现（解析 `d`、
+        # 序列化回写、逐实例列表、getPathSegAtLength 长度遍历），不再走
+        # protos 的 singleton/factory 壳——壳无法承载逐实例语义。
         # F-141 / F-159：ARIA 元素反射（`FrozenArray<Element>?` /
         # `Element?`）。WebKit 的模型是「内部元素列表 + 属性文本」两条来源：
         #   * Element 侧（`Element::elementsArrayForAttributeInternal`）：setter
@@ -2727,6 +2992,98 @@ _IOS_ADD_SPEC: Dict[str, Any] = {
         {"ctor": "ElementInternals", "name": "ariaActiveDescendantElement",
          "kind": "elementRef", "force": True, "iface": "ElementInternals",
          "single": True},
+        # F-221：反向缺口——真机 HTMLElement.prototype 上自有、Blink 整族没有
+        # 的七名 IDL 属性（/tmp/f276 实测 WebKit 26.5：Blink 侧七名全 absent，
+        # svg 元素上也不存在，即只挂在 HTMLElement）。全部是**属性反射**，
+        # 由注入器的 `attr` 种类实现（写小写同名属性，不落任何自有属性）。
+        # WebKit 的 IDL 出处（Source/WebCore/html/HTMLElement.idl）：
+        #   cue / cuebackground  [Reflect] boolean        （属性在即 true）
+        #   accessKeyLabel       readonly DOMString       （Cocoa: "^⌥"+accessKey）
+        #   webkitdropzone       [Reflect] DOMString      （无 LegacyNullToEmptyString）
+        #   autocorrect          [Conditional=AUTOCORRECT] boolean，值是
+        #                        "on"/"off"、大小写不敏感，"off" 以外一律 true
+        #   headingOffset        [Reflect] unsigned long  （上限 2147483647）
+        #   headingReset         [Reflect] boolean
+        # headingOffset/headingReset 依赖 HeadingOffsetEnabled（WebKit 26 起），
+        # 低版本档案上不补，避免反向暴露。
+        {"ctor": "HTMLElement", "name": "cue", "kind": "attr",
+         "attr": "cue", "type": "bool"},
+        {"ctor": "HTMLElement", "name": "cuebackground", "kind": "attr",
+         "attr": "cuebackground", "type": "bool"},
+        {"ctor": "HTMLElement", "name": "accessKeyLabel", "kind": "attr",
+         "attr": "accesskey", "type": "accessKeyLabel"},
+        {"ctor": "HTMLElement", "name": "webkitdropzone", "kind": "attr",
+         "attr": "webkitdropzone", "type": "string"},
+        {"ctor": "HTMLElement", "name": "autocorrect", "kind": "attr",
+         "attr": "autocorrect", "type": "onoff"},
+        {"ctor": "HTMLElement", "name": "headingOffset", "kind": "attr",
+         "attr": "headingoffset", "type": "ulong", "min": (26,)},
+        {"ctor": "HTMLElement", "name": "headingReset", "kind": "attr",
+         "attr": "headingreset", "type": "bool", "min": (26,)},
+        # ---- F-226：成员集合差集里「固定取值 / 品牌校验只读」的一批 ----
+        # 语义全部来自 Playwright WebKit 26.5 实测（/tmp/ord216/r39–r42），
+        # 逐条写在各自注释里。复杂语义（属性反射、枚举动画对象、带缓存的
+        # getCSSCanvasContext）走 injector 侧的专用实现，不在这里。
+        #
+        # RTCDataChannel.priority：只读，恒 "low"（r41.prio：赋值 "high"/
+        # "bogus"、构造选项 {priority:"high"} 三种写法读回都是 "low"）。
+        {"ctor": "RTCDataChannel", "name": "priority", "value": "low"},
+        # GeolocationCoordinates.floorLevel：只读，恒 null（r39.geo 缺此名，
+        # r41 实测存在且为 null；位于 toJSON 之前）。
+        {"ctor": "GeolocationCoordinates", "name": "floorLevel",
+         "value": None},
+        # PerformanceResourceTiming 的两名 worker 路由来源：只读，恒空串
+        # （r41.prt：getter、无 setter、e:true c:true、值 ""）。
+        {"ctor": "PerformanceResourceTiming", "name": "workerMatchedRouterSource",
+         "value": ""},
+        {"ctor": "PerformanceResourceTiming", "name": "workerFinalRouterSource",
+         "value": ""},
+        # ClipboardItem.presentationStyle：只读，"unspecified"/"inline"
+        # （r39.clipCtor：构造选项 undefined/null/[] → "unspecified"，
+        # {presentationStyle:"inline"} → "inline"，字符串或数字抛 TypeError；
+        # 该取值由下面的 ClipboardItem 构造器包装写入，这里只给默认值）。
+        {"ctor": "ClipboardItem", "name": "presentationStyle",
+         "value": "unspecified"},
+        # KeyframeEffect.iterationComposite：get/set 枚举，初值 "replace"，
+        # 只接受 "accumulate"，其余一律回 "replace"（r40.kfe2）。
+        {"ctor": "KeyframeEffect", "name": "iterationComposite",
+         "kind": "enum", "value": "replace", "values": ["replace", "accumulate"]},
+        # VTTCue.lineAlign / positionAlign：get/set 枚举（r41.vtt）。
+        #   lineAlign      ∈ {start,center,end}，初值 start，非法回 start；
+        #   positionAlign  ∈ {auto,center,line-left,line-right}，初值 auto，
+        #                  start/end 归一化成 auto，非法回 auto。
+        {"ctor": "VTTCue", "name": "lineAlign", "kind": "enum",
+         "value": "start", "values": ["start", "center", "end"]},
+        {"ctor": "VTTCue", "name": "positionAlign", "kind": "enum",
+         "value": "auto",
+         "values": ["auto", "center", "line-left", "line-right"],
+         "alias": {"start": "auto", "end": "auto"}},
+        # HTMLInputElement.alpha / switch：布尔属性反射（r41.inp.alphaDesc
+        # 与 r40.anchor2 同族，g/s/e/c 全 true）。switch 无 BCD 行，但 WebKit
+        # 真机有、方向与 alpha 一致（同为 [Reflect] boolean）。
+        {"ctor": "HTMLInputElement", "name": "alpha", "kind": "attr",
+         "attr": "alpha", "type": "bool", "min": (18, 4)},
+        {"ctor": "HTMLInputElement", "name": "switch", "kind": "attr",
+         "attr": "switch", "type": "bool", "min": (18, 4)},
+        # HTMLAnchorElement 的 attribution* 三名（r40.anchor2）：
+        #   attributionSourceId  [Reflect] unsigned long，上限 2147483647、
+        #                        超出与负数一律 0（与 headingOffset 同口径）；
+        #   attributionDestination / attributionSourceNonce  [Reflect] DOMString，
+        #                        赋 null 得 "null"（无 LegacyNullToEmptyString）。
+        {"ctor": "HTMLAnchorElement", "name": "attributionSourceId",
+         "kind": "attr", "attr": "attributionsourceid", "type": "ulong"},
+        {"ctor": "HTMLAnchorElement", "name": "attributionDestination",
+         "kind": "attr", "attr": "attributiondestination", "type": "string"},
+        {"ctor": "HTMLAnchorElement", "name": "attributionSourceNonce",
+         "kind": "attr", "attr": "attributionsourcenonce", "type": "string"},
+        # SecurityPolicyViolationEvent.lineno / colno：只读，镜像
+        # lineNumber / columnNumber（r39.mirror：ln/cn = 7/9，与构造选项
+        # 同源；r40.csp2 只读、品牌文案按各自名字）。implemented injector 侧
+        # 与镜像同源，走 'mirror' 种类。
+        {"ctor": "SecurityPolicyViolationEvent", "name": "lineno",
+         "kind": "mirror", "of": "lineNumber"},
+        {"ctor": "SecurityPolicyViolationEvent", "name": "colno",
+         "kind": "mirror", "of": "columnNumber"},
     ],
     "statics": [
         {"ctor": "DataView", "name": "BYTES_PER_ELEMENT", "value": 1},
@@ -2752,6 +3109,21 @@ _IOS_ADD_SPEC: Dict[str, Any] = {
         # F-155 残项：WebKit 的 MediaError 多一个 MEDIA_ERR_ENCRYPTED=5
         # （/tmp/f404 实测：构造函数与原型两侧都有、可枚举、不可写）。
         {"ctor": "MediaError", "name": "MEDIA_ERR_ENCRYPTED", "value": 5},
+        # F-226：SVG 枚举族的三处缺口（/tmp/ord216/r41.svg 实测，真机原型
+        # 自有成员逐名核对）。三者都是不可配置常量，装到构造器与原型两侧后
+        # 该原型不再可参与 __protoOrder（不可配置成员删不掉、只能排最前）。
+        {"ctor": "SVGFECompositeElement",
+         "name": "SVG_FECOMPOSITE_OPERATOR_LIGHTER", "value": 7},
+        {"ctor": "SVGFEGaussianBlurElement", "name": "SVG_EDGEMODE_UNKNOWN",
+         "value": 0},
+        {"ctor": "SVGFEGaussianBlurElement", "name": "SVG_EDGEMODE_DUPLICATE",
+         "value": 1},
+        {"ctor": "SVGFEGaussianBlurElement", "name": "SVG_EDGEMODE_WRAP",
+         "value": 2},
+        {"ctor": "SVGFEGaussianBlurElement", "name": "SVG_EDGEMODE_NONE",
+         "value": 3},
+        {"ctor": "SVGMarkerElement",
+         "name": "SVG_MARKER_ORIENT_AUTO_START_REVERSE", "value": 3},
     ] + (
         # CSSPrimitiveValue / SVGPathSeg 的枚举族：真机实测为连续 0..N，
         # 顺序即 WebKit CSSPrimitiveValue.idl / SVGPathSeg.idl 的声明顺序。
@@ -2778,32 +3150,50 @@ _IOS_ADD_SPEC: Dict[str, Any] = {
                "PATHSEG_CURVETO_QUADRATIC_SMOOTH_ABS",
                "PATHSEG_CURVETO_QUADRATIC_SMOOTH_REL"])]
     ),
-    # 事件处理属性。真机实测（`/tmp/f77p/hosts.py`，WebKit 27.2 / has_touch）：
-    # copy/cut/paste + webkitmouseforce* + ontouchforcechange + ontouch* 在
-    # Window / Document / HTMLElement / SVGElement 四处都有；HTMLBodyElement
-    # 继承这些成员（不单独补）。
-    # 可枚举性：copy/cut/paste 为 enumerable:true，其余九个（Force Touch 五个 +
-    # ontouch 四个）为 enumerable:false —— 写成 `enum: False` 的行走后者，
-    # 其余沿用默认 true。ontouch* 在内核里由触控仿真原生安装且是可枚举的，
-    # 注入器对「已存在但可枚举性不符」的自有访问器只重定义 enumerable。
+    # 事件处理属性。真机宿主面（F-226 重测，`/tmp/ord216/p_hosts.py`，
+    # WebKit iPhone 14 profile）：
+    #   window            copy/cut/paste + Force Touch 5 + ontouch 4，共 12；
+    #   Document          同上 12，另加 onbeforecopy/cut/paste（非枚举）；
+    #   HTMLElement       12 + onbeforecopy/cut/paste；
+    #   SVGElement        12 + onbeforecopy/cut/paste；
+    #   MathMLElement     12 + onbeforecopy/cut/paste；
+    #   Element           只有 onfocusin/onfocusout（非枚举）；
+    #   HTMLBodyElement   Force Touch 4 **自有**（非枚举）+ onfocusin/onfocusout
+    #                     **自有且可枚举**，其余 9 项从 HTMLElement 继承；
+    #   HTMLFrameSetElement  只有 onfocusin/onfocusout 自有可枚举，且**没有**
+    #                     onorientationchange（已进 _IOS_DROP_PROTO_MEMBERS）。
+    # 可枚举性：copy/cut/paste 为 true，其余九项为 false。ontouch* 在内核里由
+    # 触控仿真原生安装且可枚举，注入器对「已存在但可枚举性不符」的自有访问器
+    # 只重定义 enumerable。
     "handlers": (
         [{"ctor": c, "name": n, "enum": n in ("oncopy", "oncut", "onpaste")}
-         for c in ("window", "Document", "HTMLElement", "SVGElement")
+         for c in ("window", "Document", "HTMLElement", "SVGElement",
+                   "MathMLElement")
          for n in ("oncopy", "oncut", "onpaste",
                    "onwebkitmouseforcechanged", "onwebkitmouseforcedown",
                    "onwebkitmouseforceup", "onwebkitmouseforcewillbegin",
                    "ontouchforcechange",
                    "ontouchstart", "ontouchmove", "ontouchend", "ontouchcancel")]
-        # F-115 / F-117：WebKit 把 onbeforecopy/cut/paste 放在 HTMLElement、
-        # onfocusin/onfocusout 放在 Element（WebKit Element.idl 对后者是
-        # [NotEnumerable]），Blink 的落点不同或整体缺失。WebKit 26.5 实测这
-        # 五名均为 enumerable:false 的访问器。
+        # F-115 / F-117：WebKit 把 onbeforecopy/cut/paste 放在 Document、
+        # HTMLElement、SVGElement、MathMLElement 上；Blink 的落点不同或整体
+        # 缺失。WebKit 26.5 实测这五名均为 enumerable:false 的访问器。
         # 落点只写 WebKit 真实宿主：Element 是 HTMLElement 的父类，补在父类
         # 会让 document.documentElement 也命中，反向制造判据。
-        + [{"ctor": "HTMLElement", "name": n, "enum": False}
+        + [{"ctor": c, "name": n, "enum": False}
+           for c in ("Document", "HTMLElement", "SVGElement", "MathMLElement")
            for n in ("onbeforecopy", "onbeforecut", "onbeforepaste")]
+        # Element 侧非枚举；HTMLBodyElement / HTMLFrameSetElement 是真机自有
+        # 且可枚举（Blink 侧只有继承，故 force 建自有访问器）。
         + [{"ctor": "Element", "name": n, "enum": False}
            for n in ("onfocusin", "onfocusout")]
+        + [{"ctor": c, "name": n, "enum": True, "force": True}
+           for c in ("HTMLBodyElement", "HTMLFrameSetElement")
+           for n in ("onfocusin", "onfocusout")]
+        # HTMLBodyElement 的 Force Touch 四项在 WebKit 是自有声明（元素级），
+        # Blink 仅从 HTMLElement 继承；补成非枚举自有访问器。
+        + [{"ctor": "HTMLBodyElement", "name": n, "enum": False, "force": True}
+           for n in ("onwebkitmouseforcechanged", "onwebkitmouseforcedown",
+                     "onwebkitmouseforceup", "onwebkitmouseforcewillbegin")]
         # F-118：WebKit 的 Element.idl 里另有 5 名非标准处理器，全部
         # [NotEnumerable]（WebKit 26.5 实测 enumerable:false）。HTMLBodyElement
         # / SVGElement / MathMLElement 按继承得到，不重复补。
@@ -2815,6 +3205,14 @@ _IOS_ADD_SPEC: Dict[str, Any] = {
                      "onwebkitpresentationmodechanged",
                      "onwebkitcurrentplaybacktargetiswirelesschanged",
                      "onwebkitplaybacktargetavailabilitychanged")]
+        # F-226：iOS 手势事件处理属性。WebKit 的 DOMWindow.idl:112-115 在
+        # `Conditional=IOS_GESTURE_EVENTS` 下声明三名 `[NotEnumerable]` 访问器；
+        # PlatformEnableCocoa.h:476-477 把该宏在 `PLATFORM(IOS_FAMILY) &&
+        # USE(APPLE_INTERNAL_SDK)` 上定为 1。macOS oracle 构建上为 0，故
+        # Playwright-WebKit 看不到它们——这是 oracle 产物，不是真机面。
+        # Blink 侧没有这三个 handler（`'ongesturestart' in window` 即假）。
+        + [{"ctor": "window", "name": n, "enum": False}
+           for n in ("ongesturestart", "ongesturechange", "ongestureend")]
     ),
     # F-29 / F-30：表单控件默认样式。真机 iOS WebKit 的 UA 样式表把控件
     # 字体定为 system-ui（macOS 宿主 Chromium 是 Arial），控件高度
@@ -3151,6 +3549,54 @@ _IOS_ADD_SPEC: Dict[str, Any] = {
                                     "!has", "!add", "!delete", "!clear",
                                     "!load", "!check", "!entries", "!keys",
                                     "!values", "!forEach"]},
+        # ---- WebCodecs 构造文案（F-132 的补集）----
+        # F-132 只把这四个原生构造器的 isConfigSupported 静态换成了 WebKit
+        # 真值表，构造语义当时留着没动，理由是「保留原生构造器/原型——
+        # VideoFrame 一类实例的品牌校验依赖原生内部槽」。152 与 WebKit 26.5
+        # 的页面作用域逐轴对比（/tmp/fb152s/page_shape.py）确认：length 1、
+        # 父构造器 EventTarget、toStringTag、9 个原型成员、静态、全局描述符
+        # 全等，只差两条 TypeError 措辞——所以这里用 repair 走页面的委托路径
+        # （__addIfaceObj 的 repair 分支是 Reflect.construct 交回原生构造器，
+        # 实例仍是真原生实例），只把文案换成真机的。
+        # 这组名字不在页面 _IOS_ADD_SPEC 里是差集法本身的盲区：它们由
+        # 「WebKit 有、Chromium 没有」的差导出，而页面两侧都有，只有 Worker
+        # 侧当年是 Chromium 缺——因此只有 Worker 表登记过它们。
+        # 低版本档安全：AudioDecoder/AudioEncoder 在 _IOS_MIN_VERSIONS 里是
+        # 26+，F-138 的 _ios_add_members_gated 会在 iOS<26 的 profile 上把
+        # 它们从补建表剔除，不会让 repair 把已删除的全局又合成出来。
+        # Video* 与 NavigationPreloadManager 不门控（真机各代都在）。
+        "AudioDecoder": {"construct": "args", "length": 1, "repair": True,
+                         "extends": "EventTarget",
+                         "members": ["state", "decodeQueueSize", "=ondequeue",
+                                     "!configure:1", "!decode:1", "!flush",
+                                     "!reset", "!close"],
+                         "statics": ["!isConfigSupported"]},
+        "AudioEncoder": {"construct": "args", "length": 1, "repair": True,
+                         "extends": "EventTarget",
+                         "members": ["state", "encodeQueueSize", "=ondequeue",
+                                     "!configure:1", "!encode:1", "!flush",
+                                     "!reset", "!close"],
+                         "statics": ["!isConfigSupported"]},
+        "VideoDecoder": {"construct": "args", "length": 1, "repair": True,
+                         "extends": "EventTarget",
+                         "members": ["state", "decodeQueueSize", "=ondequeue",
+                                     "!configure:1", "!decode:1", "!flush",
+                                     "!reset", "!close"],
+                         "statics": ["!isConfigSupported"]},
+        "VideoEncoder": {"construct": "args", "length": 1, "repair": True,
+                         "extends": "EventTarget",
+                         "members": ["state", "encodeQueueSize", "=ondequeue",
+                                     "!configure:1", "!encode:1", "!flush",
+                                     "!reset", "!close"],
+                         "statics": ["!isConfigSupported"]},
+        # NavigationPreloadManager 在 152 的 window 上也自有存在（Chromium 把它
+        # 同时注册到 Window），成员与 length 0 都对，只差 new 的 Blink 前缀；
+        # 真机 WebKit 26.5 实测 new 和不带 new 都是裸 Illegal constructor。
+        "NavigationPreloadManager": {"construct": "illegal", "length": 0,
+                                     "repair": True,
+                                     "members": ["!enable", "!disable",
+                                                 "!setHeaderValue:1",
+                                                 "!getState"]},
         # repair=True：Chromium 已有同名接口，但构造语义是 Blink 文案
         # （`Failed to construct 'X': …`），需要改成 WebKit 的裸文案；
         # 且缺 entries/keys/values/forEach 四个迭代方法。

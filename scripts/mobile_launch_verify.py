@@ -62,7 +62,8 @@ from app.mobile_cdp_injector import (
     sec_ch_headers,
 )
 from app.mobile_fingerprints import (
-    _ios_av1_capable, _IOS_PROTO_ORDER, _IOS_PROTO_ORDER_IPAD, _IOS_WORKER_NAV_PROTO,
+    _add_members, _ios_av1_capable, _IOS_PROTO_ORDER, _IOS_PROTO_ORDER_IPAD,
+    _IOS_WORKER_NAV_PROTO,
 )
 
 # F-225：原型成员序批量探针。只回传顺序表里那些构造器的自有成员名——全量
@@ -154,6 +155,48 @@ STATE_JS = """async () => {
         uaData: 'ABSENT',
         uaDataHigh: null,
         battery: null,
+        // F-163：状态面探针。`document.fonts.check()` 对任意族名都可能返回
+        // true（Blink 既有行为），因此这里走真正有区分度的
+        // `FontFace(local()).load()`，同时记录 status 与是否能取得常见字形。
+        fontLocal: await (async () => {
+            const names = ['Helvetica Neue', 'Luminari', 'PingFang HK Light',
+                           'Menlo', 'Roboto', 'Noto Sans'];
+            const out = [];
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            const measure = (family) => {
+                if (!ctx) return null;
+                ctx.font = '40px ' + family + ', monospace';
+                return Math.round(ctx.measureText('iiiiiiiiii').width * 100) / 100;
+            };
+            const baseline = measure('monospace');
+            for (let i = 0; i < names.length; i++) {
+                const name = names[i];
+                try {
+                    const family = '__fp_probe_' + i + '__';
+                    const face = new FontFace(family,
+                                              'local("' + name + '")');
+                    const before = face.status;
+                    let loaded = false;
+                    let error = null;
+                    try { await face.load(); loaded = true; }
+                    catch (e) { error = e && e.name ? e.name : String(e); }
+                    try { document.fonts.add(face); } catch (e) {}
+                    // The placeholder face is limited to U+10FFFF and has no
+                    // Latin glyphs, so blocked host fonts must fall back to
+                    // the same generic baseline rather than change the width.
+                    const width = measure('"' + family + '"');
+                    out.push({name, before, after: face.status, loaded, error,
+                              width, baseline, widthMatches: width === baseline});
+                    try { document.fonts.delete(face); } catch (e) {}
+                } catch (e) {
+                    out.push({name, before: 'construct-error', after: 'error',
+                              loaded: false, error: e && e.name ? e.name : String(e),
+                              width: null, baseline, widthMatches: false});
+                }
+            }
+            return out;
+        })(),
         hasGetBattery: typeof nav.getBattery === 'function',
         hasConnection: 'connection' in nav,
         hasPdfViewer: 'pdfViewerEnabled' in nav,
@@ -242,22 +285,6 @@ STATE_JS = """async () => {
         hasScheduling: 'scheduling' in nav,
         hasStorageBuckets: 'storageBuckets' in nav,
         hasWco: 'windowControlsOverlay' in nav,
-        // ---- F-95：Android 的 Contact Picker 面（真机有、桌面内核缺）----
-        contactsType: typeof nav.contacts,
-        contactsInNav: 'contacts' in nav,
-        contactsCtor: typeof window.ContactsManager,
-        contactsAddrCtor: typeof window.ContactAddress,
-        contactsDesc: (() => {
-            let p = Object.getPrototypeOf(nav), i = 0;
-            for (; p && i < 6; i++, p = Object.getPrototypeOf(p)) {
-                const d = Object.getOwnPropertyDescriptor(p, 'contacts');
-                if (d) {
-                    return { get: typeof d.get, set: typeof d.set,
-                             en: d.enumerable, cf: d.configurable };
-                }
-            }
-            return 'ABSENT';
-        })(),
         // 反向保留：iOS 真机存在的成员不得误删
         // F-90：setAppBadge/clearAppBadge 由 AppBadgeEnabled 门控，iOS 默认关，
         // 普通浏览上下文缺席（Android 侧 setAppBadge 亦缺席，见 F-78）。
@@ -355,7 +382,9 @@ STATE_JS = """async () => {
                 "LargestContentfulPaint", "Origin", "PerformanceEventTiming",
                 "ScrollTimeline", "URLPattern", "ViewTimeline",
                 "CSSFontFaceDescriptors", "CSSPageDescriptors",
-                "CSSStyleProperties"];
+                "CSSStyleProperties",
+                "WebTransportDatagramsWritable", "WebTransportReceiveStream",
+                "WebTransportSendStream", "WebTransportSendGroup"];
             var out = {};
             for (var i = 0; i < ns.length; i++) {
                 out[ns[i]] = typeof window[ns[i]];
@@ -2017,7 +2046,8 @@ STATE_JS = """async () => {
                 canvas2d: pick('CanvasRenderingContext2D',
                     ['fontKerning', 'fontStretch', 'fontVariantCaps', 'isContextLost',
                      'lang', 'textRendering']),
-                // 对照：filter 自 iOS 18 起真机有，必须保留
+                // F-226：filter 也已移入 drops——它来自 `includes CanvasFilters`，
+                // 而 WebKit 的 `CanvasFiltersEnabled` 默认 false，该 mixin 永不生成。
                 canvas2dKeep: pick('CanvasRenderingContext2D', ['filter']),
                 mediaMetadata: pick('MediaMetadata', ['chapterInfo']),
                 mediaRecorder: pick('MediaRecorder', ['audioBitrateMode']),
@@ -2081,6 +2111,12 @@ STATE_JS = """async () => {
                     out.frameOwn = !!fp2;
                     out.bodyEnum = bp ? bp.enumerable : null;
                     out.bodyNull = document.body.onpageswap;
+                    out.bodyCtor = typeof HTMLBodyElement;
+                    out.frameCtor = typeof HTMLFrameSetElement;
+                    out.bodyProtoHas = (typeof HTMLBodyElement === 'function')
+                        ? 'onpageswap' in HTMLBodyElement.prototype : false;
+                    out.frameProtoHas = (typeof HTMLFrameSetElement === 'function')
+                        ? 'onpagereveal' in HTMLFrameSetElement.prototype : false;
                     return out;
                 })(),
                 webglConst: (() => {
@@ -2141,7 +2177,9 @@ STATE_JS = """async () => {
             };
         })(),
         // ---- F-25 / F-36：真机有、Chromium 缺的 WebKit 面 ----
-        addMembers: (() => {
+        // async：wcInit 里要 await flush() 的拒绝值（F-203 那一句只在 promise
+        // 落回页面时才可见，同步段两侧都只是 Promise）。
+        addMembers: await (async () => {
             const has = (proto, names) => {
                 const r = {};
                 names.forEach((n) => {
@@ -2166,7 +2204,11 @@ STATE_JS = """async () => {
              'CSSTransformComponent', 'CSSStyleValue', 'SpeechRecognitionResultList',
              'SpeechRecognitionResult', 'SpeechRecognitionAlternative',
              'ApplePayError', 'FileSystem',
-             'TextTrack', 'TextTrackCue'].forEach((n) => {
+             'TextTrack', 'TextTrackCue',
+             // 内核原生提供、走 repair 路线的接口：构造文案必须已被换成
+             // WebKit 短文案（Blink 长句 'Failed to construct …' 即漏网）。
+             'AudioDecoder', 'AudioEncoder', 'VideoDecoder', 'VideoEncoder',
+             'NavigationPreloadManager'].forEach((n) => {
                 const C = window[n];
                 if (typeof C !== 'function') { iface[n] = 'absent'; return; }
                 const d = Object.getOwnPropertyDescriptor(window, n);
@@ -2182,6 +2224,442 @@ STATE_JS = """async () => {
                             tag: Object.prototype.toString.call(C.prototype),
                             proto: Object.getOwnPropertyNames(C.prototype)};
             });
+            const wcMem = (function () {
+                // 成员级文案（F-132 延伸）：接收者 / 参数个数 / 字典转换三层
+                // 的口径，外加 Blink 独有的重载别名键（configure:1 等）。
+                // iOS 要 WebKit 那一套，Android 保持宿主 Blink 原样。
+                const msgOf = (f) => {
+                    try { f(); return 'ok'; }
+                    catch (e) { return 'T|' + e.name + '|' + e.message; }
+                };
+                const VALID = {
+                    VideoDecoder: {codec: 'vp8'},
+                    AudioDecoder: {codec: 'opus', sampleRate: 48000, numberOfChannels: 2},
+                    VideoEncoder: {codec: 'vp8', width: 64, height: 64},
+                    AudioEncoder: {codec: 'opus', sampleRate: 48000, numberOfChannels: 2},
+                };
+                const o = {};
+                ['VideoDecoder', 'AudioDecoder', 'VideoEncoder', 'AudioEncoder']
+                    .forEach((n) => {
+                        const C = window[n];
+                        if (typeof C !== 'function') { o[n] = 'absent'; return; }
+                        const P = C.prototype;
+                        const take = (n === 'VideoEncoder' || n === 'AudioEncoder')
+                            ? 'encode' : 'decode';
+                        const mk = () => new C({output: () => {}, error: () => {}});
+                        const sd = Object.getOwnPropertyDescriptor(P, 'state');
+                        o[n] = {
+                            colon: Object.getOwnPropertyNames(P)
+                                .some((k) => k.indexOf(':') > 0),
+                            stateRecv: msgOf(() => sd.get.call({})),
+                            cfgRecv: msgOf(() => P.configure.call({}, {codec: 'vp8'})),
+                            cfgNoArgs: msgOf(() => mk().configure()),
+                            cfgPrim: msgOf(() => mk().configure(5)),
+                            cfgEmpty: msgOf(() => mk().configure({})),
+                            takeRecv: msgOf(() => P[take].call({}, 5)),
+                            takeNoArgs: msgOf(() => mk()[take]()),
+                            takePrim: msgOf(() => mk()[take](5)),
+                            closeRecv: msgOf(() => P.close.call({})),
+                            flushRecv: msgOf(() => { P.flush.call({}).catch(() => {}); }),
+                            okCfg: msgOf(() => { const x = mk(); x.configure(VALID[n]); x.close(); }),
+                        };
+                    });
+                return o;
+            })();
+            const wcInit = await (async () => {
+                // 构造器 init 字典（F-202）+ 闭合/未配置态（F-203）。期望串来自
+                // /tmp/fb152s/mcinit6.py 的 WebKit 26.5 实测表（108 行）。iOS 要
+                // WebKit 那一套，Android 保持宿主 Blink 原样（没人断言）。
+                const msgOf = (f) => {
+                    try { f(); return 'ok'; }
+                    catch (e) { return 'T|' + e.name + '|' + e.message; }
+                };
+                const VALID = {
+                    VideoDecoder: {codec: 'vp8'},
+                    AudioDecoder: {codec: 'opus', sampleRate: 48000, numberOfChannels: 2},
+                    VideoEncoder: {codec: 'vp8', width: 64, height: 64},
+                    AudioEncoder: {codec: 'opus', sampleRate: 48000, numberOfChannels: 2},
+                };
+                // decode/encode 的参数必须是真实例：本层的顺序是
+                // 接收者 → arity → 实例 → 状态，实例不对就轮不到状态那句。
+                const argOf = (n) => {
+                    if (n === 'VideoDecoder') {
+                        return new EncodedVideoChunk({type: 'key', timestamp: 0,
+                                                      duration: 1,
+                                                      data: new Uint8Array(64)});
+                    }
+                    if (n === 'AudioDecoder') {
+                        return new EncodedAudioChunk({type: 'key', timestamp: 0,
+                                                      duration: 1,
+                                                      data: new Uint8Array(64)});
+                    }
+                    if (n === 'VideoEncoder') {
+                        // I420 8x8 需要 96 字节，给 128：尺寸不够会先报
+                        // VideoFrame 的构造文案，测不到 codec 这一族。
+                        return new VideoFrame(new Uint8Array(128),
+                            {format: 'I420', codedWidth: 8, codedHeight: 8,
+                             timestamp: 0, duration: 1000});
+                    }
+                    return new AudioData({format: 's16', sampleRate: 48000,
+                                          numberOfFrames: 4, numberOfChannels: 1,
+                                          timestamp: 0, data: new Uint8Array(8)});
+                };
+                const flushErr = async (x) => {
+                    try { await x.flush(); return 'resolved'; }
+                    catch (e) { return e.name + '|' + e.message; }
+                };
+                const o = {};
+                for (const n of ['VideoDecoder', 'AudioDecoder',
+                                 'VideoEncoder', 'AudioEncoder']) {
+                    const C = window[n];
+                    if (typeof C !== 'function') { o[n] = 'absent'; continue; }
+                    const take = (n === 'VideoEncoder' || n === 'AudioEncoder')
+                        ? 'encode' : 'decode';
+                    const F = () => {};
+                    let x;
+                    try { x = new C({output: F, error: F}); }
+                    catch (e) { o[n] = 'noctor|' + e.name + '|' + e.message; continue; }
+                    const rows = {
+                        noArgs: msgOf(() => new C()),
+                        prim: msgOf(() => new C(5)),
+                        nul: msgOf(() => new C(null)),
+                        empty: msgOf(() => new C({})),
+                        // outBad 报的是 error 缺失而不是 output——这条才真正
+                        // 锁住「字典成员逆序转换」，正序写法过不了。
+                        outBad: msgOf(() => new C({output: 1})),
+                        errBad: msgOf(() => new C({error: 1})),
+                        outUndef: msgOf(() => new C({output: undefined, error: F})),
+                        getter: msgOf(() => {
+                            const d = {output: F};
+                            Object.defineProperty(d, 'error',
+                                {get() { throw new Error('boom'); },
+                                 enumerable: true, configurable: true});
+                            return new C(d);
+                        }),
+                        freshTake: msgOf(() => x[take](argOf(n))),
+                        flushFresh: await flushErr(x),
+                        okCfg: msgOf(() => x.configure(VALID[n])),
+                    };
+                    x = new C({output: F, error: F});
+                    try { x.configure(VALID[n]); } catch (e) {}
+                    try { x.close(); } catch (e) {}
+                    rows.closedCfg = msgOf(() => x.configure(VALID[n]));
+                    rows.closedTake = msgOf(() => x[take](argOf(n)));
+                    rows.closedReset = msgOf(() => x.reset());
+                    rows.closedClose = msgOf(() => x.close());
+                    rows.flushClosed = await flushErr(x);
+                    o[n] = rows;
+                }
+                return o;
+            })();
+            const wcData = (() => {
+                // 数据类构造器的 init 字典文案（F-202b）。期望串来自
+                // /tmp/fb152s/mcrows.py 的 WebKit 26.5 实测表（66 行里 65 行
+                // 与打了补丁的 152 完全一致；差的那行是 VideoFrame 图像形的
+                // format，BGRA vs RGBA，属取值差异不在本条门禁内）。
+                const msgOf = (f) => {
+                    try { const r = f(); return r === undefined ? 'ok' : String(r); }
+                    catch (e) { return 'T|' + e.name + '|' + e.message; }
+                };
+                const buf = new ArrayBuffer(256);
+                const u8 = new Uint8Array(buf);
+                const cv = new OffscreenCanvas(8, 8);
+                // 不涂一笔的画布在 Blink 里是「no data」，会先撞 F-204② 的
+                // Invalid source state，测不到这一族；WebKit 两种都收。
+                cv.getContext('2d').fillRect(0, 0, 8, 8);
+                const okVb = {format: 'I420', codedWidth: 8, codedHeight: 8,
+                              timestamp: 0};
+                const okAd = {format: 's16', sampleRate: 48000, numberOfFrames: 4,
+                              numberOfChannels: 1, timestamp: 0,
+                              data: new Uint8Array(8)};
+                const okCh = {type: 'key', timestamp: 0, duration: 1, data: u8};
+                const boom = (k) => {
+                    const d = Object.assign({}, k);
+                    Object.defineProperty(d, 'data',
+                        {get() { throw new Error('boom'); },
+                         enumerable: true, configurable: true});
+                    return d;
+                };
+                const boomTs = () => {
+                    const d = Object.assign({}, okVb);
+                    Object.defineProperty(d, 'timestamp',
+                        {get() { throw new Error('boom2'); },
+                         enumerable: true, configurable: true});
+                    return d;
+                };
+                const o = {};
+                for (const n of ['EncodedVideoChunk', 'EncodedAudioChunk']) {
+                    const C = self[n];
+                    if (typeof C !== 'function') { o[n] = 'absent'; continue; }
+                    o[n] = {
+                        noArgs: msgOf(() => new C()),
+                        prim: msgOf(() => new C(5)),
+                        nul: msgOf(() => new C(null)),
+                        empty: msgOf(() => new C({})),
+                        typeBad: msgOf(() => new C({type: 'x', timestamp: 0,
+                                                   data: u8})),
+                        dataBad: msgOf(() => new C({type: 'key', timestamp: 0,
+                                                   data: 5})),
+                        // WebKit 的 chunk timestamp 是可选的，缺了取 0；Blink
+                        // 必填。这条锁住 __wcDataSnap 的 tsFix 补值。
+                        tsMissing: msgOf(() => new C({type: 'key', data: u8}).timestamp),
+                        durNeg: msgOf(() => new C({type: 'key', timestamp: 0,
+                                                  duration: -1, data: u8})),
+                        durNaN: msgOf(() => new C({type: 'key', timestamp: 0,
+                                                  duration: NaN, data: u8})),
+                        tsInf: msgOf(() => new C({type: 'key', timestamp: Infinity,
+                                                 data: u8})),
+                        getter: msgOf(() => new C(boom(okCh))),
+                        noNew: msgOf(() => C({type: 'key', timestamp: 0, data: u8})),
+                        valid: msgOf(() => {
+                            const x = new C(okCh);
+                            return [x.type, x.timestamp, x.duration,
+                                    x.byteLength].join();
+                        }),
+                    };
+                }
+                const C = self.AudioData;
+                if (typeof C !== 'function') { o.AudioData = 'absent'; }
+                else {
+                    o.AudioData = {
+                        noArgs: msgOf(() => new C()),
+                        prim: msgOf(() => new C(5)),
+                        nul: msgOf(() => new C(null)),
+                        empty: msgOf(() => new C({})),
+                        missFormat: msgOf(() => new C({sampleRate: 48000,
+                            numberOfFrames: 4, numberOfChannels: 1, timestamp: 0,
+                            data: u8})),
+                        missSr: msgOf(() => new C({format: 's16',
+                            numberOfFrames: 4, numberOfChannels: 1, timestamp: 0,
+                            data: u8})),
+                        missTs: msgOf(() => new C({format: 's16', sampleRate: 48000,
+                            numberOfFrames: 4, numberOfChannels: 1, data: u8})),
+                        formatBad: msgOf(() => new C(Object.assign({}, okAd,
+                                                                    {format: 'x'}))),
+                        dataBad: msgOf(() => new C(Object.assign({}, okAd,
+                                                                  {data: 5}))),
+                        srNaN: msgOf(() => new C(Object.assign({}, okAd,
+                                                         {sampleRate: NaN}))),
+                        tsInf: msgOf(() => new C(Object.assign({}, okAd,
+                                                        {timestamp: Infinity}))),
+                        ncNeg: msgOf(() => new C(Object.assign({}, okAd,
+                                                     {numberOfChannels: -1}))),
+                        nfBig: msgOf(() => new C(Object.assign({}, okAd,
+                                                    {numberOfFrames: 4294967296}))),
+                        getter: msgOf(() => new C(boom(okAd))),
+                        noNew: msgOf(() => C(okAd)),
+                        valid: msgOf(() => {
+                            const x = new C(okAd);
+                            return [x.format, x.sampleRate, x.numberOfFrames,
+                                    x.numberOfChannels, x.timestamp,
+                                    x.duration].join();
+                        }),
+                    };
+                }
+                const V = self.VideoFrame;
+                if (typeof V !== 'function') { o.VideoFrame = 'absent'; }
+                else {
+                    o.VideoFrame = {
+                        noArgs: msgOf(() => new V()),
+                        prim: msgOf(() => new V(5)),
+                        nul: msgOf(() => new V(null)),
+                        emptyObj: msgOf(() => new V({})),
+                        bufNoInit: msgOf(() => new V(new Uint8Array(128))),
+                        bufInitPrim: msgOf(() => new V(new Uint8Array(128), 5)),
+                        imgInitPrim: msgOf(() => new V(cv, 5)),
+                        bufEmpty: msgOf(() => new V(u8, okVb)),
+                        missFormat: msgOf(() => new V(u8, {codedWidth: 8,
+                            codedHeight: 8, timestamp: 0})),
+                        missCw: msgOf(() => new V(u8, {format: 'I420',
+                            codedHeight: 8, timestamp: 0})),
+                        missCh: msgOf(() => new V(u8, {format: 'I420',
+                            codedWidth: 8, timestamp: 0})),
+                        missTs: msgOf(() => new V(u8, {format: 'I420',
+                            codedWidth: 8, codedHeight: 8})),
+                        formatBad: msgOf(() => new V(u8, Object.assign({}, okVb,
+                                                                       {format: 'x'}))),
+                        cwNeg: msgOf(() => new V(u8, Object.assign({}, okVb,
+                                                          {codedWidth: -1}))),
+                        durNeg: msgOf(() => new V(u8, Object.assign({}, okVb,
+                                                           {duration: -1}))),
+                        tsStr: msgOf(() => new V(u8, Object.assign({}, okVb,
+                                                          {timestamp: 'x'}))),
+                        imgNoTs: msgOf(() => new V(cv, {duration: 1})),
+                        alphaBad: msgOf(() => new V(cv, {alpha: 'x'})),
+                        rectBad: msgOf(() => new V(cv, {visibleRect: 5})),
+                        getter: msgOf(() => new V(u8, boomTs())),
+                        noNew: msgOf(() => V(u8, okVb)),
+                        validBuf: msgOf(() => {
+                            const f = new V(u8, Object.assign({}, okVb,
+                                                              {duration: 1000}));
+                            return [f.format, f.codedWidth, f.codedHeight,
+                                    f.timestamp, f.duration].join();
+                        }),
+                        validImg: msgOf(() => {
+                            const f = new V(cv, {timestamp: 5, duration: 10});
+                            return [f.timestamp, f.duration].join();
+                        }),
+                    };
+                }
+                return o;
+            })();
+            const wcVal = (() => {
+                // 数据类构造器过了「转换层」之后的**有效性**文案（F-205）。WebKit
+                // 把这一族收进五句话：AudioData 一律 `Invalid init data`，
+                // VideoFrame 按形状分 `buffer init is not valid` /
+                // `overrideRect is not valid` / `VideoFrameInit is not valid`，
+                // buffer 形字节不够再给 `Data is too small <收到> / <需要>`。
+                // 整表逐行来自本采集器在 WebKit 26.5 上的实测（/tmp/fb152s/
+                // mcvalrows2.py 直接把这段抠出来跑），74 行与打了补丁的 152 全等。
+                // 单边接受的行不进表：AudioData.sampleRate 的 3000..768000 区间、
+                // NV12 的奇数尺寸是接受域差，不是文案差（台账 §74）。
+                const out = {};
+                const t = (g, k, fn) => {
+                    try {
+                        const r = fn();
+                        out[g][k] = (r === undefined || r === null)
+                            ? 'ok'
+                            : (typeof r === 'object' ? 'ok:obj' : 'ok:' + r);
+                    } catch (e) { out[g][k] = e.name + '|' + e.message; }
+                };
+                const u8n = (n) => new Uint8Array(new ArrayBuffer(n));
+                const okAd = {format: 's16', sampleRate: 48000,
+                              numberOfFrames: 4, numberOfChannels: 1,
+                              timestamp: 0, data: u8n(8)};
+                out.Ad = {};
+                if (typeof self.AudioData !== 'function') {
+                    out.Ad = 'absent';
+                } else {
+                    // nc/nf 那几行先把字节给足，否则先撞上 data-too-small 那一句，
+                    // 量不到「通道数/帧数不合法」。
+                    const ad = (extra, n) => new AudioData(Object.assign(
+                        {}, okAd, extra, {data: u8n(n)}));
+                    t('Ad', 'nc0', () => ad({numberOfChannels: 0}, 4096));
+                    t('Ad', 'ncBig', () => ad({numberOfChannels: 65536}, 4096));
+                    t('Ad', 'nf0', () => ad({numberOfFrames: 0}, 4096));
+                    t('Ad', 'nfMax', () => ad({numberOfFrames: 4294967295}, 4096));
+                    t('Ad', 'nf1e9', () => ad({numberOfFrames: 1e9}, 4096));
+                    t('Ad', 'durOvf', () => ad({numberOfFrames: 4294967295},
+                                               65536).duration);
+                    t('Ad', 'dataS16_1', () => ad({}, 1));
+                    t('Ad', 'dataS16_7', () => ad({}, 7));
+                    t('Ad', 'dataF32_8', () => ad({format: 'f32'}, 8));
+                    t('Ad', 'dataU8_0', () => ad({format: 'u8'}, 0));
+                    // WebKit 只要求 sampleRate > 0（实测：0/-0/负数/负无穷小、
+                    // false、'' 全拒）；Blink 还额外卡 3000..768000，所以正向
+                    // 的那半边不能进表。
+                    t('Ad', 'srZero', () => ad({sampleRate: 0}, 8));
+                    t('Ad', 'srNegZero', () => ad({sampleRate: -0}, 8));
+                    t('Ad', 'srNeg1', () => ad({sampleRate: -1}, 8));
+                    t('Ad', 'srNegHalf', () => ad({sampleRate: -0.5}, 8));
+                    t('Ad', 'srNegTiny', () => ad({sampleRate: -1e-9}, 8));
+                    t('Ad', 'srNegBig', () => ad({sampleRate: -4294967296}, 8));
+                    t('Ad', 'srFalse', () => ad({sampleRate: false}, 8));
+                    t('Ad', 'srEmpty', () => ad({sampleRate: ''}, 8));
+                }
+                const V = self.VideoFrame;
+                out.Vb = {};
+                if (typeof V !== 'function') {
+                    out.Vb = 'absent';
+                } else {
+                    const iv = (extra, bytes) => new V(
+                        u8n(bytes === undefined ? 96 : bytes),
+                        Object.assign({format: 'I420', codedWidth: 8,
+                                       codedHeight: 8, timestamp: 0}, extra));
+                    t('Vb', 'cw0', () => iv({codedWidth: 0}, 4096));
+                    t('Vb', 'ch0', () => iv({codedHeight: 0}, 4096));
+                    t('Vb', 'dispZero', () => iv({displayWidth: 0,
+                                                 displayHeight: 0}));
+                    t('Vb', 'rectNegX', () => iv({visibleRect: {x: -1, y: 0,
+                                            width: 4, height: 4}}));
+                    t('Vb', 'rectNegY', () => iv({visibleRect: {x: 0, y: -1,
+                                            width: 4, height: 4}}));
+                    t('Vb', 'rectNegW', () => iv({visibleRect: {x: 0, y: 0,
+                                            width: -1, height: 4}}));
+                    t('Vb', 'rectNaN', () => iv({visibleRect: {x: NaN, y: 0,
+                                           width: 4, height: 4}}));
+                    t('Vb', 'rectOut', () => iv({visibleRect: {x: 4, y: 4,
+                                           width: 8, height: 8}}));
+                    t('Vb', 'rectOutR', () => iv({visibleRect: {x: 0, y: 0,
+                                            width: 9, height: 4}}));
+                    t('Vb', 'rectOutB', () => iv({visibleRect: {x: 0, y: 0,
+                                            width: 4, height: 9}}));
+                    // 宽或高缺失/为 0 是另一句 `overrideRect is not valid`。
+                    t('Vb', 'rectZero', () => iv({visibleRect: {x: 0, y: 0,
+                                            width: 0, height: 0}}));
+                    t('Vb', 'rectZeroH', () => iv({visibleRect: {x: 0, y: 0,
+                                             width: 4, height: 0}}));
+                    t('Vb', 'rectPartial', () => iv({visibleRect: {x: 0, y: 0,
+                                                width: 4}}));
+                    t('Vb', 'rectPrim', () => iv({visibleRect: 5}));
+                    // colorSpace 是非对象、或里面任一枚举不认识，WebKit 都只回
+                    // 一句裸 Type error（嵌套那层不透出来）。
+                    t('Vb', 'csBt709', () => iv({colorSpace: {primaries: 'bt709',
+                            transfer: 'bt709', matrix: 'bt709'}}).colorSpace.primaries);
+                    t('Vb', 'csBogus', () => iv({colorSpace: {primaries: 'bogus',
+                            transfer: 'bogus', matrix: 'bogus'}}));
+                    t('Vb', 'csNum', () => iv({colorSpace: {primaries: '2',
+                            transfer: '2', matrix: '2'}}));
+                    t('Vb', 'csNested', () => iv({colorSpace: {primaries: 'bt709',
+                                                               transfer: 'zzz'}}));
+                    // 每格式的平面字节数（4:2:0 色度按奇数向上取整），实测两侧
+                    // 报的 <需要> 与此逐字一致。
+                    const half = (w, h) => 2 * Math.ceil(w / 2) * Math.ceil(h / 2);
+                    const needOf = {
+                        I420: (w, h) => w * h + half(w, h),
+                        NV12: (w, h) => w * h + half(w, h),
+                        I420A: (w, h) => w * h * 2 + half(w, h),
+                        RGBA: (w, h) => w * h * 4,
+                        BGRA: (w, h) => w * h * 4,
+                        RGBX: (w, h) => w * h * 4,
+                    };
+                    for (const fmt of Object.keys(needOf)) {
+                        for (const wh of [[8, 8], [16, 9]]) {
+                            const init = {format: fmt, codedWidth: wh[0],
+                                          codedHeight: wh[1], timestamp: 0};
+                            const k = fmt + '_' + wh[0] + 'x' + wh[1];
+                            const need = needOf[fmt](wh[0], wh[1]);
+                            t('Vb', k + '_one', () => new V(u8n(1), init));
+                            t('Vb', k + '_short', () => new V(u8n(need - 1), init));
+                        }
+                    }
+                }
+                out.Vi = {};
+                if (typeof V !== 'function') {
+                    out.Vi = 'absent';
+                } else {
+                    const cv = new OffscreenCanvas(8, 8);
+                    // 不涂一笔的画布在 Blink 里是「no data」，会先撞 F-204② 的
+                    // Invalid source state，量不到这一族；WebKit 两种都收。
+                    cv.getContext('2d').fillRect(0, 0, 8, 8);
+                    const vi = (o) => new V(cv, Object.assign({timestamp: 0}, o));
+                    t('Vi', 'dispZero', () => vi({displayWidth: 0,
+                                                  displayHeight: 0}));
+                    t('Vi', 'dwOnly', () => vi({displayWidth: 4}));
+                    t('Vi', 'dhOnly', () => vi({displayHeight: 4}));
+                    t('Vi', 'rectNeg', () => vi({visibleRect: {x: -1, y: 0,
+                                           width: 4, height: 4}}));
+                    t('Vi', 'rectNegW', () => vi({visibleRect: {x: 0, y: 0,
+                                            width: -1, height: 4}}));
+                    t('Vi', 'rectNaN', () => vi({visibleRect: {x: NaN, y: 0,
+                                           width: 4, height: 4}}));
+                    t('Vi', 'rectOut', () => vi({visibleRect: {x: 4, y: 4,
+                                           width: 8, height: 8}}));
+                    t('Vi', 'rectOutR', () => vi({visibleRect: {x: 0, y: 0,
+                                            width: 9, height: 4}}));
+                    t('Vi', 'rectOutB', () => vi({visibleRect: {x: 0, y: 0,
+                                            width: 4, height: 9}}));
+                    t('Vi', 'rectZeroH', () => vi({visibleRect: {x: 0, y: 0,
+                                             width: 4, height: 0}}));
+                    t('Vi', 'rectPartial', () => vi({visibleRect: {x: 0, y: 0,
+                                                width: 4}}));
+                    t('Vi', 'rectMissingW', () => vi({visibleRect: {x: 0, y: 0,
+                                                  height: 4}}));
+                    t('Vi', 'rectPrim', () => vi({visibleRect: 5}));
+                    t('Vi', 'alphaBad', () => vi({alpha: 'x'}));
+                }
+                return out;
+            })();
             const c2d = document.createElement('canvas').getContext('2d');
             const m = new MouseEvent('click');
             const w = new WheelEvent('wheel');
@@ -2390,6 +2868,10 @@ STATE_JS = """async () => {
                     return out;
                 })(),
                 iface: iface,
+                wcMem: wcMem,
+                wcInit: wcInit,
+                wcData: wcData,
+                wcVal: wcVal,
                 staticAdd: {dvbpe: 'BYTES_PER_ELEMENT' in DataView,
                             regMultiline: 'multiline' in RegExp,
                             regDollar1: '$1' in RegExp,
@@ -2469,6 +2951,20 @@ STATE_JS = """async () => {
         ? await out.deviceKinds.then((ds) => ds.map((d) => d.kind),
                                    (e) => 'throw:' + e.name)
         : out.deviceKinds;
+    // ---- F-95：Android navigator.contacts（存在面 + 行为层）----
+    // Blink 桌面内核缺这个腿，Android 真机有 ContactsManager。这里量存在性 +
+    // 一个最小化的行为：getProperties(['id']) 应该返回一个字段数组（≥1）。
+    out.contacts = (() => {
+        try {
+            if (!('contacts' in nav)) { return null; }
+            return {
+                exists: true,
+                CM: typeof ContactsManager,
+                select: typeof nav.contacts.select,
+                getProperties: typeof nav.contacts.getProperties,
+            };
+        } catch (e) { return 'throw:' + e.name; }
+    })();
     if (nav.userAgentData) {
         out.uaData = {
             brands: nav.userAgentData.brands,
@@ -2483,8 +2979,42 @@ STATE_JS = """async () => {
     if (typeof nav.getBattery === 'function') {
         try {
             const b = await nav.getBattery();
-            out.battery = { level: b.level, charging: b.charging,
-                            listenable: typeof b.addEventListener === 'function' };
+            const C = typeof BatteryManager === 'function' ? BatteryManager : null;
+            const P = C && C.prototype;
+            const desc = (name) => {
+                try {
+                    const d = P && Object.getOwnPropertyDescriptor(P, name);
+                    return d ? {get: typeof d.get, set: typeof d.set,
+                                enumerable: d.enumerable, configurable: d.configurable}
+                              : null;
+                } catch (e) { return null; }
+            };
+            let eventRoundTrip = false;
+            let eventOwn = null;
+            try {
+                const handler = () => {};
+                b.onlevelchange = handler;
+                eventRoundTrip = b.onlevelchange === handler;
+                eventOwn = Object.getOwnPropertyNames(b);
+                b.onlevelchange = null;
+            } catch (e) { eventRoundTrip = false; }
+            out.battery = {
+                level: b.level, charging: b.charging,
+                chargingTime: b.chargingTime,
+                dischargingTime: b.dischargingTime,
+                listenable: typeof b.addEventListener === 'function',
+                ctor: typeof C,
+                ctorName: C && C.name,
+                ctorNative: nativeStr(C),
+                tag: Object.prototype.toString.call(b),
+                instanceof: !!(C && b instanceof C),
+                proto: !!(P && Object.getPrototypeOf(b) === P),
+                eventRoundTrip,
+                eventOwn,
+                events: ['onchargingchange', 'onchargingtimechange',
+                         'ondischargingtimechange', 'onlevelchange']
+                    .map((name) => [name, desc(name)]),
+            };
         } catch (e) { out.battery = 'error: ' + e.message; }
     }
     // ---- speechSynthesis 语音列表（BrowserScan 只取数量作为 OS 判定输入）----
@@ -2656,12 +3186,27 @@ STATE_JS = """async () => {
                     .then(function (r) { return !!r.supported; },
                           function () { return 'ERR'; });
             };
+            var qae = function (c) {
+                if (typeof A !== 'function' || !A.isConfigSupported) {
+                    return Promise.resolve('absent');
+                }
+                return A.isConfigSupported(
+                    { codec: c, numberOfChannels: 2, sampleRate: 48000 })
+                    .then(function (r) { return !!r.supported; },
+                          function () { return 'ERR'; });
+            };
+            // F-146 的 10 处背离逐项固化：vp8.0 legacy / vp09 单位数字段 /
+            // ad 的 flac·vorbis·mp4a.67·mp4a.40.23 / ae 的 mp3·flac·vorbis
+            // 基线全 no；vp09.02.10.10 已在上方矩阵（vp09p2=yes）。
             var m = await Promise.all([
                 q('vp8'), q('avc1.42E01E'), q('hvc1.1.6.L93.B0'),
                 q('hev1.1.6.L93.B0'), q('vp09.00.10.08'), q('vp09.02.10.10'),
                 q('av01.0.05M.08'), q('h264'), q('vp9'),
                 qe('avc1.42E01E'), qe('hvc1.1.6.L93.B0'), qe('av01.0.05M.08'),
                 qa('opus'), qa('pcm-s16'), qa('pcm-s20'),
+                q('vp8.0'), q('vp09.0.10.8'),
+                qa('flac'), qa('vorbis'), qa('mp4a.67'), qa('mp4a.40.23'),
+                qae('mp3'), qae('flac'), qae('vorbis'),
             ]);
             return {
                 type: typeof C.isConfigSupported,
@@ -2676,6 +3221,10 @@ STATE_JS = """async () => {
                 vp09p2: m[5], av01: m[6], h264: m[7], vp9: m[8],
                 eAvc1: m[9], eHevc: m[10], eAv01: m[11],
                 adOpus: m[12], adPcm: m[13], adPcmBad: m[14],
+                vp8Legacy: m[15], vp09Single: m[16],
+                adFlac: m[17], adVorbis: m[18], adMp4a67: m[19],
+                adMp4a4023: m[20], aeMp3: m[21], aeFlac: m[22],
+                aeVorbis: m[23],
                 // 品牌校验未被破坏：VideoFrame 仍是原生类
                 vfNative: (function () {
                     try {
@@ -2964,20 +3513,398 @@ try {
     + ' return Promise.resolve("absent"); } return A.isConfigSupported('
     + ' {codec: c, numberOfChannels: 2, sampleRate: 48000})'
     + ' .then(function (r) { return !!r.supported; }, function () { return "ERR"; }); };'
+    // F-146 背离项固化：ad/ae 的 flac·vorbis·mp3·mp4a.67·mp4a.40.23 与
+    // vp8.0 legacy / vp09 单位数字段，基线全 no（ae 需独立变量取 AudioEncoder）。
+    + ' var AE = self.AudioEncoder;'
+    + ' var qae = function (c) { if (!AE || typeof AE.isConfigSupported !== "function") {'
+    + ' return Promise.resolve("absent"); } return AE.isConfigSupported('
+    + ' {codec: c, numberOfChannels: 2, sampleRate: 48000})'
+    + ' .then(function (r) { return !!r.supported; }, function () { return "ERR"; }); };'
     + ' return Promise.all([q("vp8"), q("avc1.42E01E"), q("hvc1.1.6.L93.B0"),'
     + ' q("hev1.1.6.L93.B0"), q("vp09.00.10.08"), q("vp09.02.10.10"),'
     + ' q("av01.0.05M.08"), q("h264"), q("vp9"),'
     + ' qe("avc1.42E01E"), qe("hvc1.1.6.L93.B0"), qe("av01.0.05M.08"),'
-    + ' qa("opus"), qa("pcm-s16"), qa("pcm-s20")]).then(function (v) {'
+    + ' qa("opus"), qa("pcm-s16"), qa("pcm-s20"),'
+    + ' q("vp8.0"), q("vp09.0.10.8"),'
+    + ' qa("flac"), qa("vorbis"), qa("mp4a.67"), qa("mp4a.40.23"),'
+    + ' qae("mp3"), qae("flac"), qae("vorbis")]).then(function (v) {'
     + ' return {vp8: v[0], avc1: v[1], hvc1: v[2], hev1: v[3], vp09: v[4],'
     + ' vp09p2: v[5], av01: v[6], h264: v[7], vp9: v[8],'
     + ' eAvc1: v[9], eHevc: v[10], eAv01: v[11],'
-    + ' adOpus: v[12], adPcm: v[13], adPcmBad: v[14]}; }); })()) && 0)};'
+    + ' adOpus: v[12], adPcm: v[13], adPcmBad: v[14],'
+    + ' vp8Legacy: v[15], vp09Single: v[16],'
+    + ' adFlac: v[17], adVorbis: v[18], adMp4a67: v[19], adMp4a4023: v[20],'
+    + ' aeMp3: v[21], aeFlac: v[22], aeVorbis: v[23]}; }); })()) && 0)};'
     + ' } catch (e) { return "ERR:" + e.name; } })()'
+    // 构造文案（F-133 延伸）：WebCodecs 四个与 NavigationPreloadManager 是
+    // 内核在 Worker 首脚本开始时才装到全局上的，只有插桩断点那一层（晚层）
+    // 看得见原生；真机（WebKit 26.5）两个方向都是短文案，Blink 长句
+    // `Failed to construct 'X': …` 即漏网。顺带验一次实例仍是真原生实例。
+    + ' , wkCtor: (function () {'
+    + ' var msgOf = function (f) { try { f(); return "ok"; }'
+    + ' catch (e) { return "throw:" + e.name + ":"'
+    + ' + String(e.message).slice(0, 24); } };'
+    + ' var NS = ["AudioDecoder","AudioEncoder","VideoDecoder","VideoEncoder",'
+    + ' "NavigationPreloadManager","FontFaceSet"];'
+    + ' var o = {};'
+    + ' for (var i = 0; i < NS.length; i++) {'
+    + ' var n = NS[i], F = null;'
+    + ' try { F = self[n]; } catch (e) { o[n] = "ERR"; continue; }'
+    + ' if (typeof F !== "function") { o[n] = "absent"; continue; }'
+    + ' o[n] = {len: F.length, ctor: msgOf(function () { new F(); }),'
+    + ' noNew: msgOf(function () { F(); }),'
+    + ' ctorSame: F.prototype.constructor === F};'
+    + ' }'
+    + ' try { var d = new self.AudioDecoder({output: function () {},'
+    + ' error: function () {}});'
+    + ' o.__ad = {state: d.state, dq: d.decodeQueueSize,'
+    + ' realProto: Object.getPrototypeOf(d) === self.AudioDecoder.prototype};'
+    + ' d.close(); } catch (e) { o.__ad = "ERR:" + e.name + ":"'
+    + ' + String(e.message).slice(0, 24); }'
+    + ' return o; })()'
+    // 成员级文案（F-132/F-147 延伸，第六十一轮）：与 page 侧 wcMem 同一组
+    // 用例，逐个对比 WebKit 的接收者/缺参/类型三类长句。flush 不包：两侧
+    // `flush.call({})` 都同步返回 Promise，包了反而造新差异。
+    + ' , wkMem: (function () {'
+    + ' var msgOf = function (f) { try { f(); return "ok"; }'
+    + ' catch (e) { return "T|" + e.name + "|" + e.message; } };'
+    + ' var VALID = {VideoDecoder: {codec: "vp8"},'
+    + ' AudioDecoder: {codec: "opus", sampleRate: 48000, numberOfChannels: 2},'
+    + ' VideoEncoder: {codec: "vp8", width: 64, height: 64},'
+    + ' AudioEncoder: {codec: "opus", sampleRate: 48000, numberOfChannels: 2}};'
+    + ' var NS = ["VideoDecoder","AudioDecoder","VideoEncoder","AudioEncoder"];'
+    + ' var o = {};'
+    + ' for (var i = 0; i < NS.length; i++) { (function (n) {'
+    + ' var C = self[n];'
+    + ' if (typeof C !== "function") { o[n] = "absent"; return; }'
+    + ' var P = C.prototype;'
+    + ' var take = (n === "VideoEncoder" || n === "AudioEncoder")'
+    + ' ? "encode" : "decode";'
+    + ' var mk = function () { return new C({output: function () {},'
+    + ' error: function () {}}); };'
+    + ' var names = Object.getOwnPropertyNames(P), colon = false;'
+    + ' for (var j = 0; j < names.length; j++) {'
+    + ' if (names[j].indexOf(":") > 0) { colon = true; } }'
+    + ' var sd = Object.getOwnPropertyDescriptor(P, "state");'
+    + ' if (!sd || typeof sd.get !== "function") { o[n] = "nostate"; return; }'
+    + ' o[n] = {colon: colon,'
+    + ' stateRecv: msgOf(function () { sd.get.call({}); }),'
+    + ' cfgRecv: msgOf(function () { P.configure.call({}, {codec: "vp8"}); }),'
+    + ' cfgNoArgs: msgOf(function () { mk().configure(); }),'
+    + ' cfgPrim: msgOf(function () { mk().configure(5); }),'
+    + ' cfgEmpty: msgOf(function () { mk().configure({}); }),'
+    + ' takeRecv: msgOf(function () { P[take].call({}, 5); }),'
+    + ' takeNoArgs: msgOf(function () { mk()[take](); }),'
+    + ' takePrim: msgOf(function () { mk()[take](5); }),'
+    + ' closeRecv: msgOf(function () { P.close.call({}); }),'
+    + ' flushRecv: msgOf(function () {'
+    + ' P.flush.call({}).catch(function () {}); }),'
+    + ' okCfg: msgOf(function () { var x = mk(); x.configure(VALID[n]);'
+    + ' x.close(); })};'
+    + ' })(NS[i]); }'
+    + ' return o; })()'
+    // 构造器 init 字典 + 闭合态（F-202/F-203）：与 page 侧 wcInit 同一组用例。
+    // flush 那两句只在 promise 拒绝里（本采集器同步），由 page 侧断言。
+    + ' , wkInit: (function () {'
+    + ' var msgOf = function (f) { try { f(); return "ok"; }'
+    + ' catch (e) { return "T|" + e.name + "|" + e.message; } };'
+    + ' var VALID = {VideoDecoder: {codec: "vp8"},'
+    + ' AudioDecoder: {codec: "opus", sampleRate: 48000, numberOfChannels: 2},'
+    + ' VideoEncoder: {codec: "vp8", width: 64, height: 64},'
+    + ' AudioEncoder: {codec: "opus", sampleRate: 48000, numberOfChannels: 2}};'
+    + ' var NS = ["VideoDecoder","AudioDecoder","VideoEncoder","AudioEncoder"];'
+    + ' var argOf = function (n) {'
+    + ' if (n === "VideoDecoder") { return new self.EncodedVideoChunk('
+    + ' {type: "key", timestamp: 0, duration: 1, data: new Uint8Array(64)}); }'
+    + ' if (n === "AudioDecoder") { return new self.EncodedAudioChunk('
+    + ' {type: "key", timestamp: 0, duration: 1, data: new Uint8Array(64)}); }'
+    + ' if (n === "VideoEncoder") { return new self.VideoFrame('
+    + ' new Uint8Array(128), {format: "I420", codedWidth: 8, codedHeight: 8,'
+    + ' timestamp: 0, duration: 1000}); }'
+    + ' return new self.AudioData({format: "s16", sampleRate: 48000,'
+    + ' numberOfFrames: 4, numberOfChannels: 1, timestamp: 0,'
+    + ' data: new Uint8Array(8)}); };'
+    + ' var o = {};'
+    + ' for (var i = 0; i < NS.length; i++) { (function (n) {'
+    + ' var C = self[n];'
+    + ' if (typeof C !== "function") { o[n] = "absent"; return; }'
+    + ' var take = (n === "VideoEncoder" || n === "AudioEncoder")'
+    + ' ? "encode" : "decode";'
+    + ' var F = function () {}; var x;'
+    + ' try { x = new C({output: F, error: F}); }'
+    + ' catch (e) { o[n] = "noctor|" + e.name + "|" + e.message; return; }'
+    + ' o[n] = {noArgs: msgOf(function () { new C(); }),'
+    + ' prim: msgOf(function () { new C(5); }),'
+    + ' nul: msgOf(function () { new C(null); }),'
+    + ' empty: msgOf(function () { new C({}); }),'
+    + ' outBad: msgOf(function () { new C({output: 1}); }),'
+    + ' errBad: msgOf(function () { new C({error: 1}); }),'
+    + ' outUndef: msgOf(function () { new C({output: undefined, error: F}); }),'
+    + ' getter: msgOf(function () { var d = {output: F};'
+    + ' Object.defineProperty(d, "error", {get: function () {'
+    + ' throw new Error("boom"); }, enumerable: true, configurable: true});'
+    + ' new C(d); }),'
+    + ' freshTake: msgOf(function () { x[take](argOf(n)); }),'
+    + ' okCfg: msgOf(function () { x.configure(VALID[n]); })};'
+    + ' x = new C({output: F, error: F});'
+    + ' try { x.configure(VALID[n]); } catch (e) {}'
+    + ' try { x.close(); } catch (e) {}'
+    + ' o[n].closedCfg = msgOf(function () { x.configure(VALID[n]); });'
+    + ' o[n].closedTake = msgOf(function () { x[take](argOf(n)); });'
+    + ' o[n].closedReset = msgOf(function () { x.reset(); });'
+    + ' o[n].closedClose = msgOf(function () { x.close(); });'
+    + ' })(NS[i]); }'
+    + ' return o; })()'
+    // 数据类构造器 init 字典（F-202b）：与 page 侧 wcData 同一组用例，全部
+    // 同步，不需要 promise 通道。Worker 里 __wcPatchDataCtors 也挂过，这一条
+    // 就是量它有没有生效（少一行就说明 Worker 作用域没接管）。
+    + ' , wkData: (function () {'
+    + ' var msgOf = function (f) { try { var r = f();'
+    + ' return r === undefined ? "ok" : String(r); }'
+    + ' catch (e) { return "T|" + e.name + "|" + e.message; } };'
+    + ' var u8 = new Uint8Array(new ArrayBuffer(256));'
+    + ' var cv = new OffscreenCanvas(8, 8);'
+    + ' cv.getContext("2d").fillRect(0, 0, 8, 8);'
+    + ' var okVb = {format: "I420", codedWidth: 8, codedHeight: 8, timestamp: 0};'
+    + ' var okAd = {format: "s16", sampleRate: 48000, numberOfFrames: 4,'
+    + ' numberOfChannels: 1, timestamp: 0, data: new Uint8Array(8)};'
+    + ' var okCh = {type: "key", timestamp: 0, duration: 1, data: u8};'
+    + ' var mix = function (base, k, v) { var d = {};'
+    + ' for (var p in base) { d[p] = base[p]; } d[k] = v; return d; };'
+    + ' var boom = function (base, key, label) { var d = {};'
+    + ' for (var p in base) { if (p !== key) d[p] = base[p]; }'
+    + ' Object.defineProperty(d, key, {get: function () {'
+    + ' throw new Error(label); }, enumerable: true, configurable: true});'
+    + ' return d; };'
+    + ' var o = {};'
+    + ' for (var i = 0; i < 2; i++) { (function (n) {'
+    + ' var C = self[n];'
+    + ' if (typeof C !== "function") { o[n] = "absent"; return; }'
+    + ' o[n] = {noArgs: msgOf(function () { new C(); }),'
+    + ' prim: msgOf(function () { new C(5); }),'
+    + ' nul: msgOf(function () { new C(null); }),'
+    + ' empty: msgOf(function () { new C({}); }),'
+    + ' typeBad: msgOf(function () { new C(mix(okCh, "type", "x")); }),'
+    + ' dataBad: msgOf(function () { new C(mix(okCh, "data", 5)); }),'
+    + ' tsMissing: msgOf(function () {'
+    + ' return new C({type: "key", data: u8}).timestamp; }),'
+    + ' durNeg: msgOf(function () { new C(mix(okCh, "duration", -1)); }),'
+    + ' durNaN: msgOf(function () { new C(mix(okCh, "duration", NaN)); }),'
+    + ' tsInf: msgOf(function () { new C(mix(okCh, "timestamp", Infinity)); }),'
+    + ' getter: msgOf(function () { new C(boom(okCh, "data", "boom")); }),'
+    + ' noNew: msgOf(function () { C(okCh); }),'
+    + ' valid: msgOf(function () { var x = new C(okCh);'
+    + ' return [x.type, x.timestamp, x.duration, x.byteLength].join(); })};'
+    + ' })(["EncodedVideoChunk","EncodedAudioChunk"][i]); }'
+    + ' (function () {'
+    + ' var C = self.AudioData;'
+    + ' if (typeof C !== "function") { o.AudioData = "absent"; return; }'
+    + ' o.AudioData = {noArgs: msgOf(function () { new C(); }),'
+    + ' prim: msgOf(function () { new C(5); }),'
+    + ' nul: msgOf(function () { new C(null); }),'
+    + ' empty: msgOf(function () { new C({}); }),'
+    + ' missFormat: msgOf(function () { new C({sampleRate: 48000,'
+    + ' numberOfFrames: 4, numberOfChannels: 1, timestamp: 0, data: u8}); }),'
+    + ' missSr: msgOf(function () { new C({format: "s16", numberOfFrames: 4,'
+    + ' numberOfChannels: 1, timestamp: 0, data: u8}); }),'
+    + ' missTs: msgOf(function () { new C({format: "s16", sampleRate: 48000,'
+    + ' numberOfFrames: 4, numberOfChannels: 1, data: u8}); }),'
+    + ' formatBad: msgOf(function () { new C(mix(okAd, "format", "x")); }),'
+    + ' dataBad: msgOf(function () { new C(mix(okAd, "data", 5)); }),'
+    + ' srNaN: msgOf(function () { new C(mix(okAd, "sampleRate", NaN)); }),'
+    + ' tsInf: msgOf(function () { new C(mix(okAd, "timestamp", Infinity)); }),'
+    + ' ncNeg: msgOf(function () { new C(mix(okAd, "numberOfChannels", -1)); }),'
+    + ' nfBig: msgOf(function () {'
+    + ' new C(mix(okAd, "numberOfFrames", 4294967296)); }),'
+    + ' getter: msgOf(function () { new C(boom(okAd, "data", "boom")); }),'
+    + ' noNew: msgOf(function () { C(okAd); }),'
+    + ' valid: msgOf(function () { var x = new C(okAd);'
+    + ' return [x.format, x.sampleRate, x.numberOfFrames, x.numberOfChannels,'
+    + ' x.timestamp, x.duration].join(); })};'
+    + ' })();'
+    + ' o.VideoFrame = (function () {'
+    + ' var V = self.VideoFrame;'
+    + ' if (typeof V !== "function") { return "absent"; }'
+    + ' return {noArgs: msgOf(function () { new V(); }),'
+    + ' prim: msgOf(function () { new V(5); }),'
+    + ' nul: msgOf(function () { new V(null); }),'
+    + ' emptyObj: msgOf(function () { new V({}); }),'
+    + ' bufNoInit: msgOf(function () { new V(new Uint8Array(128)); }),'
+    + ' bufInitPrim: msgOf(function () { new V(new Uint8Array(128), 5); }),'
+    + ' imgInitPrim: msgOf(function () { new V(cv, 5); }),'
+    + ' bufEmpty: msgOf(function () { return new V(u8, okVb); }),'
+    + ' missFormat: msgOf(function () { new V(u8, {codedWidth: 8,'
+    + ' codedHeight: 8, timestamp: 0}); }),'
+    + ' missCw: msgOf(function () { new V(u8, {format: "I420",'
+    + ' codedHeight: 8, timestamp: 0}); }),'
+    + ' missCh: msgOf(function () { new V(u8, {format: "I420",'
+    + ' codedWidth: 8, timestamp: 0}); }),'
+    + ' missTs: msgOf(function () { new V(u8, {format: "I420", codedWidth: 8,'
+    + ' codedHeight: 8}); }),'
+    + ' formatBad: msgOf(function () { new V(u8, mix(okVb, "format", "x")); }),'
+    + ' cwNeg: msgOf(function () { new V(u8, mix(okVb, "codedWidth", -1)); }),'
+    + ' durNeg: msgOf(function () { new V(u8, mix(okVb, "duration", -1)); }),'
+    + ' tsStr: msgOf(function () { new V(u8, mix(okVb, "timestamp", "x")); }),'
+    + ' imgNoTs: msgOf(function () { new V(cv, {duration: 1}); }),'
+    + ' alphaBad: msgOf(function () { new V(cv, {alpha: "x"}); }),'
+    + ' rectBad: msgOf(function () { new V(cv, {visibleRect: 5}); }),'
+    + ' getter: msgOf(function () { new V(u8, boom(okVb, "timestamp", "boom2")); }),'
+    + ' noNew: msgOf(function () { V(u8, okVb); }),'
+    + ' validBuf: msgOf(function () { var f = new V(u8, mix(okVb, "duration", 1000));'
+    + ' return [f.format, f.codedWidth, f.codedHeight, f.timestamp,'
+    + ' f.duration].join(); }),'
+    + ' validImg: msgOf(function () { var f = new V(cv, {timestamp: 5, duration: 10});'
+    + ' return [f.timestamp, f.duration].join(); })};'
+    + ' })();'
+    + ' return o; })()'
+    // 数据类构造器过了转换层之后的**有效性**文案（F-205）：与页面侧 wcVal 同一
+    // 组用例、同一张期望表（74 行，逐行来自 WebKit 26.5 实测）。页面那行量的是
+    // 页面作用域，这一行量 Worker 作用域里接管是否同样生效。
+    + ' , wkVal: (function () {'
+    + ' var out = {};'
+    + ' var t = function (g, k, fn) { try { var r = fn();'
+    + ' out[g][k] = (r === undefined || r === null) ? "ok"'
+    + ' : (typeof r === "object" ? "ok:obj" : "ok:" + r); }'
+    + ' catch (e) { out[g][k] = e.name + "|" + e.message; } };'
+    + ' var u8n = function (n) { return new Uint8Array(new ArrayBuffer(n)); };'
+    + ' var asg = function () { var d = {};'
+    + ' for (var ai = 0; ai < arguments.length; ai++) { var s = arguments[ai];'
+    + ' for (var p in s) { d[p] = s[p]; } } return d; };'
+    + ' var okAd = {format: "s16", sampleRate: 48000, numberOfFrames: 4,'
+    + ' numberOfChannels: 1, timestamp: 0, data: u8n(8)};'
+    + ' out.Ad = {};'
+    + ' if (typeof self.AudioData !== "function") { out.Ad = "absent"; }'
+    + ' else {'
+    + ' var ad = function (extra, n) {'
+    + ' return new AudioData(asg(okAd, extra, {data: u8n(n)})); };'
+    + ' t("Ad", "nc0", function () { ad({numberOfChannels: 0}, 4096); });'
+    + ' t("Ad", "ncBig", function () { ad({numberOfChannels: 65536}, 4096); });'
+    + ' t("Ad", "nf0", function () { ad({numberOfFrames: 0}, 4096); });'
+    + ' t("Ad", "nfMax", function () {'
+    + ' ad({numberOfFrames: 4294967295}, 4096); });'
+    + ' t("Ad", "nf1e9", function () { ad({numberOfFrames: 1e9}, 4096); });'
+    + ' t("Ad", "durOvf", function () {'
+    + ' return ad({numberOfFrames: 4294967295}, 65536).duration; });'
+    + ' t("Ad", "dataS16_1", function () { ad({}, 1); });'
+    + ' t("Ad", "dataS16_7", function () { ad({}, 7); });'
+    + ' t("Ad", "dataF32_8", function () { ad({format: "f32"}, 8); });'
+    + ' t("Ad", "dataU8_0", function () { ad({format: "u8"}, 0); });'
+    + ' t("Ad", "srZero", function () { ad({sampleRate: 0}, 8); });'
+    + ' t("Ad", "srNegZero", function () { ad({sampleRate: -0}, 8); });'
+    + ' t("Ad", "srNeg1", function () { ad({sampleRate: -1}, 8); });'
+    + ' t("Ad", "srNegHalf", function () { ad({sampleRate: -0.5}, 8); });'
+    + ' t("Ad", "srNegTiny", function () { ad({sampleRate: -1e-9}, 8); });'
+    + ' t("Ad", "srNegBig", function () { ad({sampleRate: -4294967296}, 8); });'
+    + ' t("Ad", "srFalse", function () { ad({sampleRate: false}, 8); });'
+    + ' t("Ad", "srEmpty", function () { ad({sampleRate: ""}, 8); });'
+    + ' }'
+    + ' var V = self.VideoFrame;'
+    + ' out.Vb = {};'
+    + ' if (typeof V !== "function") { out.Vb = "absent"; }'
+    + ' else {'
+    + ' var iv = function (extra, bytes) { return new V('
+    + ' u8n(bytes === undefined ? 96 : bytes),'
+    + ' asg({format: "I420", codedWidth: 8, codedHeight: 8, timestamp: 0},'
+    + ' extra)); };'
+    + ' var R = function (x, y, w, h) {'
+    + ' var o = {x: x, y: y};'
+    + ' if (w !== "skip") { o.width = w; }'
+    + ' if (h !== "skip") { o.height = h; } return o; };'
+    + ' t("Vb", "cw0", function () { iv({codedWidth: 0}, 4096); });'
+    + ' t("Vb", "ch0", function () { iv({codedHeight: 0}, 4096); });'
+    + ' t("Vb", "dispZero", function () {'
+    + ' iv({displayWidth: 0, displayHeight: 0}); });'
+    + ' t("Vb", "rectNegX", function () { iv({visibleRect: R(-1, 0, 4, 4)}); });'
+    + ' t("Vb", "rectNegY", function () { iv({visibleRect: R(0, -1, 4, 4)}); });'
+    + ' t("Vb", "rectNegW", function () { iv({visibleRect: R(0, 0, -1, 4)}); });'
+    + ' t("Vb", "rectNaN", function () { iv({visibleRect: R(NaN, 0, 4, 4)}); });'
+    + ' t("Vb", "rectOut", function () { iv({visibleRect: R(4, 4, 8, 8)}); });'
+    + ' t("Vb", "rectOutR", function () { iv({visibleRect: R(0, 0, 9, 4)}); });'
+    + ' t("Vb", "rectOutB", function () { iv({visibleRect: R(0, 0, 4, 9)}); });'
+    + ' t("Vb", "rectZero", function () { iv({visibleRect: R(0, 0, 0, 0)}); });'
+    + ' t("Vb", "rectZeroH", function () { iv({visibleRect: R(0, 0, 4, 0)}); });'
+    + ' t("Vb", "rectPartial", function () {'
+    + ' iv({visibleRect: R(0, 0, 4, "skip")}); });'
+    + ' t("Vb", "rectPrim", function () { iv({visibleRect: 5}); });'
+    + ' var CS = function (c) { return {primaries: c, transfer: c, matrix: c}; };'
+    + ' t("Vb", "csBt709", function () {'
+    + ' return iv({colorSpace: CS("bt709")}).colorSpace.primaries; });'
+    + ' t("Vb", "csBogus", function () { iv({colorSpace: CS("bogus")}); });'
+    + ' t("Vb", "csNum", function () { iv({colorSpace: CS("2")}); });'
+    + ' t("Vb", "csNested", function () {'
+    + ' iv({colorSpace: {primaries: "bt709", transfer: "zzz"}}); });'
+    + ' var half = function (w, h) {'
+    + ' return 2 * Math.ceil(w / 2) * Math.ceil(h / 2); };'
+    + ' var needOf = {'
+    + ' I420: function (w, h) { return w * h + half(w, h); },'
+    + ' NV12: function (w, h) { return w * h + half(w, h); },'
+    + ' I420A: function (w, h) { return w * h * 2 + half(w, h); },'
+    + ' RGBA: function (w, h) { return w * h * 4; },'
+    + ' BGRA: function (w, h) { return w * h * 4; },'
+    + ' RGBX: function (w, h) { return w * h * 4; } };'
+    + ' var FMTS = ["I420", "NV12", "I420A", "RGBA", "BGRA", "RGBX"];'
+    + ' var DIMS = [[8, 8], [16, 9]];'
+    + ' for (var fi = 0; fi < FMTS.length; fi++) {'
+    + ' for (var di = 0; di < DIMS.length; di++) { (function (fmt, wh) {'
+    + ' var init = {format: fmt, codedWidth: wh[0], codedHeight: wh[1],'
+    + ' timestamp: 0};'
+    + ' var k = fmt + "_" + wh[0] + "x" + wh[1];'
+    + ' var need = needOf[fmt](wh[0], wh[1]);'
+    + ' t("Vb", k + "_one", function () { new V(u8n(1), init); });'
+    + ' t("Vb", k + "_short", function () { new V(u8n(need - 1), init); });'
+    + ' })(FMTS[fi], DIMS[di]); } }'
+    + ' }'
+    + ' out.Vi = {};'
+    + ' if (typeof V !== "function") { out.Vi = "absent"; }'
+    + ' else {'
+    + ' var cv = new OffscreenCanvas(8, 8);'
+    + ' cv.getContext("2d").fillRect(0, 0, 8, 8);'
+    + ' var vi = function (o) { return new V(cv, asg({timestamp: 0}, o)); };'
+    + ' t("Vi", "dispZero", function () {'
+    + ' vi({displayWidth: 0, displayHeight: 0}); });'
+    + ' t("Vi", "dwOnly", function () { vi({displayWidth: 4}); });'
+    + ' t("Vi", "dhOnly", function () { vi({displayHeight: 4}); });'
+    + ' t("Vi", "rectNeg", function () { vi({visibleRect: R(-1, 0, 4, 4)}); });'
+    + ' t("Vi", "rectNegW", function () { vi({visibleRect: R(0, 0, -1, 4)}); });'
+    + ' t("Vi", "rectNaN", function () { vi({visibleRect: R(NaN, 0, 4, 4)}); });'
+    + ' t("Vi", "rectOut", function () { vi({visibleRect: R(4, 4, 8, 8)}); });'
+    + ' t("Vi", "rectOutR", function () { vi({visibleRect: R(0, 0, 9, 4)}); });'
+    + ' t("Vi", "rectOutB", function () { vi({visibleRect: R(0, 0, 4, 9)}); });'
+    + ' t("Vi", "rectZeroH", function () { vi({visibleRect: R(0, 0, 4, 0)}); });'
+    + ' t("Vi", "rectPartial", function () {'
+    + ' vi({visibleRect: R(0, 0, 4, "skip")}); });'
+    + ' t("Vi", "rectMissingW", function () {'
+    + ' vi({visibleRect: R(0, 0, "skip", 4)}); });'
+    + ' t("Vi", "rectPrim", function () { vi({visibleRect: 5}); });'
+    + ' t("Vi", "alphaBad", function () { vi({alpha: "x"}); });'
+    + ' }'
+    + ' return out; })()'
+    // flush 的拒绝值（F-203）：本采集器同步，这一族挂到 self.__wcFlushP 上，
+    // 由末尾的 Promise.all 与 __wcIcsP 同一通道回传。
+    + ' , wcFlushP: (function () {'
+    + ' var VALID = {VideoDecoder: {codec: "vp8"},'
+    + ' AudioDecoder: {codec: "opus", sampleRate: 48000, numberOfChannels: 2},'
+    + ' VideoEncoder: {codec: "vp8", width: 64, height: 64},'
+    + ' AudioEncoder: {codec: "opus", sampleRate: 48000, numberOfChannels: 2}};'
+    + ' var NS = ["VideoDecoder","AudioDecoder","VideoEncoder","AudioEncoder"];'
+    + ' var o = {}; var jobs = [];'
+    + ' for (var i = 0; i < NS.length; i++) { (function (n) {'
+    + ' var C = self[n];'
+    + ' if (typeof C !== "function") { o[n] = "absent"; return; }'
+    + ' var F = function () {}; var x = new C({output: F, error: F});'
+    + ' var rec = function (k, p) { jobs.push(p.then(function () {'
+    + ' o[k] = "resolved"; }, function (e) { o[k] = e.name + "|" + e.message; })); };'
+    + ' rec(n + ".fresh", x.flush());'
+    + ' try { x.configure(VALID[n]); x.close(); } catch (e) {}'
+    + ' rec(n + ".closed", x.flush());'
+    + ' })(NS[i]); }'
+    + ' self.__wcFlushP = Promise.all(jobs).then(function () { return o; });'
+    + ' return {pending: true}; })()'
     + ' , mediaW: (function () { var ns = ["WebKitPlaybackTargetAvailabilityEvent","WebKitMediaKeys","WebKitMediaKeySession","WebKitMediaKeyMessageEvent","WebKitMediaKeyNeededEvent","WebKitMediaKeyError","HTMLMediaElement","HTMLVideoElement"];'
     + ' var o = {}; for (var i = 0; i < ns.length; i++) { try { o[ns[i]] = typeof self[ns[i]]; } catch (e) { o[ns[i]] = "ERR"; } } return o; })()'
-    + '}); Promise.all([self.__wcP, self.__wcIcsP]).then(function (v) {'
-    + ' postMessage({wcCodecs: v[0], wcIcs: v[1]}); }, function () {'
+    + '}); Promise.all([self.__wcP, self.__wcIcsP, self.__wcFlushP'
+    + ' || Promise.resolve({})]).then(function (v) {'
+    + ' postMessage({wcCodecs: v[0], wcIcs: v[1], wcFlush: v[2]}); }, function () {'
     + ' postMessage({wcCodecs: "ERR"}); }); }, 300);';
   var w = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
   window.workerData = {};
@@ -3153,20 +4080,398 @@ try {
     + ' return Promise.resolve("absent"); } return A.isConfigSupported('
     + ' {codec: c, numberOfChannels: 2, sampleRate: 48000})'
     + ' .then(function (r) { return !!r.supported; }, function () { return "ERR"; }); };'
+    // F-146 背离项固化：ad/ae 的 flac·vorbis·mp3·mp4a.67·mp4a.40.23 与
+    // vp8.0 legacy / vp09 单位数字段，基线全 no（ae 需独立变量取 AudioEncoder）。
+    + ' var AE = self.AudioEncoder;'
+    + ' var qae = function (c) { if (!AE || typeof AE.isConfigSupported !== "function") {'
+    + ' return Promise.resolve("absent"); } return AE.isConfigSupported('
+    + ' {codec: c, numberOfChannels: 2, sampleRate: 48000})'
+    + ' .then(function (r) { return !!r.supported; }, function () { return "ERR"; }); };'
     + ' return Promise.all([q("vp8"), q("avc1.42E01E"), q("hvc1.1.6.L93.B0"),'
     + ' q("hev1.1.6.L93.B0"), q("vp09.00.10.08"), q("vp09.02.10.10"),'
     + ' q("av01.0.05M.08"), q("h264"), q("vp9"),'
     + ' qe("avc1.42E01E"), qe("hvc1.1.6.L93.B0"), qe("av01.0.05M.08"),'
-    + ' qa("opus"), qa("pcm-s16"), qa("pcm-s20")]).then(function (v) {'
+    + ' qa("opus"), qa("pcm-s16"), qa("pcm-s20"),'
+    + ' q("vp8.0"), q("vp09.0.10.8"),'
+    + ' qa("flac"), qa("vorbis"), qa("mp4a.67"), qa("mp4a.40.23"),'
+    + ' qae("mp3"), qae("flac"), qae("vorbis")]).then(function (v) {'
     + ' return {vp8: v[0], avc1: v[1], hvc1: v[2], hev1: v[3], vp09: v[4],'
     + ' vp09p2: v[5], av01: v[6], h264: v[7], vp9: v[8],'
     + ' eAvc1: v[9], eHevc: v[10], eAv01: v[11],'
-    + ' adOpus: v[12], adPcm: v[13], adPcmBad: v[14]}; }); })()) && 0)};'
+    + ' adOpus: v[12], adPcm: v[13], adPcmBad: v[14],'
+    + ' vp8Legacy: v[15], vp09Single: v[16],'
+    + ' adFlac: v[17], adVorbis: v[18], adMp4a67: v[19], adMp4a4023: v[20],'
+    + ' aeMp3: v[21], aeFlac: v[22], aeVorbis: v[23]}; }); })()) && 0)};'
     + ' } catch (e) { return "ERR:" + e.name; } })()'
+    // 构造文案（F-133 延伸）：WebCodecs 四个与 NavigationPreloadManager 是
+    // 内核在 Worker 首脚本开始时才装到全局上的，只有插桩断点那一层（晚层）
+    // 看得见原生；真机（WebKit 26.5）两个方向都是短文案，Blink 长句
+    // `Failed to construct 'X': …` 即漏网。顺带验一次实例仍是真原生实例。
+    + ' , wkCtor: (function () {'
+    + ' var msgOf = function (f) { try { f(); return "ok"; }'
+    + ' catch (e) { return "throw:" + e.name + ":"'
+    + ' + String(e.message).slice(0, 24); } };'
+    + ' var NS = ["AudioDecoder","AudioEncoder","VideoDecoder","VideoEncoder",'
+    + ' "NavigationPreloadManager","FontFaceSet"];'
+    + ' var o = {};'
+    + ' for (var i = 0; i < NS.length; i++) {'
+    + ' var n = NS[i], F = null;'
+    + ' try { F = self[n]; } catch (e) { o[n] = "ERR"; continue; }'
+    + ' if (typeof F !== "function") { o[n] = "absent"; continue; }'
+    + ' o[n] = {len: F.length, ctor: msgOf(function () { new F(); }),'
+    + ' noNew: msgOf(function () { F(); }),'
+    + ' ctorSame: F.prototype.constructor === F};'
+    + ' }'
+    + ' try { var d = new self.AudioDecoder({output: function () {},'
+    + ' error: function () {}});'
+    + ' o.__ad = {state: d.state, dq: d.decodeQueueSize,'
+    + ' realProto: Object.getPrototypeOf(d) === self.AudioDecoder.prototype};'
+    + ' d.close(); } catch (e) { o.__ad = "ERR:" + e.name + ":"'
+    + ' + String(e.message).slice(0, 24); }'
+    + ' return o; })()'
+    // 成员级文案（F-132/F-147 延伸，第六十一轮）：与 page 侧 wcMem 同一组
+    // 用例，逐个对比 WebKit 的接收者/缺参/类型三类长句。flush 不包：两侧
+    // `flush.call({})` 都同步返回 Promise，包了反而造新差异。
+    + ' , wkMem: (function () {'
+    + ' var msgOf = function (f) { try { f(); return "ok"; }'
+    + ' catch (e) { return "T|" + e.name + "|" + e.message; } };'
+    + ' var VALID = {VideoDecoder: {codec: "vp8"},'
+    + ' AudioDecoder: {codec: "opus", sampleRate: 48000, numberOfChannels: 2},'
+    + ' VideoEncoder: {codec: "vp8", width: 64, height: 64},'
+    + ' AudioEncoder: {codec: "opus", sampleRate: 48000, numberOfChannels: 2}};'
+    + ' var NS = ["VideoDecoder","AudioDecoder","VideoEncoder","AudioEncoder"];'
+    + ' var o = {};'
+    + ' for (var i = 0; i < NS.length; i++) { (function (n) {'
+    + ' var C = self[n];'
+    + ' if (typeof C !== "function") { o[n] = "absent"; return; }'
+    + ' var P = C.prototype;'
+    + ' var take = (n === "VideoEncoder" || n === "AudioEncoder")'
+    + ' ? "encode" : "decode";'
+    + ' var mk = function () { return new C({output: function () {},'
+    + ' error: function () {}}); };'
+    + ' var names = Object.getOwnPropertyNames(P), colon = false;'
+    + ' for (var j = 0; j < names.length; j++) {'
+    + ' if (names[j].indexOf(":") > 0) { colon = true; } }'
+    + ' var sd = Object.getOwnPropertyDescriptor(P, "state");'
+    + ' if (!sd || typeof sd.get !== "function") { o[n] = "nostate"; return; }'
+    + ' o[n] = {colon: colon,'
+    + ' stateRecv: msgOf(function () { sd.get.call({}); }),'
+    + ' cfgRecv: msgOf(function () { P.configure.call({}, {codec: "vp8"}); }),'
+    + ' cfgNoArgs: msgOf(function () { mk().configure(); }),'
+    + ' cfgPrim: msgOf(function () { mk().configure(5); }),'
+    + ' cfgEmpty: msgOf(function () { mk().configure({}); }),'
+    + ' takeRecv: msgOf(function () { P[take].call({}, 5); }),'
+    + ' takeNoArgs: msgOf(function () { mk()[take](); }),'
+    + ' takePrim: msgOf(function () { mk()[take](5); }),'
+    + ' closeRecv: msgOf(function () { P.close.call({}); }),'
+    + ' flushRecv: msgOf(function () {'
+    + ' P.flush.call({}).catch(function () {}); }),'
+    + ' okCfg: msgOf(function () { var x = mk(); x.configure(VALID[n]);'
+    + ' x.close(); })};'
+    + ' })(NS[i]); }'
+    + ' return o; })()'
+    // 构造器 init 字典 + 闭合态（F-202/F-203）：与 page 侧 wcInit 同一组用例。
+    // flush 那两句只在 promise 拒绝里（本采集器同步），由 page 侧断言。
+    + ' , wkInit: (function () {'
+    + ' var msgOf = function (f) { try { f(); return "ok"; }'
+    + ' catch (e) { return "T|" + e.name + "|" + e.message; } };'
+    + ' var VALID = {VideoDecoder: {codec: "vp8"},'
+    + ' AudioDecoder: {codec: "opus", sampleRate: 48000, numberOfChannels: 2},'
+    + ' VideoEncoder: {codec: "vp8", width: 64, height: 64},'
+    + ' AudioEncoder: {codec: "opus", sampleRate: 48000, numberOfChannels: 2}};'
+    + ' var NS = ["VideoDecoder","AudioDecoder","VideoEncoder","AudioEncoder"];'
+    + ' var argOf = function (n) {'
+    + ' if (n === "VideoDecoder") { return new self.EncodedVideoChunk('
+    + ' {type: "key", timestamp: 0, duration: 1, data: new Uint8Array(64)}); }'
+    + ' if (n === "AudioDecoder") { return new self.EncodedAudioChunk('
+    + ' {type: "key", timestamp: 0, duration: 1, data: new Uint8Array(64)}); }'
+    + ' if (n === "VideoEncoder") { return new self.VideoFrame('
+    + ' new Uint8Array(128), {format: "I420", codedWidth: 8, codedHeight: 8,'
+    + ' timestamp: 0, duration: 1000}); }'
+    + ' return new self.AudioData({format: "s16", sampleRate: 48000,'
+    + ' numberOfFrames: 4, numberOfChannels: 1, timestamp: 0,'
+    + ' data: new Uint8Array(8)}); };'
+    + ' var o = {};'
+    + ' for (var i = 0; i < NS.length; i++) { (function (n) {'
+    + ' var C = self[n];'
+    + ' if (typeof C !== "function") { o[n] = "absent"; return; }'
+    + ' var take = (n === "VideoEncoder" || n === "AudioEncoder")'
+    + ' ? "encode" : "decode";'
+    + ' var F = function () {}; var x;'
+    + ' try { x = new C({output: F, error: F}); }'
+    + ' catch (e) { o[n] = "noctor|" + e.name + "|" + e.message; return; }'
+    + ' o[n] = {noArgs: msgOf(function () { new C(); }),'
+    + ' prim: msgOf(function () { new C(5); }),'
+    + ' nul: msgOf(function () { new C(null); }),'
+    + ' empty: msgOf(function () { new C({}); }),'
+    + ' outBad: msgOf(function () { new C({output: 1}); }),'
+    + ' errBad: msgOf(function () { new C({error: 1}); }),'
+    + ' outUndef: msgOf(function () { new C({output: undefined, error: F}); }),'
+    + ' getter: msgOf(function () { var d = {output: F};'
+    + ' Object.defineProperty(d, "error", {get: function () {'
+    + ' throw new Error("boom"); }, enumerable: true, configurable: true});'
+    + ' new C(d); }),'
+    + ' freshTake: msgOf(function () { x[take](argOf(n)); }),'
+    + ' okCfg: msgOf(function () { x.configure(VALID[n]); })};'
+    + ' x = new C({output: F, error: F});'
+    + ' try { x.configure(VALID[n]); } catch (e) {}'
+    + ' try { x.close(); } catch (e) {}'
+    + ' o[n].closedCfg = msgOf(function () { x.configure(VALID[n]); });'
+    + ' o[n].closedTake = msgOf(function () { x[take](argOf(n)); });'
+    + ' o[n].closedReset = msgOf(function () { x.reset(); });'
+    + ' o[n].closedClose = msgOf(function () { x.close(); });'
+    + ' })(NS[i]); }'
+    + ' return o; })()'
+    // 数据类构造器 init 字典（F-202b）：与 page 侧 wcData 同一组用例，全部
+    // 同步，不需要 promise 通道。Worker 里 __wcPatchDataCtors 也挂过，这一条
+    // 就是量它有没有生效（少一行就说明 Worker 作用域没接管）。
+    + ' , wkData: (function () {'
+    + ' var msgOf = function (f) { try { var r = f();'
+    + ' return r === undefined ? "ok" : String(r); }'
+    + ' catch (e) { return "T|" + e.name + "|" + e.message; } };'
+    + ' var u8 = new Uint8Array(new ArrayBuffer(256));'
+    + ' var cv = new OffscreenCanvas(8, 8);'
+    + ' cv.getContext("2d").fillRect(0, 0, 8, 8);'
+    + ' var okVb = {format: "I420", codedWidth: 8, codedHeight: 8, timestamp: 0};'
+    + ' var okAd = {format: "s16", sampleRate: 48000, numberOfFrames: 4,'
+    + ' numberOfChannels: 1, timestamp: 0, data: new Uint8Array(8)};'
+    + ' var okCh = {type: "key", timestamp: 0, duration: 1, data: u8};'
+    + ' var mix = function (base, k, v) { var d = {};'
+    + ' for (var p in base) { d[p] = base[p]; } d[k] = v; return d; };'
+    + ' var boom = function (base, key, label) { var d = {};'
+    + ' for (var p in base) { if (p !== key) d[p] = base[p]; }'
+    + ' Object.defineProperty(d, key, {get: function () {'
+    + ' throw new Error(label); }, enumerable: true, configurable: true});'
+    + ' return d; };'
+    + ' var o = {};'
+    + ' for (var i = 0; i < 2; i++) { (function (n) {'
+    + ' var C = self[n];'
+    + ' if (typeof C !== "function") { o[n] = "absent"; return; }'
+    + ' o[n] = {noArgs: msgOf(function () { new C(); }),'
+    + ' prim: msgOf(function () { new C(5); }),'
+    + ' nul: msgOf(function () { new C(null); }),'
+    + ' empty: msgOf(function () { new C({}); }),'
+    + ' typeBad: msgOf(function () { new C(mix(okCh, "type", "x")); }),'
+    + ' dataBad: msgOf(function () { new C(mix(okCh, "data", 5)); }),'
+    + ' tsMissing: msgOf(function () {'
+    + ' return new C({type: "key", data: u8}).timestamp; }),'
+    + ' durNeg: msgOf(function () { new C(mix(okCh, "duration", -1)); }),'
+    + ' durNaN: msgOf(function () { new C(mix(okCh, "duration", NaN)); }),'
+    + ' tsInf: msgOf(function () { new C(mix(okCh, "timestamp", Infinity)); }),'
+    + ' getter: msgOf(function () { new C(boom(okCh, "data", "boom")); }),'
+    + ' noNew: msgOf(function () { C(okCh); }),'
+    + ' valid: msgOf(function () { var x = new C(okCh);'
+    + ' return [x.type, x.timestamp, x.duration, x.byteLength].join(); })};'
+    + ' })(["EncodedVideoChunk","EncodedAudioChunk"][i]); }'
+    + ' (function () {'
+    + ' var C = self.AudioData;'
+    + ' if (typeof C !== "function") { o.AudioData = "absent"; return; }'
+    + ' o.AudioData = {noArgs: msgOf(function () { new C(); }),'
+    + ' prim: msgOf(function () { new C(5); }),'
+    + ' nul: msgOf(function () { new C(null); }),'
+    + ' empty: msgOf(function () { new C({}); }),'
+    + ' missFormat: msgOf(function () { new C({sampleRate: 48000,'
+    + ' numberOfFrames: 4, numberOfChannels: 1, timestamp: 0, data: u8}); }),'
+    + ' missSr: msgOf(function () { new C({format: "s16", numberOfFrames: 4,'
+    + ' numberOfChannels: 1, timestamp: 0, data: u8}); }),'
+    + ' missTs: msgOf(function () { new C({format: "s16", sampleRate: 48000,'
+    + ' numberOfFrames: 4, numberOfChannels: 1, data: u8}); }),'
+    + ' formatBad: msgOf(function () { new C(mix(okAd, "format", "x")); }),'
+    + ' dataBad: msgOf(function () { new C(mix(okAd, "data", 5)); }),'
+    + ' srNaN: msgOf(function () { new C(mix(okAd, "sampleRate", NaN)); }),'
+    + ' tsInf: msgOf(function () { new C(mix(okAd, "timestamp", Infinity)); }),'
+    + ' ncNeg: msgOf(function () { new C(mix(okAd, "numberOfChannels", -1)); }),'
+    + ' nfBig: msgOf(function () {'
+    + ' new C(mix(okAd, "numberOfFrames", 4294967296)); }),'
+    + ' getter: msgOf(function () { new C(boom(okAd, "data", "boom")); }),'
+    + ' noNew: msgOf(function () { C(okAd); }),'
+    + ' valid: msgOf(function () { var x = new C(okAd);'
+    + ' return [x.format, x.sampleRate, x.numberOfFrames, x.numberOfChannels,'
+    + ' x.timestamp, x.duration].join(); })};'
+    + ' })();'
+    + ' o.VideoFrame = (function () {'
+    + ' var V = self.VideoFrame;'
+    + ' if (typeof V !== "function") { return "absent"; }'
+    + ' return {noArgs: msgOf(function () { new V(); }),'
+    + ' prim: msgOf(function () { new V(5); }),'
+    + ' nul: msgOf(function () { new V(null); }),'
+    + ' emptyObj: msgOf(function () { new V({}); }),'
+    + ' bufNoInit: msgOf(function () { new V(new Uint8Array(128)); }),'
+    + ' bufInitPrim: msgOf(function () { new V(new Uint8Array(128), 5); }),'
+    + ' imgInitPrim: msgOf(function () { new V(cv, 5); }),'
+    + ' bufEmpty: msgOf(function () { return new V(u8, okVb); }),'
+    + ' missFormat: msgOf(function () { new V(u8, {codedWidth: 8,'
+    + ' codedHeight: 8, timestamp: 0}); }),'
+    + ' missCw: msgOf(function () { new V(u8, {format: "I420",'
+    + ' codedHeight: 8, timestamp: 0}); }),'
+    + ' missCh: msgOf(function () { new V(u8, {format: "I420",'
+    + ' codedWidth: 8, timestamp: 0}); }),'
+    + ' missTs: msgOf(function () { new V(u8, {format: "I420", codedWidth: 8,'
+    + ' codedHeight: 8}); }),'
+    + ' formatBad: msgOf(function () { new V(u8, mix(okVb, "format", "x")); }),'
+    + ' cwNeg: msgOf(function () { new V(u8, mix(okVb, "codedWidth", -1)); }),'
+    + ' durNeg: msgOf(function () { new V(u8, mix(okVb, "duration", -1)); }),'
+    + ' tsStr: msgOf(function () { new V(u8, mix(okVb, "timestamp", "x")); }),'
+    + ' imgNoTs: msgOf(function () { new V(cv, {duration: 1}); }),'
+    + ' alphaBad: msgOf(function () { new V(cv, {alpha: "x"}); }),'
+    + ' rectBad: msgOf(function () { new V(cv, {visibleRect: 5}); }),'
+    + ' getter: msgOf(function () { new V(u8, boom(okVb, "timestamp", "boom2")); }),'
+    + ' noNew: msgOf(function () { V(u8, okVb); }),'
+    + ' validBuf: msgOf(function () { var f = new V(u8, mix(okVb, "duration", 1000));'
+    + ' return [f.format, f.codedWidth, f.codedHeight, f.timestamp,'
+    + ' f.duration].join(); }),'
+    + ' validImg: msgOf(function () { var f = new V(cv, {timestamp: 5, duration: 10});'
+    + ' return [f.timestamp, f.duration].join(); })};'
+    + ' })();'
+    + ' return o; })()'
+    // 数据类构造器过了转换层之后的**有效性**文案（F-205）：与页面侧 wcVal 同一
+    // 组用例、同一张期望表（74 行，逐行来自 WebKit 26.5 实测）。页面那行量的是
+    // 页面作用域，这一行量 Worker 作用域里接管是否同样生效。
+    + ' , wkVal: (function () {'
+    + ' var out = {};'
+    + ' var t = function (g, k, fn) { try { var r = fn();'
+    + ' out[g][k] = (r === undefined || r === null) ? "ok"'
+    + ' : (typeof r === "object" ? "ok:obj" : "ok:" + r); }'
+    + ' catch (e) { out[g][k] = e.name + "|" + e.message; } };'
+    + ' var u8n = function (n) { return new Uint8Array(new ArrayBuffer(n)); };'
+    + ' var asg = function () { var d = {};'
+    + ' for (var ai = 0; ai < arguments.length; ai++) { var s = arguments[ai];'
+    + ' for (var p in s) { d[p] = s[p]; } } return d; };'
+    + ' var okAd = {format: "s16", sampleRate: 48000, numberOfFrames: 4,'
+    + ' numberOfChannels: 1, timestamp: 0, data: u8n(8)};'
+    + ' out.Ad = {};'
+    + ' if (typeof self.AudioData !== "function") { out.Ad = "absent"; }'
+    + ' else {'
+    + ' var ad = function (extra, n) {'
+    + ' return new AudioData(asg(okAd, extra, {data: u8n(n)})); };'
+    + ' t("Ad", "nc0", function () { ad({numberOfChannels: 0}, 4096); });'
+    + ' t("Ad", "ncBig", function () { ad({numberOfChannels: 65536}, 4096); });'
+    + ' t("Ad", "nf0", function () { ad({numberOfFrames: 0}, 4096); });'
+    + ' t("Ad", "nfMax", function () {'
+    + ' ad({numberOfFrames: 4294967295}, 4096); });'
+    + ' t("Ad", "nf1e9", function () { ad({numberOfFrames: 1e9}, 4096); });'
+    + ' t("Ad", "durOvf", function () {'
+    + ' return ad({numberOfFrames: 4294967295}, 65536).duration; });'
+    + ' t("Ad", "dataS16_1", function () { ad({}, 1); });'
+    + ' t("Ad", "dataS16_7", function () { ad({}, 7); });'
+    + ' t("Ad", "dataF32_8", function () { ad({format: "f32"}, 8); });'
+    + ' t("Ad", "dataU8_0", function () { ad({format: "u8"}, 0); });'
+    + ' t("Ad", "srZero", function () { ad({sampleRate: 0}, 8); });'
+    + ' t("Ad", "srNegZero", function () { ad({sampleRate: -0}, 8); });'
+    + ' t("Ad", "srNeg1", function () { ad({sampleRate: -1}, 8); });'
+    + ' t("Ad", "srNegHalf", function () { ad({sampleRate: -0.5}, 8); });'
+    + ' t("Ad", "srNegTiny", function () { ad({sampleRate: -1e-9}, 8); });'
+    + ' t("Ad", "srNegBig", function () { ad({sampleRate: -4294967296}, 8); });'
+    + ' t("Ad", "srFalse", function () { ad({sampleRate: false}, 8); });'
+    + ' t("Ad", "srEmpty", function () { ad({sampleRate: ""}, 8); });'
+    + ' }'
+    + ' var V = self.VideoFrame;'
+    + ' out.Vb = {};'
+    + ' if (typeof V !== "function") { out.Vb = "absent"; }'
+    + ' else {'
+    + ' var iv = function (extra, bytes) { return new V('
+    + ' u8n(bytes === undefined ? 96 : bytes),'
+    + ' asg({format: "I420", codedWidth: 8, codedHeight: 8, timestamp: 0},'
+    + ' extra)); };'
+    + ' var R = function (x, y, w, h) {'
+    + ' var o = {x: x, y: y};'
+    + ' if (w !== "skip") { o.width = w; }'
+    + ' if (h !== "skip") { o.height = h; } return o; };'
+    + ' t("Vb", "cw0", function () { iv({codedWidth: 0}, 4096); });'
+    + ' t("Vb", "ch0", function () { iv({codedHeight: 0}, 4096); });'
+    + ' t("Vb", "dispZero", function () {'
+    + ' iv({displayWidth: 0, displayHeight: 0}); });'
+    + ' t("Vb", "rectNegX", function () { iv({visibleRect: R(-1, 0, 4, 4)}); });'
+    + ' t("Vb", "rectNegY", function () { iv({visibleRect: R(0, -1, 4, 4)}); });'
+    + ' t("Vb", "rectNegW", function () { iv({visibleRect: R(0, 0, -1, 4)}); });'
+    + ' t("Vb", "rectNaN", function () { iv({visibleRect: R(NaN, 0, 4, 4)}); });'
+    + ' t("Vb", "rectOut", function () { iv({visibleRect: R(4, 4, 8, 8)}); });'
+    + ' t("Vb", "rectOutR", function () { iv({visibleRect: R(0, 0, 9, 4)}); });'
+    + ' t("Vb", "rectOutB", function () { iv({visibleRect: R(0, 0, 4, 9)}); });'
+    + ' t("Vb", "rectZero", function () { iv({visibleRect: R(0, 0, 0, 0)}); });'
+    + ' t("Vb", "rectZeroH", function () { iv({visibleRect: R(0, 0, 4, 0)}); });'
+    + ' t("Vb", "rectPartial", function () {'
+    + ' iv({visibleRect: R(0, 0, 4, "skip")}); });'
+    + ' t("Vb", "rectPrim", function () { iv({visibleRect: 5}); });'
+    + ' var CS = function (c) { return {primaries: c, transfer: c, matrix: c}; };'
+    + ' t("Vb", "csBt709", function () {'
+    + ' return iv({colorSpace: CS("bt709")}).colorSpace.primaries; });'
+    + ' t("Vb", "csBogus", function () { iv({colorSpace: CS("bogus")}); });'
+    + ' t("Vb", "csNum", function () { iv({colorSpace: CS("2")}); });'
+    + ' t("Vb", "csNested", function () {'
+    + ' iv({colorSpace: {primaries: "bt709", transfer: "zzz"}}); });'
+    + ' var half = function (w, h) {'
+    + ' return 2 * Math.ceil(w / 2) * Math.ceil(h / 2); };'
+    + ' var needOf = {'
+    + ' I420: function (w, h) { return w * h + half(w, h); },'
+    + ' NV12: function (w, h) { return w * h + half(w, h); },'
+    + ' I420A: function (w, h) { return w * h * 2 + half(w, h); },'
+    + ' RGBA: function (w, h) { return w * h * 4; },'
+    + ' BGRA: function (w, h) { return w * h * 4; },'
+    + ' RGBX: function (w, h) { return w * h * 4; } };'
+    + ' var FMTS = ["I420", "NV12", "I420A", "RGBA", "BGRA", "RGBX"];'
+    + ' var DIMS = [[8, 8], [16, 9]];'
+    + ' for (var fi = 0; fi < FMTS.length; fi++) {'
+    + ' for (var di = 0; di < DIMS.length; di++) { (function (fmt, wh) {'
+    + ' var init = {format: fmt, codedWidth: wh[0], codedHeight: wh[1],'
+    + ' timestamp: 0};'
+    + ' var k = fmt + "_" + wh[0] + "x" + wh[1];'
+    + ' var need = needOf[fmt](wh[0], wh[1]);'
+    + ' t("Vb", k + "_one", function () { new V(u8n(1), init); });'
+    + ' t("Vb", k + "_short", function () { new V(u8n(need - 1), init); });'
+    + ' })(FMTS[fi], DIMS[di]); } }'
+    + ' }'
+    + ' out.Vi = {};'
+    + ' if (typeof V !== "function") { out.Vi = "absent"; }'
+    + ' else {'
+    + ' var cv = new OffscreenCanvas(8, 8);'
+    + ' cv.getContext("2d").fillRect(0, 0, 8, 8);'
+    + ' var vi = function (o) { return new V(cv, asg({timestamp: 0}, o)); };'
+    + ' t("Vi", "dispZero", function () {'
+    + ' vi({displayWidth: 0, displayHeight: 0}); });'
+    + ' t("Vi", "dwOnly", function () { vi({displayWidth: 4}); });'
+    + ' t("Vi", "dhOnly", function () { vi({displayHeight: 4}); });'
+    + ' t("Vi", "rectNeg", function () { vi({visibleRect: R(-1, 0, 4, 4)}); });'
+    + ' t("Vi", "rectNegW", function () { vi({visibleRect: R(0, 0, -1, 4)}); });'
+    + ' t("Vi", "rectNaN", function () { vi({visibleRect: R(NaN, 0, 4, 4)}); });'
+    + ' t("Vi", "rectOut", function () { vi({visibleRect: R(4, 4, 8, 8)}); });'
+    + ' t("Vi", "rectOutR", function () { vi({visibleRect: R(0, 0, 9, 4)}); });'
+    + ' t("Vi", "rectOutB", function () { vi({visibleRect: R(0, 0, 4, 9)}); });'
+    + ' t("Vi", "rectZeroH", function () { vi({visibleRect: R(0, 0, 4, 0)}); });'
+    + ' t("Vi", "rectPartial", function () {'
+    + ' vi({visibleRect: R(0, 0, 4, "skip")}); });'
+    + ' t("Vi", "rectMissingW", function () {'
+    + ' vi({visibleRect: R(0, 0, "skip", 4)}); });'
+    + ' t("Vi", "rectPrim", function () { vi({visibleRect: 5}); });'
+    + ' t("Vi", "alphaBad", function () { vi({alpha: "x"}); });'
+    + ' }'
+    + ' return out; })()'
+    // flush 的拒绝值（F-203）：本采集器同步，这一族挂到 self.__wcFlushP 上，
+    // 由末尾的 Promise.all 与 __wcIcsP 同一通道回传。
+    + ' , wcFlushP: (function () {'
+    + ' var VALID = {VideoDecoder: {codec: "vp8"},'
+    + ' AudioDecoder: {codec: "opus", sampleRate: 48000, numberOfChannels: 2},'
+    + ' VideoEncoder: {codec: "vp8", width: 64, height: 64},'
+    + ' AudioEncoder: {codec: "opus", sampleRate: 48000, numberOfChannels: 2}};'
+    + ' var NS = ["VideoDecoder","AudioDecoder","VideoEncoder","AudioEncoder"];'
+    + ' var o = {}; var jobs = [];'
+    + ' for (var i = 0; i < NS.length; i++) { (function (n) {'
+    + ' var C = self[n];'
+    + ' if (typeof C !== "function") { o[n] = "absent"; return; }'
+    + ' var F = function () {}; var x = new C({output: F, error: F});'
+    + ' var rec = function (k, p) { jobs.push(p.then(function () {'
+    + ' o[k] = "resolved"; }, function (e) { o[k] = e.name + "|" + e.message; })); };'
+    + ' rec(n + ".fresh", x.flush());'
+    + ' try { x.configure(VALID[n]); x.close(); } catch (e) {}'
+    + ' rec(n + ".closed", x.flush());'
+    + ' })(NS[i]); }'
+    + ' self.__wcFlushP = Promise.all(jobs).then(function () { return o; });'
+    + ' return {pending: true}; })()'
     + ' , mediaW: (function () { var ns = ["WebKitPlaybackTargetAvailabilityEvent","WebKitMediaKeys","WebKitMediaKeySession","WebKitMediaKeyMessageEvent","WebKitMediaKeyNeededEvent","WebKitMediaKeyError","HTMLMediaElement","HTMLVideoElement"];'
     + ' var o = {}; for (var i = 0; i < ns.length; i++) { try { o[ns[i]] = typeof self[ns[i]]; } catch (e) { o[ns[i]] = "ERR"; } } return o; })()'
-    + '}); Promise.all([self.__wcP, self.__wcIcsP]).then(function (v) {'
-    + ' postMessage({wcCodecs: v[0], wcIcs: v[1]}); }, function () {'
+    + '}); Promise.all([self.__wcP, self.__wcIcsP, self.__wcFlushP'
+    + ' || Promise.resolve({})]).then(function (v) {'
+    + ' postMessage({wcCodecs: v[0], wcIcs: v[1], wcFlush: v[2]}); }, function () {'
     + ' postMessage({wcCodecs: "ERR"}); }); }, 300);';
   var w = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
   window.__workerData = {};
@@ -3383,7 +4688,8 @@ async def input_event_probe(page) -> dict:
        （无 hasTouch），CDP 原始派发才是可用路径。
     2) Playwright 鼠标点击——应答必须正常返回：内核的
        Emulation.setEmitTouchEventsForMouse 转换会吞掉 mousePressed/Released
-       的 CDP 应答（fp-chromium 148 实测），一旦启用，Playwright 点击永久挂起。
+       的 CDP 应答（fp-chromium 148 实测，152 复核一致：启用后 mousePressed
+       命令 6s 内无应答），一旦启用，Playwright 点击永久挂起。
        本项即该回归的守卫（详见 docs/移动端大厂检测对抗优化方案.md 事件层）。
     3) 触摸拖拽剖面（P2-4）：真机拖拽的 touchmove 带速度/压力曲线，松手后
        内核按松手速度发起原生 fling。这里用 app/mobile_input.py 的真实路径
@@ -4550,6 +5856,26 @@ async def main() -> int:
         # WKWebView 壳，navigator.standalone 未定义（见注入器 D.iosChrome 分支，
         # 真机校准另案）。
         absent = {("Navigator", "standalone")} if runtime_spec.get("iosChrome") else set()
+        # F-226：行级 `min` 与 _ios_handlers 的版本门控（headingOffset、
+        # onpageswap、alpha/switch 等）落在补建表里，不在 dropMembers 里——
+        # 用「无版本门控的补建表」减「当前版本的补建表」反推，避免在门禁里
+        # 再抄一份版本常量。
+        gated: dict = {}
+        if target_os == "ios":
+            raw_add = _add_members("ios", None)
+            cur_add = runtime_spec.get("addMembers") or {}
+            for key in ("protos", "handlers"):
+                raw_names: dict = {}
+                for r in raw_add.get(key) or []:
+                    raw_names.setdefault(r.get("ctor"), set()).add(r.get("name"))
+                cur_names: dict = {}
+                for r in cur_add.get(key) or []:
+                    cur_names.setdefault(r.get("ctor"), set()).add(r.get("name"))
+                for ctor, names in raw_names.items():
+                    gated.setdefault(ctor, set()).update(
+                        names - (cur_names.get(ctor) or set()))
+        # removeProps 只作用于 Navigator.prototype，同名的顺序表行成员随之缺席。
+        nav_props = set(runtime_spec.get("removeProps") or [])
         for ctor, want in table.items():
             if ctor in gone:
                 if seen.get(ctor) is not None:
@@ -4558,8 +5884,10 @@ async def main() -> int:
             got = seen.get(ctor)
             if not isinstance(got, list):
                 return False
-            drop = set(drops.get(ctor) or []) | {
+            drop = set(drops.get(ctor) or []) | gated.get(ctor, set()) | {
                 m for (c, m) in absent if c == ctor}
+            if ctor == "Navigator":
+                drop |= nav_props
             if got != [n for n in str(want).split(",") if n not in drop]:
                 return False
         return True
@@ -4835,6 +6163,22 @@ async def main() -> int:
             "Battery API 可用且数值一致": bool(battery)
                 and abs(battery.get("level", -1) - fpd["battery"]["level"]) < 0.01
                 and battery.get("charging") == fpd["battery"]["charging"],
+            "BatteryManager 构造器/原型/事件面完整": bool(battery)
+                and battery.get("ctor") == "function"
+                and battery.get("ctorName") == "BatteryManager"
+                and battery.get("ctorNative") is True
+                and battery.get("tag") == "[object BatteryManager]"
+                and battery.get("instanceof") is True
+                and battery.get("proto") is True
+                and battery.get("listenable") is True
+                and battery.get("eventRoundTrip") is True
+                and isinstance(battery.get("eventOwn"), list)
+                and "onlevelchange" not in battery.get("eventOwn", [])
+                and len(battery.get("events") or []) == 4
+                and all(isinstance(pair, list) and isinstance(pair[1], dict)
+                        and pair[1].get("get") == "function"
+                        and pair[1].get("set") == "function"
+                        for pair in (battery.get("events") or [])),
             "Sec-CH-UA 请求头存在": "sec-ch-ua" in seen_headers,
             "Sec-CH-UA 请求头 == 指纹": seen_headers.get("sec-ch-ua") == sec_ch_headers(ua_ch or {}).get("Sec-CH-UA"),
             "Sec-CH-UA-Mobile/Platform == 指纹": (
@@ -4853,18 +6197,12 @@ async def main() -> int:
             "WebHID 不存在（Android Chrome 未实现）": state["hasHid"] is False,
             # ---- F-95：Contact Picker（BCD chrome_android 80，真机有）----
             # 桌面 Chromium 的 ContactsManager runtime flag 是 test（默认关），
-            # 真机 Android 是 stable。`'contacts' in navigator` 一行即判。
-            "navigator.contacts 存在且为对象（Contact Picker，Android 真机有）": (
-                state.get("contactsType") == "object"
-                and state.get("contactsInNav") is True
-                and state.get("contactsCtor") == "function"
-                and state.get("contactsAddrCtor") == "function"),
-            "navigator.contacts：Navigator 上的 getter 形态（SameObject 只读）": (
-                isinstance(state.get("contactsDesc"), dict)
-                and state["contactsDesc"].get("get") == "function"
-                and state["contactsDesc"].get("set") == "undefined"
-                and state["contactsDesc"].get("en") is True
-                and state["contactsDesc"].get("cf") is True),
+            "navigator.contacts 存在且 CM+ 方法为 function（仅 Android）": (
+                is_android and isinstance(state.get("contacts"), dict)
+                and state["contacts"].get("exists") is True
+                and state["contacts"].get("CM") == "function"
+                and state["contacts"].get("select") == "function"
+                and state["contacts"].get("getProperties") == "function"),
             "WebUSB 存在（Chrome Android 148 支持）": state["hasUsb"] is True,
             "Web Serial 存在（Chrome Android 148 支持）": state["hasSerial"] is True,
             # ---- F-40 / F-49 / F-51：Android 侧同口径（BCD chrome_android）----
@@ -4939,6 +6277,15 @@ async def main() -> int:
             "控件字体族为 Roboto（真机 Chrome Android 口径）": (
                 "Roboto" in (state.get("uaFormStyles") or {})
                     .get("select", {}).get("fontFamily", "")),
+            # F-163：`document.fonts.check()` 不具备字体存在性判别力；
+            # 以 FontFace(local()) 加载后实际 Latin 字形宽度为准。宿主
+            # macOS 专有族即便返回 loaded，也只能落到无字形占位 face，
+            # 不得改变 Android 泛型 monospace 基线。
+            "字体：FontFace(local()) 不暴露宿主 Apple 字体（F-163）": (
+                isinstance(state.get("fontLocal"), list)
+                and len(state["fontLocal"]) >= 4
+                and all(x.get("widthMatches") is True
+                        for x in state["fontLocal"][:4])),
             # ---- F-54：无手势 AudioContext 为 suspended ----
             "AudioContext 无手势时为 suspended（Chrome Android 自动播放策略）": (
                 state.get("acStateNoGesture") == "suspended"),
@@ -5257,6 +6604,452 @@ async def main() -> int:
         # 用同一份门控表推导期望，不能写死「真机存在」。
         _ios_ver = _parse_ios_version(extra.get("osVersion")) or (0,)
         _ios_at_least = lambda major, minor=0: _ios_ver >= (major, minor)
+        # CSS.supports / CSSOM 的 WebKit 属性也随 iOS 版本落地。保持这些
+        # 派生值与注入器的 ``_CSS_MIN_VERSIONS`` 同源，避免低版本档案
+        # （尤其 iOS 15/16/17）被验证器误判成「实现缺陷」。
+        _css_margin = _ios_at_least(16, 4)
+        _css_backdrop = _ios_at_least(18)
+        _css_autospace = _ios_at_least(18, 4)
+        _audio_session = _ios_at_least(16, 4)
+        _report_iface = _ios_at_least(16, 4)
+        # ---- F-133 延伸：走 repair 的接口，构造文案的 WebKit 口径 ----
+        # 内核把 WebCodecs 四个与 NavigationPreloadManager 留到 Worker 首脚本
+        # 开始才装到全局上，暂停态补丁读不到（typeof 恒为 undefined），所以
+        # Worker 侧的接管在插桩断点那一层（_WORKER_LATE_TEMPLATE 的 ctorMsg）。
+        # 期望串按 /tmp/fb152s 的 WebKit 26.5 实测：args 档无参抛
+        # `Not enough arguments`，illegal 档抛裸 `Illegal constructor`，
+        # FontFaceSet 是混合体（不带 new 走 args 文案）。采集端把文案截到 24
+        # 字符，Blink 的长句 `Failed to construct 'X': …` 因此一眼可辨。
+        _CTOR_WANT = {
+            "AudioDecoder": ("throw:TypeError:Not enough arguments",
+                             "throw:TypeError:Constructor requires 'ne", 1),
+            "AudioEncoder": ("throw:TypeError:Not enough arguments",
+                             "throw:TypeError:Constructor requires 'ne", 1),
+            "VideoDecoder": ("throw:TypeError:Not enough arguments",
+                             "throw:TypeError:Constructor requires 'ne", 1),
+            "VideoEncoder": ("throw:TypeError:Not enough arguments",
+                             "throw:TypeError:Constructor requires 'ne", 1),
+            "NavigationPreloadManager": ("throw:TypeError:Illegal constructor",
+                                         "throw:TypeError:Illegal constructor", 0),
+            "FontFaceSet": ("throw:TypeError:Illegal constructor",
+                            "throw:TypeError:Constructor requires 'ne", 1),
+        }
+        _CTOR_GATE26 = ("AudioDecoder", "AudioEncoder")
+
+        def _ctor_rows_ok(rows):
+            """rows：某作用域采集到的 {name: {len, ctor, noNew[, ctorSame]}}。
+            门控名在低版本档应整族缺席（删除段已生效），此时不查文案。"""
+            if not isinstance(rows, dict):
+                return False
+            for name, want in _CTOR_WANT.items():
+                got = rows.get(name)
+                if name in _CTOR_GATE26 and not _ios_at_least(26):
+                    if isinstance(got, dict):
+                        return False
+                    continue
+                if not isinstance(got, dict):
+                    return False
+                if (got.get("ctor"), got.get("noNew"), got.get("len")) != want:
+                    return False
+                if got.get("ctorSame") is False:
+                    return False
+            return True
+
+        # ---- 第六十一轮：WebCodecs 成员级异常文案（F-132 / F-147 同源）----
+        # 期望串逐条来自 /tmp/fb152s 的 WebKit 26.5 实测（mcmat/mcmat2/mcmat3/
+        # mcmat4 + wcmem 四张表），不是照着规格书写的：接收者优先于 arity，
+        # arity 优先于字典转换；flush 不在覆盖名单内（两侧 `flush.call({})`
+        # 都同步返回 Promise，包一层反而造出新差异）；重载别名键
+        # （configure:1 / decode:1 / encode:1）在 WebKit 44 个原型上零命中。
+        _WC_MEM_IFACES = {
+            "VideoDecoder": ("decode", "chunk", "EncodedVideoChunk"),
+            "AudioDecoder": ("decode", "chunk", "EncodedAudioChunk"),
+            "VideoEncoder": ("encode", "frame", "VideoFrame"),
+            "AudioEncoder": ("encode", "data", "AudioData"),
+        }
+        _WC_MEM_GATE26 = ("AudioDecoder", "AudioEncoder")
+
+        def _wc_mem_want(name):
+            take, arg, of = _WC_MEM_IFACES[name]
+            return {
+                "colon": False,
+                "stateRecv": f"T|TypeError|The {name}.state getter can only "
+                             f"be used on instances of {name}",
+                "cfgRecv": f"T|TypeError|Can only call {name}.configure on "
+                           f"instances of {name}",
+                "cfgNoArgs": "T|TypeError|Not enough arguments",
+                "cfgPrim": "T|TypeError|Type error",
+                "cfgEmpty": f"T|TypeError|Member WebCodecs{name}Config.codec "
+                            f"is required and must be an instance of DOMString",
+                "takeRecv": f"T|TypeError|Can only call {name}.{take} on "
+                            f"instances of {name}",
+                "takeNoArgs": "T|TypeError|Not enough arguments",
+                "takePrim": f"T|TypeError|Argument 1 ('{arg}') to {name}.{take} "
+                            f"must be an instance of WebCodecs{of}",
+                "closeRecv": f"T|TypeError|Can only call {name}.close on "
+                             f"instances of {name}",
+                "flushRecv": "ok",
+                "okCfg": "ok",
+            }
+
+        def _wc_mem_rows_ok(rows):
+            """rows：某作用域采集到的 {name: {...}|"absent"}，见 wcMem/wkMem。"""
+            if not isinstance(rows, dict):
+                return False
+            for name in _WC_MEM_IFACES:
+                got = rows.get(name)
+                if name in _WC_MEM_GATE26 and not _ios_at_least(26):
+                    if got != "absent":
+                        return False
+                    continue
+                if got != _wc_mem_want(name):
+                    return False
+            return True
+
+        # ---- 第六十二轮：构造器 init 字典（F-202）与闭合/未配置态（F-203）----
+        # 期望串同样逐条来自 WebKit 26.5 实测（/tmp/fb152s/mcinit6.py，108 行
+        # 全表 + 8 行 flush 异步拒绝）。三条最容易写错的规则都在这张表里：
+        #   · 字典成员按声明**逆序**转换 → outBad（{output:1}）报的是 error 缺失；
+        #   · null/undefined 是空字典，不是类型错误 → 与 {} 同一句；
+        #   · decode/encode 在闭合态也报「未配置」，configure 才报「已闭合」。
+        _WC_INIT_OUTCB = {
+            "VideoDecoder": "WebCodecsVideoFrameOutputCallback",
+            "AudioDecoder": "WebCodecsAudioDataOutputCallback",
+            "VideoEncoder": "WebCodecsEncodedVideoChunkOutputCallback",
+            "AudioEncoder": "WebCodecsEncodedAudioChunkOutputCallback",
+        }
+
+        def _wc_init_want(name):
+            err_req = (f"T|TypeError|Member WebCodecs{name}Init.error is required "
+                       f"and must be an instance of WebCodecsErrorCallback")
+            out_req = (f"T|TypeError|Member WebCodecs{name}Init.output is required "
+                       f"and must be an instance of {_WC_INIT_OUTCB[name]}")
+            return {
+                "noArgs": "T|TypeError|Not enough arguments",
+                "prim": "T|TypeError|Type error",
+                "nul": err_req,
+                "empty": err_req,
+                "outBad": err_req,
+                "errBad": "T|TypeError|Type error",
+                "outUndef": out_req,
+                "getter": "T|Error|boom",
+                "freshTake": f"T|InvalidStateError|{name} is not configured",
+                "okCfg": "ok",
+                "closedCfg": f"T|InvalidStateError|{name} is closed",
+                "closedTake": f"T|InvalidStateError|{name} is not configured",
+                "closedReset": f"T|InvalidStateError|{name} is closed",
+                "closedClose": f"T|InvalidStateError|{name} is closed",
+                "flushFresh": f"InvalidStateError|{name} is not configured",
+                "flushClosed": f"InvalidStateError|{name} is not configured",
+            }
+
+        def _wc_init_rows_ok(rows, sync_only=False):
+            """rows：某作用域采集到的 {name: {...}|"absent"}，见 wcInit/wkInit。
+            sync_only：Worker 采集器同步，拿不到 flush 的异步拒绝，去掉那两行。"""
+            if not isinstance(rows, dict):
+                return False
+            for name in _WC_MEM_IFACES:
+                want = dict(_wc_init_want(name))
+                if sync_only:
+                    want.pop("flushFresh")
+                    want.pop("flushClosed")
+                got = rows.get(name)
+                if name in _WC_MEM_GATE26 and not _ios_at_least(26):
+                    if got != "absent":
+                        return False
+                    continue
+                if got != want:
+                    return False
+            return True
+
+        def _wc_flush_rows_ok(rows):
+            """rows：wkFlush 平表 {"<iface>.fresh"|"<iface>.closed": "name|msg"}。
+            flush 的两句只在 promise 拒绝里，走 __wcFlushP 通道回传。"""
+            if not isinstance(rows, dict):
+                return False
+            for name in _WC_MEM_IFACES:
+                if name in _WC_MEM_GATE26 and not _ios_at_least(26):
+                    if rows.get(name) != "absent":
+                        return False
+                    continue
+                want = f"InvalidStateError|{name} is not configured"
+                for key in (f"{name}.fresh", f"{name}.closed"):
+                    if rows.get(key) != want:
+                        return False
+            return True
+
+        # 第六十三轮（F-202b）：四个数据类构造器的 init 字典文案。整表逐行来自
+        # /tmp/fb152s/mcrows.py 在 WebKit 26.5 上的实测；补丁后的 152 与它只差
+        # 一行——图像形 VideoFrame 的 format 是 BGRA 还是 RGBA，那是取值差异，
+        # 不在文案门禁里（台账 §73 另记）。
+        _WC_DATA_ROWS = {
+            "EncodedVideoChunk": {
+                "noArgs": "T|TypeError|Not enough arguments",
+                "prim": "T|TypeError|Type error",
+                "nul": "T|TypeError|Member WebCodecsEncodedVideoChunkInit.data "
+                       "is required and must be an instance of "
+                       "(ArrayBufferView or ArrayBuffer)",
+                "empty": "T|TypeError|Member WebCodecsEncodedVideoChunkInit.data "
+                         "is required and must be an instance of "
+                         "(ArrayBufferView or ArrayBuffer)",
+                "typeBad": "T|TypeError|Type error",
+                "dataBad": "T|TypeError|Type error",
+                # WebKit 的 chunk timestamp 可选、缺了取 0；Blink 必填。
+                "tsMissing": "0",
+                "durNeg": "T|TypeError|Value -1 is outside the range "
+                          "[0, 9007199254740991]",
+                "durNaN": "T|TypeError|Value NaN is outside the range "
+                          "[0, 9007199254740991]",
+                "tsInf": "T|TypeError|Value Infinity is outside the range "
+                         "[-9007199254740991, 9007199254740991]",
+                "getter": "T|Error|boom",
+                "noNew": "T|TypeError|Constructor requires 'new' operator",
+                "valid": "key,0,1,256",
+            },
+            "EncodedAudioChunk": {
+                "noArgs": "T|TypeError|Not enough arguments",
+                "prim": "T|TypeError|Type error",
+                "nul": "T|TypeError|Member WebCodecsEncodedAudioChunkInit.data "
+                       "is required and must be an instance of "
+                       "(ArrayBufferView or ArrayBuffer)",
+                "empty": "T|TypeError|Member WebCodecsEncodedAudioChunkInit.data "
+                         "is required and must be an instance of "
+                         "(ArrayBufferView or ArrayBuffer)",
+                "typeBad": "T|TypeError|Type error",
+                "dataBad": "T|TypeError|Type error",
+                "tsMissing": "0",
+                "durNeg": "T|TypeError|Value -1 is outside the range "
+                          "[0, 9007199254740991]",
+                "durNaN": "T|TypeError|Value NaN is outside the range "
+                          "[0, 9007199254740991]",
+                "tsInf": "T|TypeError|Value Infinity is outside the range "
+                         "[-9007199254740991, 9007199254740991]",
+                "getter": "T|Error|boom",
+                "noNew": "T|TypeError|Constructor requires 'new' operator",
+                "valid": "key,0,1,256",
+            },
+            # AudioData 的字典名没有 WebCodecs 前缀（实测），member 文案也按
+            # WebKit 自己的类型名走：sampleRate 是 float，不是 [EnforceRange]。
+            "AudioData": {
+                "noArgs": "T|TypeError|Not enough arguments",
+                "prim": "T|TypeError|Type error",
+                "nul": "T|TypeError|Member AudioDataInit.data is required and "
+                       "must be an instance of (ArrayBufferView or ArrayBuffer)",
+                "empty": "T|TypeError|Member AudioDataInit.data is required and "
+                         "must be an instance of (ArrayBufferView or ArrayBuffer)",
+                "missFormat": "T|TypeError|Member AudioDataInit.format is required "
+                              "and must be an instance of AudioSampleFormat",
+                "missSr": "T|TypeError|Member AudioDataInit.sampleRate is required "
+                          "and must be an instance of float",
+                "missTs": "T|TypeError|Member AudioDataInit.timestamp is required "
+                          "and must be an instance of long long",
+                "formatBad": "T|TypeError|Type error",
+                "dataBad": "T|TypeError|Type error",
+                "srNaN": "T|TypeError|The provided value is non-finite",
+                "tsInf": "T|TypeError|Value Infinity is outside the range "
+                         "[-9007199254740991, 9007199254740991]",
+                "ncNeg": "T|TypeError|Value -1 is outside the range "
+                         "[0, 4294967295]",
+                "nfBig": "T|TypeError|Value 4294967296 is outside the range "
+                         "[0, 4294967295]",
+                "getter": "T|Error|boom",
+                "noNew": "T|TypeError|Constructor requires 'new' operator",
+                "valid": "s16,48000,4,1,0,83",
+            },
+            "VideoFrame": {
+                "noArgs": "T|TypeError|Not enough arguments",
+                "prim": "T|TypeError|Type error",
+                "nul": "T|TypeError|Type error",
+                "emptyObj": "T|TypeError|Type error",
+                "bufNoInit": "T|TypeError|Type error",
+                "bufInitPrim": "T|TypeError|Type error",
+                "imgInitPrim": "T|TypeError|Type error",
+                "bufEmpty": "[object VideoFrame]",
+                "missFormat": "T|TypeError|Member VideoFrameBufferInit.format "
+                              "is required and must be an instance of "
+                              "VideoPixelFormat",
+                "missCw": "T|TypeError|Member VideoFrameBufferInit.codedWidth "
+                          "is required and must be an instance of unsigned long",
+                "missCh": "T|TypeError|Member VideoFrameBufferInit.codedHeight "
+                          "is required and must be an instance of unsigned long",
+                "missTs": "T|TypeError|Member VideoFrameBufferInit.timestamp "
+                          "is required and must be an instance of long long",
+                "formatBad": "T|TypeError|Type error",
+                "cwNeg": "T|TypeError|Value -1 is outside the range "
+                         "[0, 4294967295]",
+                "durNeg": "T|TypeError|Value -1 is outside the range "
+                          "[0, 9007199254740991]",
+                "tsStr": "T|TypeError|Value NaN is outside the range "
+                         "[-9007199254740991, 9007199254740991]",
+                "imgNoTs": "T|TypeError|timestamp is not provided",
+                "alphaBad": "T|TypeError|Type error",
+                "rectBad": "T|TypeError|Type error",
+                "getter": "T|Error|boom2",
+                "noNew": "T|TypeError|Constructor requires 'new' operator",
+                "validBuf": "I420,8,8,0,1000",
+                "validImg": "5,10",
+            },
+        }
+        _WC_DATA_GATE26 = ("AudioData", "EncodedAudioChunk")
+
+        def _wc_data_rows_ok(rows):
+            """rows：某作用域采集到的 {name: {...}|"absent"}，见 wcData/wkData。
+            iOS 26 之前 AudioData / EncodedAudioChunk 整个接口都不存在，那两格
+            必须是 absent，而不是「构造器在但文案不对」。"""
+            if not isinstance(rows, dict):
+                return False
+            for name, want in _WC_DATA_ROWS.items():
+                got = rows.get(name)
+                if name in _WC_DATA_GATE26 and not _ios_at_least(26):
+                    if got != "absent":
+                        return False
+                    continue
+                if got != want:
+                    return False
+            return True
+
+        # 第六十四轮（F-205）：数据类构造器过了「转换层」之后的**有效性**文案。
+        # 整表逐行来自套件里 wcVal 采集器本身——/tmp/fb152s/mcvalrows2.py 把那段
+        # JS 原样抠出来在 WebKit 26.5 上量，74 行与打了补丁的 152 逐字一致。
+        # 单边接受的行不进表（sampleRate 的 3000..768000 区间、NV12 的奇数尺寸
+        # 是接受域差，翻了我们也造不出实例），台账 §74 记数。
+        _WC_VAL_ROWS = {
+            "Ad": {
+                "dataF32_8": "TypeError|Invalid init data",
+                "dataS16_1": "TypeError|Invalid init data",
+                "dataS16_7": "TypeError|Invalid init data",
+                "dataU8_0": "TypeError|Invalid init data",
+                "durOvf": "TypeError|Invalid init data",
+                "nc0": "TypeError|Invalid init data",
+                "ncBig": "TypeError|Invalid init data",
+                "nf0": "TypeError|Invalid init data",
+                "nf1e9": "TypeError|Invalid init data",
+                "nfMax": "TypeError|Invalid init data",
+                "srEmpty": "TypeError|Invalid init data",
+                "srFalse": "TypeError|Invalid init data",
+                "srNeg1": "TypeError|Invalid init data",
+                "srNegBig": "TypeError|Invalid init data",
+                "srNegHalf": "TypeError|Invalid init data",
+                "srNegTiny": "TypeError|Invalid init data",
+                "srNegZero": "TypeError|Invalid init data",
+                "srZero": "TypeError|Invalid init data",
+            },
+            "Vb": {
+                "BGRA_16x9_one": "TypeError|Data is too small 1 / 576",
+                "BGRA_16x9_short": "TypeError|Data is too small 575 / 576",
+                "BGRA_8x8_one": "TypeError|Data is too small 1 / 256",
+                "BGRA_8x8_short": "TypeError|Data is too small 255 / 256",
+                "I420A_16x9_one": "TypeError|Data is too small 1 / 368",
+                "I420A_16x9_short": "TypeError|Data is too small 367 / 368",
+                "I420A_8x8_one": "TypeError|Data is too small 1 / 160",
+                "I420A_8x8_short": "TypeError|Data is too small 159 / 160",
+                "I420_16x9_one": "TypeError|Data is too small 1 / 224",
+                "I420_16x9_short": "TypeError|Data is too small 223 / 224",
+                "I420_8x8_one": "TypeError|Data is too small 1 / 96",
+                "I420_8x8_short": "TypeError|Data is too small 95 / 96",
+                "NV12_16x9_one": "TypeError|Data is too small 1 / 224",
+                "NV12_16x9_short": "TypeError|Data is too small 223 / 224",
+                "NV12_8x8_one": "TypeError|Data is too small 1 / 96",
+                "NV12_8x8_short": "TypeError|Data is too small 95 / 96",
+                "RGBA_16x9_one": "TypeError|Data is too small 1 / 576",
+                "RGBA_16x9_short": "TypeError|Data is too small 575 / 576",
+                "RGBA_8x8_one": "TypeError|Data is too small 1 / 256",
+                "RGBA_8x8_short": "TypeError|Data is too small 255 / 256",
+                "RGBX_16x9_one": "TypeError|Data is too small 1 / 576",
+                "RGBX_16x9_short": "TypeError|Data is too small 575 / 576",
+                "RGBX_8x8_one": "TypeError|Data is too small 1 / 256",
+                "RGBX_8x8_short": "TypeError|Data is too small 255 / 256",
+                "ch0": "TypeError|buffer init is not valid",
+                "csBogus": "TypeError|Type error",
+                "csBt709": "ok:bt709",
+                "csNested": "TypeError|Type error",
+                "csNum": "TypeError|Type error",
+                "cw0": "TypeError|buffer init is not valid",
+                "dispZero": "TypeError|buffer init is not valid",
+                "rectNaN": "TypeError|buffer init is not valid",
+                "rectNegW": "TypeError|buffer init is not valid",
+                "rectNegX": "TypeError|buffer init is not valid",
+                "rectNegY": "TypeError|buffer init is not valid",
+                "rectOut": "TypeError|buffer init is not valid",
+                "rectOutB": "TypeError|buffer init is not valid",
+                "rectOutR": "TypeError|buffer init is not valid",
+                "rectPartial": "TypeError|overrideRect is not valid",
+                "rectPrim": "TypeError|Type error",
+                "rectZero": "TypeError|overrideRect is not valid",
+                "rectZeroH": "TypeError|overrideRect is not valid",
+            },
+            "Vi": {
+                "alphaBad": "TypeError|Type error",
+                "dhOnly": "TypeError|VideoFrameInit is not valid",
+                "dispZero": "TypeError|VideoFrameInit is not valid",
+                "dwOnly": "TypeError|VideoFrameInit is not valid",
+                "rectMissingW": "TypeError|VideoFrameInit is not valid",
+                "rectNaN": "TypeError|VideoFrameInit is not valid",
+                "rectNeg": "TypeError|VideoFrameInit is not valid",
+                "rectNegW": "TypeError|VideoFrameInit is not valid",
+                "rectOut": "TypeError|VideoFrameInit is not valid",
+                "rectOutB": "TypeError|VideoFrameInit is not valid",
+                "rectOutR": "TypeError|VideoFrameInit is not valid",
+                "rectPartial": "TypeError|VideoFrameInit is not valid",
+                "rectPrim": "TypeError|Type error",
+                "rectZeroH": "TypeError|VideoFrameInit is not valid",
+            },
+        }
+        _WC_VAL_GATE26 = ("Ad",)
+
+        def _wc_val_rows_ok(rows):
+            """rows：某作用域采集到的 {Ad|Vb|Vi: {...}|"absent"}，见 wcVal/wkVal。
+            AudioData 在 iOS 26 之前整个接口都不存在（补建表也不造它），那一组
+            必须是 absent；Vb/Vi 走 VideoFrame，各版本都在。"""
+            if not isinstance(rows, dict):
+                return False
+            for name, want in _WC_VAL_ROWS.items():
+                got = rows.get(name)
+                if name in _WC_VAL_GATE26 and not _ios_at_least(26):
+                    if got != "absent":
+                        return False
+                    continue
+                if got != want:
+                    return False
+            return True
+
+        _f98_items = (['color']
+                      + (['-webkit-backdrop-filter'] if _css_backdrop else [])
+                      + (['margin-trim'] if _css_margin else [])
+                      + ['hyphens', '-apple-pay-button-style'])
+        _f98_item_at = _f98_items[1] if len(_f98_items) > 1 else None
+        _f184_expected = ({
+            "split": "margin: 1px 2px 3px 4px; margin-trim: block;",
+            "privLong4": "margin-trim: block; margin: 1px 2px 3px 4px;",
+            "anchorRemoved": "margin-trim: block; background: blue;",
+            "resetPriv": "margin-trim: inline; color: red;",
+            "rmReadd": "color: red; margin-trim: inline;",
+            "rawSpacing": ["  color:red ;; margin-trim:block  ",
+                           "color: red; margin-trim: block;"],
+            "rawThenCsom": ["color: blue; margin-trim: block;",
+                            "color: blue; margin-trim: block;"],
+            "privOnly": ["margin-trim: block;", "margin-trim: block;"],
+            "parsedRaw": "  color : red  ",
+            "attrShText": ["margin: 1px; margin-trim: block",
+                           "margin: 1px; margin-trim: block;"],
+            "splitNames": ["margin-top", "margin-right", "margin-bottom",
+                           "margin-left", "margin-trim"],
+        } if _css_margin else {
+            "split": "margin: 1px 2px 3px 4px;",
+            "privLong4": "margin: 1px 2px 3px 4px;",
+            "anchorRemoved": "background: blue;",
+            "resetPriv": "color: red;",
+            "rmReadd": "color: red;",
+            "rawSpacing": ["  color:red ;; margin-trim:block  ",
+                           "color: red;"],
+            "rawThenCsom": ["color: blue;", "color: blue;"],
+            "privOnly": [None, ""],
+            "parsedRaw": "  color : red  ",
+            "attrShText": ["margin: 1px; margin-trim: block",
+                           "margin: 1px;"],
+            "splitNames": ["margin-top", "margin-right", "margin-bottom",
+                           "margin-left"],
+        })
         _is_ipad = (nav.get("platform") == "iPad"
                     or "iPad" in (nav.get("userAgent") or ""))
         _av1 = _ios_av1_capable(str((extra or {}).get("model") or ""),
@@ -5269,17 +7062,21 @@ async def main() -> int:
             # 音频侧，Worker 补建表同样按版本门控（低版本 profile 上必须缺席）。
             "Worker：补建接口在页面 Worker 里全部存在": (
                 all(v == "function" for k, v in (wk_main.get("wkAdd") or {}).items()
-                    if k not in ("AudioDecoder", "AudioEncoder"))
+                    if k not in ("AudioDecoder", "AudioEncoder", "Report"))
                 and all((wk_main.get("wkAdd") or {}).get(n)
                         == ("function" if _ios_at_least(26) else "undefined")
                         for n in ("AudioDecoder", "AudioEncoder"))
+                and (wk_main.get("wkAdd") or {}).get("Report")
+                    == ("function" if _report_iface else "undefined")
                 and len(wk_main.get("wkAdd") or {}) == 21),
             "Worker：跨域 iframe Worker 同口径补建": (
                 all(v == "function" for k, v in (fr_worker.get("wkAdd") or {}).items()
-                    if k not in ("AudioDecoder", "AudioEncoder"))
+                    if k not in ("AudioDecoder", "AudioEncoder", "Report"))
                 and all((fr_worker.get("wkAdd") or {}).get(n)
                         == ("function" if _ios_at_least(26) else "undefined")
                         for n in ("AudioDecoder", "AudioEncoder"))
+                and (fr_worker.get("wkAdd") or {}).get("Report")
+                    == ("function" if _report_iface else "undefined")
                 and len(fr_worker.get("wkAdd") or {}) == 21),
             "Worker：WorkerNavigator 只留真机 16 个成员（serviceWorker 在、GPC 不在）": (
                 isinstance(wk_main.get("wkNav"), list)
@@ -5439,7 +7236,7 @@ async def main() -> int:
             # F-133 表：WebKit main 的 isSupported*Codec 谓词。av01 由
             # WebCodecsAV1Enabled（COCOA 默认 false）门控——与机型 AV1 硬解
             # 无关，所以这里不按 _ios_av1_capable 分叉。
-            "Worker：VideoDecoder/Encoder 的 codec 矩阵 == WebKit 谓词（F-133）": (
+            "Worker：VideoDecoder/Encoder 的 codec 矩阵 == WebKit 谓词（F-133/F-146）": (
                 isinstance(wk_main.get("wcCodecs"), dict)
                 and wk_main["wcCodecs"] == {
                     "vp8": True, "avc1": True, "hvc1": True, "hev1": True,
@@ -5448,7 +7245,16 @@ async def main() -> int:
                     "eAvc1": True, "eHevc": True, "eAv01": False,
                     "adOpus": True if _ios_at_least(26) else "absent",
                     "adPcm": True if _ios_at_least(26) else "absent",
-                    "adPcmBad": False if _ios_at_least(26) else "absent"}),
+                    "adPcmBad": False if _ios_at_least(26) else "absent",
+                    # F-146 背离项（与页面同口径）
+                    "vp8Legacy": False, "vp09Single": False,
+                    "adFlac": False if _ios_at_least(26) else "absent",
+                    "adVorbis": False if _ios_at_least(26) else "absent",
+                    "adMp4a67": False if _ios_at_least(26) else "absent",
+                    "adMp4a4023": False if _ios_at_least(26) else "absent",
+                    "aeMp3": False if _ios_at_least(26) else "absent",
+                    "aeFlac": False if _ios_at_least(26) else "absent",
+                    "aeVorbis": False if _ios_at_least(26) else "absent"}),
             "Worker：AudioDecoder 认 opus / pcm-s16，不认 pcm-s20（F-133）": (
                 isinstance(wk_main.get("wcCodecs"), dict)
                 and (wk_main["wcCodecs"].get("adOpus") is True
@@ -5457,6 +7263,58 @@ async def main() -> int:
                 if _ios_at_least(26) else
                 all(wk_main["wcCodecs"].get(k) == "absent"
                     for k in ("adOpus", "adPcm", "adPcmBad"))),
+            # F-133 延伸：构造文案本身（不只静态方法）。页面走 repair 规格，
+            # Worker 走晚层 ctorMsg——两处都必须把 Blink 长句换成 WebKit 短文案。
+            "页面：repair 面接口的构造文案 == WebKit（F-133 延伸）": (
+                _ctor_rows_ok((state.get("addMembers") or {}).get("iface", {}))),
+            "Worker：repair 接口的构造文案 == WebKit（F-133 延伸）": (
+                _ctor_rows_ok(wk_main.get("wkCtor"))),
+            "Worker：AudioDecoder 仍是真原生实例（repair 没换实例形态）": (
+                isinstance(wk_main.get("wkCtor"), dict)
+                and ((_ios_at_least(26)
+                      and wk_main["wkCtor"].get("__ad") == {
+                          "state": "unconfigured", "dq": 0, "realProto": True})
+                     or (not _ios_at_least(26)
+                         and str(wk_main["wkCtor"].get("__ad")).startswith("ERR:")))),
+            # 第六十一轮：成员级文案（configure/decode/encode/close/state getter）
+            # 与重载别名键。构造文案已经接管，成员这一层此前整族漏网——检测站
+            # 用 `Proto.method.call({})` 一句就能分辨 Blink/WebKit。
+            "页面：WebCodecs 成员级异常文案 == WebKit（F-132/F-147）": (
+                _wc_mem_rows_ok((state.get("addMembers") or {}).get("wcMem"))),
+            "Worker：WebCodecs 成员级异常文案 == WebKit（F-132/F-147）": (
+                _wc_mem_rows_ok(wk_main.get("wkMem"))),
+            # 第六十二轮：成员这一层之外，构造器的 init 字典与闭合态也各自成族。
+            # Blink 把 null/undefined 当类型错误、按正序报必填成员、把字典 getter
+            # 的异常包成 TypeError，闭合态那句还带内核自己的动词（configure 报
+            # 'decode'）——四条都是单独一行判据，改错任何一条这里就红。
+            "页面：WebCodecs 构造器 init 字典与闭合态文案 == WebKit（F-202/F-203）": (
+                _wc_init_rows_ok((state.get("addMembers") or {}).get("wcInit"))),
+            "Worker：WebCodecs 构造器 init 字典与闭合态文案 == WebKit（F-202/F-203）": (
+                _wc_init_rows_ok(wk_main.get("wkInit"), sync_only=True)),
+            "Worker：WebCodecs flush 的拒绝文案 == WebKit（F-203）": (
+                _wc_flush_rows_ok(wk_main.get("wcFlush"))),
+            # 第六十三轮：codec 四类之外，数据四类（两个 chunk + AudioData +
+            # VideoFrame）的 init 字典也各有一族文案；Worker 走同一层接管，
+            # 所以两边都要单独立一行。
+            "页面：数据类构造器 init 字典文案 == WebKit（F-202b）": (
+                _wc_data_rows_ok((state.get("addMembers") or {}).get("wcData"))),
+            "Worker：数据类构造器 init 字典文案 == WebKit（F-202b）": (
+                _wc_data_rows_ok(wk_main.get("wkData"))),
+            # 第六十四轮：同一批构造器再往下一层——转换过了才轮到有效性检查，
+            # Blink 在这里的句式与 WebKit 完全不同（五句 vs 十几句）。页面与
+            # Worker 各一行，字节数那族还顺带锁住平面字节公式。
+            "页面：数据类构造器有效性层文案 == WebKit（F-205）": (
+                _wc_val_rows_ok((state.get("addMembers") or {}).get("wcVal"))),
+            "Worker：数据类构造器有效性层文案 == WebKit（F-205）": (
+                _wc_val_rows_ok(wk_main.get("wkVal"))),
+            # 成员表里 `name:arity` 是「方法的 length」，不是成员名。页面补建
+            # 过去没解析这段后缀，把 configure:1 / decode:1 / encode:1 /
+            # setHeaderValue:1 当成字面键装上了原型——WebKit 44 个原型普查 0
+            # 命中，Blink 原生也 0（Android 档实测无这些键），所以纯漏网。
+            "页面：补建原型上没有 `name:arity` 字面键（后缀已解析）": all(
+                not re.fullmatch(r"[A-Za-z]+:\d+", k)
+                for v in ((state.get("addMembers") or {}).get("iface") or {}).values()
+                if isinstance(v, dict) for k in (v.get("proto") or [])),
             "UA-CH 不存在（Safari/CriOS 均无该 API）": state["uaData"] == "ABSENT",
             "getBattery 不存在（WKWebView 无该 API）": state["hasGetBattery"] is False,
             "deviceMemory 不暴露（WKWebView 无该 API）": state["deviceMemory"] is None,
@@ -5538,20 +7396,33 @@ async def main() -> int:
                     == ("TypeError:Member WebCodecsAudioEncoderConfig.sampleRate is"
                         " required and must be an instance of unsigned long"
                         if _ios_at_least(26) else "absent")),
-            "WebCodecs：codec 矩阵 == WebKit 谓词（F-132）": (
+            "WebCodecs：codec 矩阵 == WebKit 谓词（F-132/F-146）": (
                 isinstance(state.get("wcIcs"), dict)
                 and {k: v for k, v in state["wcIcs"].items()
                      if k in ("vp8", "avc1", "hvc1", "hev1", "vp09", "vp09p2",
                               "av01", "h264", "vp9", "eAvc1", "eHevc",
-                              "eAv01", "adOpus", "adPcm", "adPcmBad")} == {
+                              "eAv01", "adOpus", "adPcm", "adPcmBad",
+                              "vp8Legacy", "vp09Single", "adFlac", "adVorbis",
+                              "adMp4a67", "adMp4a4023", "aeMp3", "aeFlac",
+                              "aeVorbis")} == {
                     "vp8": True, "avc1": True, "hvc1": True, "hev1": True,
                     "vp09": True, "vp09p2": True, "av01": False,
                     "h264": False, "vp9": False,
                     "eAvc1": True, "eHevc": True, "eAv01": False,
-                    # 26 以下 AudioDecoder 缺席，qa() 返回 'absent'
+                    # 26 以下 AudioDecoder/AudioEncoder 缺席，qa()/qae() 返回 'absent'
                     "adOpus": True if _ios_at_least(26) else "absent",
                     "adPcm": True if _ios_at_least(26) else "absent",
-                    "adPcmBad": False if _ios_at_least(26) else "absent"}),
+                    "adPcmBad": False if _ios_at_least(26) else "absent",
+                    # F-146 背离项：legacy 拼写与单位数字段按基线收紧，
+                    # flac/vorbis/mp4a 非表内 OTI/ae:mp3 按基线锚点全 no
+                    "vp8Legacy": False, "vp09Single": False,
+                    "adFlac": False if _ios_at_least(26) else "absent",
+                    "adVorbis": False if _ios_at_least(26) else "absent",
+                    "adMp4a67": False if _ios_at_least(26) else "absent",
+                    "adMp4a4023": False if _ios_at_least(26) else "absent",
+                    "aeMp3": False if _ios_at_least(26) else "absent",
+                    "aeFlac": False if _ios_at_least(26) else "absent",
+                    "aeVorbis": False if _ios_at_least(26) else "absent"}),
             "WebCodecs：VideoFrame 构造器保持原生（品牌校验未破坏）": (
                 isinstance(state.get("wcIcs"), dict)
                 and state["wcIcs"].get("vfNative") is True),
@@ -5803,12 +7674,12 @@ async def main() -> int:
                 and (state.get("protoDrop") or {}).get("mediaTrack", {})
                     .get("oncapturehandlechange") is False),
             # ---- F-104：Canvas 2D 六项缺席，filter 保留（iOS 18+） ----
-            "原型成员：CanvasRenderingContext2D 六项 Blink 专有属性缺席": (
+            "原型成员：CanvasRenderingContext2D 七项 Blink 专有属性缺席": (
                 all((state.get("protoDrop") or {}).get("canvas2d", {}).get(m) is False
                     for m in ("fontKerning", "fontStretch", "fontVariantCaps",
                               "isContextLost", "lang", "textRendering"))
                 and (state.get("protoDrop") or {}).get("canvas2dKeep", {})
-                    .get("filter") is True),
+                    .get("filter") is False),
             # ---- F-105 / F-108 / F-111 / F-112 / F-113 ----
             "原型成员：零散 Blink 成员（MediaMetadata/Recorder/Keys/Request）缺席": (
                 (state.get("protoDrop") or {}).get("mediaMetadata", {}).get("chapterInfo") is False
@@ -5888,6 +7759,8 @@ async def main() -> int:
                                       "onwebkitplaybacktargetavailabilitychanged")))(
                     (state.get("protoDrop") or {}).get("webkitHandlers"))),
             "事件处理器：onpageswap/onpagereveal 只落 body/frameset（root 仍 false，可枚举）": (
+                # BCD/WindowEventHandlers：Safari iOS 18.2 起才把这两个
+                # handler 转发到 body/frameset；更早版本应当整族缺席。
                 (lambda h: bool(h)
                     and h.get("pageswapBody") is True
                     and h.get("pagerevealBody") is True
@@ -5898,6 +7771,16 @@ async def main() -> int:
                     and h.get("frameOwn") is True
                     and h.get("bodyEnum") is True
                     and h.get("bodyNull") is None)(
+                    (state.get("protoDrop") or {}).get("webkitHandlers"))
+                if _ios_at_least(18, 2) else
+                (lambda h: bool(h)
+                    and h.get("pageswapBody") is False
+                    and h.get("pagerevealBody") is False
+                    and h.get("pageswapRoot") is False
+                    and h.get("pagerevealRoot") is False
+                    and h.get("pageswapWindow") is True
+                    and h.get("bodyOwn") is False
+                    and h.get("frameOwn") is False)(
                     (state.get("protoDrop") or {}).get("webkitHandlers"))),
             # ---- F-31：storage.estimate 为 1 GiB 且无 usageDetails ----
             "storage.estimate：quota == 1048576000 且仅 {quota, usage}": (
@@ -5930,6 +7813,18 @@ async def main() -> int:
                      "whiteBalanceMode", "width", "zoom"]
                     + (["backgroundBlur", "powerEfficient"]
                        if _ios_at_least(18) else []))),
+            # ---- F-95：Android navigator.contacts 存在面 + 行为层（合并检查）----
+            # Blink 桌面内核缺这个腿，Android 真机有 ContactsManager；这里补存在性 +
+            # 一个最小化的行为：getProperties(['id']) 应该返回一个字段数组（≥1）。
+            "navigator.contacts 存在且 CM+ 方法为 function（仅 Android）": (
+                (not is_android)  # 非 Android 直接 pass
+                or (isinstance(state.get("contacts"), dict)
+                    and state["contacts"].get("exists") is True
+                    and state["contacts"].get("CM") == "function"
+                    and state["contacts"].get("select") == "function"
+                    and state["contacts"].get("getProperties") == "function")),
+            "navigator.contacts 缺失（非 Android）": (
+                not is_android and (state.get("contacts") is None)),
             # ---- F-90：iOS 普通浏览上下文 Notification 整族缺席 ----
             # NotificationsEnabled 的 defaultValue 在 PLATFORM(IOS_FAMILY)
             # 为 false，Notification.idl / PushManager.idl / SWR+PushAPI.idl
@@ -6114,18 +8009,32 @@ async def main() -> int:
                     is True),
             # F-84：navigator.audioSession 与 window.AudioSession 同实例。
             "补成员：navigator.audioSession 为 AudioSession 单例（与接口同源）": (
-                (state.get("addMembers") or {}).get("globals", {}).get("audio", {})
-                    .get("desc") == [True, True, "function", "undefined", 0]
-                and (state.get("addMembers") or {}).get("globals", {}).get("audio", {})
-                    .get("tag") == "[object AudioSession]"
-                and (state.get("addMembers") or {}).get("globals", {}).get("audio", {})
-                    .get("same") is True
-                and (state.get("addMembers") or {}).get("globals", {}).get("audio", {})
-                    .get("own") == []
-                and (state.get("addMembers") or {}).get("globals", {}).get("audio", {})
-                    .get("type") == "auto"
-                and (state.get("addMembers") or {}).get("globals", {}).get("audio", {})
-                    .get("inst") is True),
+                (not _audio_session
+                 and (
+                     (state.get("addMembers") or {}).get("globals", {})
+                         .get("audio") in (None, "absent")
+                     or (
+                         isinstance((state.get("addMembers") or {}).get("globals", {})
+                                   .get("audio"), dict)
+                         and (state.get("addMembers") or {}).get("globals", {})
+                             .get("audio", {}).get("desc") is None
+                         and (state.get("addMembers") or {}).get("globals", {})
+                             .get("audio", {}).get("tag") is None
+                     )
+                 ))
+                or (
+                    (state.get("addMembers") or {}).get("globals", {}).get("audio", {})
+                        .get("desc") == [True, True, "function", "undefined", 0]
+                    and (state.get("addMembers") or {}).get("globals", {}).get("audio", {})
+                        .get("tag") == "[object AudioSession]"
+                    and (state.get("addMembers") or {}).get("globals", {}).get("audio", {})
+                        .get("same") is True
+                    and (state.get("addMembers") or {}).get("globals", {}).get("audio", {})
+                        .get("own") == []
+                    and (state.get("addMembers") or {}).get("globals", {}).get("audio", {})
+                        .get("type") == "auto"
+                    and (state.get("addMembers") or {}).get("globals", {}).get("audio", {})
+                        .get("inst") is True)),
             # ---- F-29 / F-30：表单控件默认字体与高度（真机 WebKit 口径）----
             "补成员：表单控件默认 system-ui 字体 + 真机控件高度": (
                 all(
@@ -6140,7 +8049,7 @@ async def main() -> int:
                     .get("form", {}).get("textarea", {}).get("h") == 32),
             "补成员：接口对象族齐全（Media/FileSystem/CSS Typed OM/Text 轨道）": (
                 all(isinstance((state.get("addMembers") or {}).get("iface", {}).get(k), dict)
-                    for k in ("AudioSession", "MediaController", "CSSValue",
+                    for k in ("MediaController", "CSSValue",
                               "CSSPrimitiveValue", "RGBColor", "Rect", "Counter",
                               "SVGPathSeg", "SVGViewSpec", "VTTRegion",
                               "ManagedMediaSource", "ManagedSourceBuffer",
@@ -6148,7 +8057,7 @@ async def main() -> int:
                               "VideoTrackList", "AudioTrackList",
                               "AudioTrackConfiguration", "FileSystemEntry",
                               "FileSystemDirectoryEntry", "FileSystemFileEntry",
-                              "FileSystemDirectoryReader", "Report", "FontFaceSet",
+                              "FileSystemDirectoryReader", "FontFaceSet",
                               "StylePropertyMapReadOnly", "CSSMathValue",
                               "CSSNumericValue", "CSSUnitValue", "CSSKeywordValue",
                               "CSSImageValue", "CSSTransformComponent",
@@ -6158,14 +8067,34 @@ async def main() -> int:
                               "TextTrack", "TextTrackCue",
                               "XMLHttpRequestProgressEvent", "MathMLMathElement",
                               "DataCue", "MediaRecorderErrorEvent",
-                              "OverconstrainedErrorEvent"))),
+                              "OverconstrainedErrorEvent"))
+                # AudioSession and Report were introduced in iOS 16.4; the
+                # injector deliberately leaves an ``absent`` marker on older
+                # profiles instead of leaking a future interface.
+                and (
+                    (
+                        isinstance((state.get("addMembers") or {}).get("iface", {})
+                                  .get("AudioSession"), dict)
+                        and isinstance((state.get("addMembers") or {}).get("iface", {})
+                                       .get("Report"), dict)
+                    ) if _report_iface else (
+                        (state.get("addMembers") or {}).get("iface", {})
+                            .get("AudioSession") == "absent"
+                        and (state.get("addMembers") or {}).get("iface", {})
+                            .get("Report") == "absent"
+                    )
+                )),
             "补成员：接口对象形态（不可枚举 / 可写 / toStringTag / 构造语义）": (
-                (state.get("addMembers") or {}).get("iface", {}).get("AudioSession")
-                    == {"len": 0, "ctor": "throw:TypeError:Illegal constructor",
-                        "noNew": "throw:TypeError:Illegal constructor",
-                        "en": False, "wr": True,
-                        "tag": "[object AudioSession]",
-                        "proto": ["constructor", "type"]}
+                (not _audio_session
+                 and (state.get("addMembers") or {}).get("iface", {}).get("AudioSession")
+                     == "absent")
+                or (
+                    (state.get("addMembers") or {}).get("iface", {}).get("AudioSession")
+                        == {"len": 0, "ctor": "throw:TypeError:Illegal constructor",
+                            "noNew": "throw:TypeError:Illegal constructor",
+                            "en": False, "wr": True,
+                            "tag": "[object AudioSession]",
+                            "proto": ["constructor", "type"]}
                 and (state.get("addMembers") or {}).get("iface", {}).get("MediaController", {})
                     .get("ctor") == "ok"
                 and (state.get("addMembers") or {}).get("iface", {}).get("MediaController", {})
@@ -6181,8 +8110,8 @@ async def main() -> int:
                     .get("ctor") == "throw:TypeError:Not enough arguments"
                 and (state.get("addMembers") or {}).get("iface", {}).get("CSSUnitValue", {})
                     .get("noNew") == "throw:TypeError:Constructor requires 'ne"
-                and (state.get("addMembers") or {}).get("iface", {}).get("DataCue", {})
-                    .get("ctor") == "throw:TypeError:Not enough arguments"),
+                    and (state.get("addMembers") or {}).get("iface", {}).get("DataCue", {})
+                        .get("ctor") == "throw:TypeError:Not enough arguments")),
             # ---- F-36：静态量（DataView.BYTES_PER_ELEMENT / RegExp legacy）----
             "静态量：DataView.BYTES_PER_ELEMENT 与 RegExp legacy 属性在位": (
                 (state.get("addMembers") or {}).get("staticAdd", {}).get("dvbpe") is True
@@ -6275,12 +8204,12 @@ async def main() -> int:
                 == ("function" if _ios_at_least(26) else "undefined")
                 and state["gGPUBufferUsage"]
                 == ("object" if _ios_at_least(26) else "undefined")),
-            # F-85：余量 40 名（WebTransport / Trusted Types / Navigation /
+            # F-85：余量 44 名（WebTransport / Trusted Types / Navigation /
             # WebCodecs 音频侧 / CSS Position-Try / Streams BYOB / CSS descriptor
             # globals / 单丁）。
             # 逐个按 BCD 精确版本判定，不按 26 一刀切——Origin 是 26.5、
             # Navigation 族是 26.2、WebTransport/BYOB 是 26.4。
-            "窗口：F-85 余量族按 iOS 精确版本门控（40 名）": (
+            "窗口：F-85 余量族按 iOS 精确版本门控（44 名）": (
                 all(
                     state["gated26"].get(n) == (want if _ios_at_least(*ver) else "undefined")
                     for n, ver, want in (
@@ -6288,6 +8217,10 @@ async def main() -> int:
                         ("WebTransportBidirectionalStream", (26, 4), "function"),
                         ("WebTransportDatagramDuplexStream", (26, 4), "function"),
                         ("WebTransportError", (26, 4), "function"),
+                        ("WebTransportDatagramsWritable", (26, 4), "function"),
+                        ("WebTransportReceiveStream", (26, 4), "function"),
+                        ("WebTransportSendStream", (26, 4), "function"),
+                        ("WebTransportSendGroup", (26, 4), "function"),
                         ("ReadableByteStreamController", (26, 4), "function"),
                         ("ReadableStreamBYOBReader", (26, 4), "function"),
                         ("ReadableStreamBYOBRequest", (26, 4), "function"),
@@ -6325,7 +8258,7 @@ async def main() -> int:
                         ("CSSPageDescriptors", (26, 0), "function"),
                         ("CSSStyleProperties", (26, 0), "function"),
                     ))
-                and len(state["gated26"]) == 40),
+                and len(state["gated26"]) == 44),
             # ---- F-40 / F-49 / F-51：对象子属性与原型方法缺口 ----
             "navigator.mediaDevices.getDisplayMedia 按 iOS 版本门控（27+ 才有）": (
                 state["mdGdm"] == ("function" if _ios_at_least(27) else "undefined")),
@@ -6554,9 +8487,12 @@ async def main() -> int:
             "平台API：真机存在面保持（WebCodecs/URLPattern/BarcodeDetector/全屏外引擎面）": (
                 all((plat.get("kept") or {}).get(n) == ["function", True]
                     for n in ("VideoDecoder", "VideoFrame", "Highlight",
-                              "BarcodeDetector", "ImageCapture",
+                              "ImageCapture",
                               "FileSystemHandle", "FileSystemFileHandle",
                               "FileSystemDirectoryHandle"))
+                and (plat.get("kept") or {}).get("BarcodeDetector")
+                == (["function", True] if _ios_at_least(17)
+                    else ["undefined", False])
                 # F-85：这批按 BCD 接口自身版本门控，低版本 profile 必须缺席
                 and all((plat.get("kept") or {}).get(n)
                         == (["function", True] if _ios_at_least(26) else ["undefined", False])
@@ -6581,8 +8517,9 @@ async def main() -> int:
                     for n in ("IdleDetector", "WebSocketStream", "ImageDecoder",
                               "FileSystemObserver", "Scheduler", "scheduler"))
                 and all((wk_main.get("platW") or {}).get(n) == "function"
-                        for n in ("VideoDecoder", "BarcodeDetector",
-                                  "WebGL2RenderingContext"))
+                        for n in ("VideoDecoder", "WebGL2RenderingContext"))
+                and (wk_main.get("platW") or {}).get("BarcodeDetector")
+                == ("function" if _ios_at_least(17) else "undefined")
                 # F-85：URLPattern 在 Worker 全局同样按版本门控
                 and (wk_main.get("platW") or {}).get("URLPattern")
                 == ("function" if _ios_at_least(26) else "undefined")),
@@ -6888,17 +8825,21 @@ async def main() -> int:
                 and eng.get("cssBadMarginTrimCond") is False
                 and eng.get("cssBadBackdropCond") is False),
             "CSS：值域边界（margin-trim: inline / blur 无单位 → 前者 true 后者 false；多函数与 || 组合 → true）": (
-                eng.get("cssMarginTrimInline") is True
+                eng.get("cssMarginTrimInline") is _css_margin
                 and eng.get("cssBackdropUnitless") is False
-                and eng.get("cssBackdropMulti") is True
-                and eng.get("cssMarginTrimCombo") is True
-                and eng.get("cssTextAutospaceCombo") is True),
+                and eng.get("cssBackdropMulti") is _css_backdrop
+                and eng.get("cssMarginTrimCombo") is _css_margin
+                and eng.get("cssTextAutospaceCombo") is _css_autospace),
             "CSS：原生判定不受影响（display: grid 真 / 非法值假）": (
                 eng.get("cssNativeTrue") is True and eng.get("cssNativeFalse") is False),
             # F-101：复合条件（and/or/not）里的 allow 项同样走改写
             "CSS：复合条件里的非前缀 allow 项（margin-trim/text-autospace）": (
-                eng.get("cssComboMarginTrim") is True
+                eng.get("cssComboMarginTrim") is _css_margin
                 and eng.get("cssComboMarginTrimBad") is False
+                # The probe intentionally uses ``or (color: red)`` for
+                # text-autospace; even on versions where the first branch is
+                # gated off, the valid color branch keeps the whole condition
+                # true (CSS.supports evaluates the boolean expression).
                 and eng.get("cssComboTextAutospace") is True
                 and eng.get("cssComboHyphens") is True),
             # F-171：font-variant-emoji 真机为预览期关闭（三态一律 false）
@@ -6934,51 +8875,29 @@ async def main() -> int:
                 and eng.get("cssHangingCssom", {}).get("viaAttr") == "last first"),
             # F-98：inline 存储 + 枚举 + computed 回读
             "CSS：WebKit 专有属性的 inline 读写 / 索引枚举 / computed 回读": (
-                f98.get("len") == 5
-                and f98.get("items") == ["color", "-webkit-backdrop-filter",
-                                         "margin-trim", "hyphens",
-                                         "-apple-pay-button-style"]
-                and f98.get("itemAt") == "-webkit-backdrop-filter"
-                and f98.get("inlineMT") == "block"
+                f98.get("len") == len(_f98_items)
+                and f98.get("items") == _f98_items
+                and f98.get("itemAt") == _f98_item_at
+                and f98.get("inlineMT") == ("block" if _css_margin else "")
                 and f98.get("inlinePay") == "black"
                 and f98.get("inlineHyphens") == "auto"
-                and f98.get("compMT") == "block"
+                and f98.get("compMT") == ("block" if _css_margin else "")
                 and f98.get("compPay") == "black"
                 and f98.get("compHyphens") == "auto"
                 and f98.get("stickyInline") == "-webkit-sticky"
                 and f98.get("stickyComp") == "sticky"
-                and f98.get("removed") == "blur(4px)"
-                and f98.get("lenAfter") == 4
+                and f98.get("removed") == ("blur(4px)" if _css_backdrop else "")
+                and f98.get("lenAfter") == len(_f98_items) - (1 if _css_backdrop else 0)
                 and f98.get("emptyIn") is False),
             # F-184：源码声明序插回 + 锚点 + 属性文本两期
             "CSS：私有项在 cssText 里按源码声明序插回原位（F-184）": (
-                f184.get("split")
-                    == "margin: 1px 2px 3px 4px; margin-trim: block;"
-                and f184.get("privLong4")
-                    == "margin-trim: block; margin: 1px 2px 3px 4px;"
-                and f184.get("anchorRemoved")
-                    == "margin-trim: block; background: blue;"
-                and f184.get("resetPriv")
-                    == "margin-trim: inline; color: red;"
-                and f184.get("rmReadd")
-                    == "color: red; margin-trim: inline;"),
+                all(f184.get(k) == v for k, v in _f184_expected.items()
+                    if k in ("split", "privLong4", "anchorRemoved",
+                             "resetPriv", "rmReadd", "splitNames"))),
             "CSS：style 属性文本两期——原文 verbatim / 重生成含尾分号（F-184）": (
-                f184.get("rawSpacing")
-                    == ["  color:red ;; margin-trim:block  ",
-                        "color: red; margin-trim: block;"]
-                and f184.get("rawThenCsom")
-                    == ["color: blue; margin-trim: block;",
-                        "color: blue; margin-trim: block;"]
-                and f184.get("privOnly")
-                    == ["margin-trim: block;", "margin-trim: block;"]
-                and f184.get("parsedRaw") == "  color : red  "
-                and f184.get("attrShText")
-                    == ["margin: 1px; margin-trim: block",
-                        "margin: 1px; margin-trim: block;"]
-                # 索引序是另一套模型：内核索引槽不可删改，私有项只能排在末尾
-                and f184.get("splitNames")
-                    == ["margin-top", "margin-right", "margin-bottom",
-                        "margin-left", "margin-trim"]),
+                all(f184.get(k) == v for k, v in _f184_expected.items()
+                    if k in ("rawSpacing", "rawThenCsom", "privOnly",
+                             "parsedRaw", "attrShText"))),
             # F-99：computed 数值序列化（LayoutUnit 1/64 / float32 / 整数档）
             "CSS：computed 长度按 WebKit 三档口径序列化": (
                 f99.get("width") == "21.4375px"
@@ -7033,14 +8952,14 @@ async def main() -> int:
                 and eng.get("cssDenyReadingFlow") is False
                 and eng.get("cssDenyHostContext") is False),
             "CSS：allow 面 6 项为 true（margin-trim/text-autospace/-webkit-backdrop-filter/-webkit-sticky/-webkit-hyphens/-apple-pay-button-style）": (
-                eng.get("cssAllowMarginTrim") is True
-                and eng.get("cssAllowTextAutospace") is True
-                and eng.get("cssAllowBackdrop") is True
+                eng.get("cssAllowMarginTrim") is _css_margin
+                and eng.get("cssAllowTextAutospace") is _css_autospace
+                and eng.get("cssAllowBackdrop") is _css_backdrop
                 and eng.get("cssAllowSticky") is True
                 and eng.get("cssAllowHyphens") is True
                 and eng.get("cssAllowApplePay") is True),
             "CSS：单参条件文本同样走双向差集": (
-                eng.get("cssAllowMarginTrimCond") is True
+                eng.get("cssAllowMarginTrimCond") is _css_margin
                 and eng.get("cssDenyInterpolateCond") is False),
             "CSS：webkitTouchCallout/webkitOverflowScrolling 属性面 + 读写回环": (
                 eng.get("tcInStyle") is True and eng.get("oscInStyle") is True

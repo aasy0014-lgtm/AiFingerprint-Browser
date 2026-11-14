@@ -109,27 +109,116 @@ _ANDROID_WORKER_DROPS = list(_ANDROID_REMOVE_WORKER_GLOBALS)
 # Keep the bridge narrow: only account-service intents are converted to their
 # HTTPS web fallback, and the server-side verification/SMS step remains intact.
 _ACCOUNT_INTENT_FALLBACK_JS = r"""(() => {
-  const KEY = '__fpwb_account_intent_fallback__';
+  // Keep the reconnect/install guard non-enumerable.  A string assignment on
+  // window becomes an own property that a page can list as an injection mark;
+  // Symbol.for keeps the guard stable across reinjection without adding a
+  // visible string key to the global object.
+  const KEY = typeof Symbol === 'function' ? Symbol.for('fpwb.accountIntent')
+                                           : '__fpwb_account_intent_fallback__';
   if (window[KEY]) return;
-  window[KEY] = true;
+  try {
+    Object.defineProperty(window, KEY, {
+      value: true, writable: false, configurable: false, enumerable: false,
+    });
+  } catch (e) {
+    try { window[KEY] = true; } catch (ignore) { return; }
+  }
+  const isAccountUrl = (raw) => {
+    if (typeof raw !== 'string' || !raw) return '';
+    let parsed;
+    try { parsed = new URL(raw, window.location.href); } catch (ignore) { return ''; }
+    if (parsed.protocol !== 'https:' ||
+        parsed.hostname.toLowerCase() !== 'accounts.google.com') return '';
+    return parsed.href;
+  };
   const toWebUrl = (raw) => {
     if (typeof raw !== 'string' || !raw.startsWith('intent://')) return '';
     const marker = raw.indexOf('#Intent');
     const body = (marker >= 0 ? raw.slice(0, marker) : raw).slice(9);
     const semi = body.indexOf(';');
     const target = semi >= 0 ? body.slice(0, semi) : body;
-    if (!target.startsWith('accounts.google.com/')) return '';
-    return 'https://' + target;
+    // The account page has used both a direct accounts.google.com target and
+    // an encoded browser_fallback_url.  Accept only the account origin, so a
+    // generic intent on a page cannot turn this bridge into an open redirect.
+    const direct = isAccountUrl('https://' + target);
+    if (direct) return direct;
+    if (marker >= 0) {
+      const intent = raw.slice(marker + 7).split(';');
+      for (const part of intent) {
+        const eq = part.indexOf('=');
+        if (eq < 0 || part.slice(0, eq) !== 'S.browser_fallback_url') continue;
+        let fallback = part.slice(eq + 1);
+        try { fallback = decodeURIComponent(fallback); } catch (ignore) {}
+        const url = isAccountUrl(fallback);
+        if (url) return url;
+      }
+    }
+    return '';
+  };
+  // Some account-page builds assign the intent URL during a later render and
+  // navigate through the anchor's default action instead of the click handler.
+  // Rewrite only account-service intent anchors as soon as they appear.  The
+  // resulting HTTPS URL keeps the server-issued query token and therefore
+  // lands on the same phone/device-verification step; it merely replaces the
+  // desktop's missing Android package hand-off.
+  const selector = 'a[href^="intent://"], [data-url^="intent://"], '
+                 + '[data-href^="intent://"]';
+  const rewriteAnchors = (root) => {
+    const scope = root && root.querySelectorAll ? root : document;
+    let nodes = [];
+    try { nodes = Array.from(scope.querySelectorAll(selector)); } catch (ignore) {}
+    // querySelectorAll does not include the root itself when a newly-added
+    // anchor is passed by MutationObserver.
+    try {
+      if (scope.nodeType === 1 && scope.matches && scope.matches(selector)) {
+        nodes.unshift(scope);
+      }
+    } catch (ignore) {}
+    for (const node of nodes) {
+      for (const attr of ['href', 'data-url', 'data-href']) {
+        const raw = node.getAttribute(attr);
+        const next = toWebUrl(raw || '');
+        if (next) node.setAttribute(attr, next);
+      }
+    }
+  };
+  rewriteAnchors(document);
+  try {
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.type === 'attributes' && record.target) {
+          rewriteAnchors(record.target);
+        }
+        for (const node of record.addedNodes || []) {
+          if (node && node.nodeType === 1) rewriteAnchors(node);
+        }
+      }
+    });
+    observer.observe(document.documentElement || document, {
+      childList: true, subtree: true, attributes: true,
+      attributeFilter: ['href', 'data-url', 'data-href'],
+    });
+  } catch (ignore) {}
+  const navigateIntent = (event) => {
+    let node = event.target;
+    while (node && node.nodeType === 1) {
+      const next = toWebUrl(node.getAttribute('href') || '') ||
+                   toWebUrl(node.getAttribute('data-url') || '') ||
+                   toWebUrl(node.getAttribute('data-href') || '');
+      if (next) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        window.location.assign(next);
+        return;
+      }
+      node = node.parentElement;
+    }
   };
   document.addEventListener('click', (event) => {
-    let node = event.target;
-    while (node && node.nodeType === 1 && node.tagName !== 'A') node = node.parentElement;
-    if (!node || node.tagName !== 'A') return;
-    const next = toWebUrl(node.getAttribute('href') || '');
-    if (!next) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    window.location.assign(next);
+    navigateIntent(event);
+  }, true);
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' || event.key === ' ') navigateIntent(event);
   }, true);
 })()"""
 
@@ -140,7 +229,8 @@ _ACCOUNT_INTENT_FALLBACK_JS = r"""(() => {
 # 最直接的传感器判据之一。
 #
 # fp-chromium 支持 CDP 虚拟传感器（Emulation.setSensorOverrideEnabled /
-# setSensorOverrideReadings，148 内核实测可用），据此按真机语义驱动：
+# setSensorOverrideReadings；_SENSOR_TYPES 五类在 148 与 152 内核均实测可用，
+# enable 与 readings 两步都返回 OK），据此按真机语义驱动：
 #   devicemotion 由内核 60Hz 轮询派发（读数更新即改变事件内容）；
 #   deviceorientation / deviceorientationabsolute 每个读数变化派发一次，
 #   因此需要按节奏更新读数才能形成「活」的事件流。
@@ -258,12 +348,15 @@ def _memory_bucket(value: Any) -> Optional[int]:
 # ---- Android WebGPU（GPUAdapterInfo）架构口径 ----
 # 真机 Android Chrome 的 WebGPU 由 Dawn/Vulkan 驱动，架构名来自 Dawn 内置
 # 的 gpu_info 数据（PCI 设备 ID → 架构映射，见 Dawn src/dawn/gpu_info.json）。
-# 依据本仓库内核（148.0.7778.215）二进制内嵌字面量实证：Qualcomm 为代际级
+# 依据本仓库内核（152.0.7977.82）二进制内嵌字面量实证（对
+# Chromium Framework 直接 grep，下述 10 个 token 各命中 1 次）：Qualcomm 为代际级
 # "adreno-4xx".."adreno-8xx"（非具体型号）；ARM 为 "midgard"/"bifrost"/
 # "valhall"/"gen-5"；Samsung 为 "rdna-1".."rdna-4"；ImgTec 为 "d-series"；
 # Huawei Maleoon 驱动按 Dawn 的 vendor/architecture 口径为
 # "huawei"/"maleoon"。
-# 非库内 GPU 返回 None（不伪造口径）。
+# 非库内 GPU 返回 None（不伪造口径）：WebGL 与 WebGPU 必须同源，猜一个
+# Qualcomm 架构会与档案声明的 Mali/PowerVR 直接矛盾，比「WebGPU 未覆盖」
+# 更糟。库内机型由 scripts 的全量映射自检保证覆盖率。
 _MALI_ARCH = {
     # 5th Gen（Dawn: 0xC/0xD/0xE0 千位段）
     "G310": "gen-5", "G615": "gen-5", "G715": "gen-5",
@@ -277,6 +370,21 @@ _MALI_ARCH = {
     "G71": "midgard", "G72": "midgard",
 }
 _XCLIPSE_ARCH = {"530": "rdna-2", "920": "rdna-2", "940": "rdna-3"}
+
+
+def _get_adreno_arch(renderer: str) -> Optional[str]:
+    """从 Adreno 字符串提取架构代号。"""
+    m = re.search(r"Adreno\s*(?:\(TM\))?\s*(\d{3,4})", renderer)
+    if m and m.group(1)[0] in "45678":
+        return f"adreno-{m.group(1)[0]}xx"
+    # 未知型号不猜测；否则 WebGL/WebGPU 交叉检查会看到一个伪造的
+    # Qualcomm 架构，而不是一个可观测的未覆盖项。
+    return None
+
+
+def _get_mali_arch(mali_model: str) -> Optional[str]:
+    """从已取证的 Mali-G 系列获取 Dawn 架构名称。"""
+    return _MALI_ARCH.get(mali_model)
 
 # F-93③：宿主上「按名字解析」的字体族清单。真机 Android 一个都没有，但
 # macOS 宿主全部有字形，字体探测（IPHey/mixvisit 的 offsetWidth 比对、
@@ -634,29 +742,43 @@ def _android_webgpu(renderer: str) -> Optional[Dict[str, str]]:
     "apple"/"metal-*"，与 Android 机型声明的 GPU 直接矛盾。规则与内核
     内置的 Dawn gpu_info 映射一致（见上方表注释）。
     """
-    if "Adreno" in renderer:
-        m = re.search(r"Adreno\s*(?:\(TM\))?\s*(\d{3,4})", renderer)
-        if m and m.group(1)[0] in "45678":
-            return {"vendor": "qualcomm", "architecture": f"adreno-{m.group(1)[0]}xx"}
-    if "Mali" in renderer:
-        m = re.search(r"Mali-(G\d+)", renderer)
-        if m and m.group(1) in _MALI_ARCH:
-            return {"vendor": "arm", "architecture": _MALI_ARCH[m.group(1)]}
-    if "Xclipse" in renderer:
+    if not renderer or not isinstance(renderer, str):
+        return None
+
+    renderer_lower = renderer.lower()
+
+    # Qualcomm Adreno (最常见：Snapdragon SoC)
+    if "adreno" in renderer_lower:
+        arch = _get_adreno_arch(renderer)
+        if arch:
+            return {"vendor": "qualcomm", "architecture": arch}
+
+    # ARM Mali（仅使用已取证的型号映射）
+    if "mali" in renderer_lower:
+        m = re.search(r"Mali[-—]?(G\d+)", renderer)
+        if m:
+            arch = _get_mali_arch(m.group(1))
+            if arch:
+                return {"vendor": "arm", "architecture": arch}
+
+    # Samsung Xclipse/RDNA
+    if "xclipse" in renderer_lower:
         m = re.search(r"Xclipse\s*(\d{3,4})", renderer)
         if m and m.group(1) in _XCLIPSE_ARCH:
             return {"vendor": "samsung", "architecture": _XCLIPSE_ARCH[m.group(1)]}
-    # Kirin 9000S1/9010/9020 的公开 WebGL 字符串为
-    # "ANGLE (HUAWEI, Maleoon 910, OpenGL ES 3.2)"。Dawn 的 gpu_info
-    # 将 Huawei PCI vendor 的这组设备统一归为 "maleoon"，不按 910
-    # 具体代号拆分；WebGL 与 WebGPU 必须保持同一厂商/架构口径。
-    if re.search(r"\bMaleoon\b", renderer, flags=re.IGNORECASE):
+
+    # Huawei Maleoon (麒麟芯片)
+    if re.search(r"\bmaleoon\b", renderer_lower):
         return {"vendor": "huawei", "architecture": "maleoon"}
-    if "PowerVR" in renderer:
-        if "DXT" in renderer or "D-Series" in renderer:
+
+    # Imagination PowerVR（仅识别已取证的字符串族）
+    if "powervr" in renderer_lower:
+        if "d-series" in renderer_lower or "dxt" in renderer_lower:
             return {"vendor": "img-tec", "architecture": "d-series"}
-        if re.search(r"\bGE\d{4}\b|Rogue", renderer):
+        if re.search(r"\bge\d{4}\b|rogue", renderer_lower):
             return {"vendor": "img-tec", "architecture": "rogue"}
+
+    # 未取证的厂商/型号保持未知，避免把桌面 GPU 猜成 Qualcomm。
     return None
 
 
@@ -792,12 +914,11 @@ _IOS_MIN_VERSIONS = {
     "HTMLSelectedContentElement": (27,),
     # 16.4+：Home Screen Web App 推送 / 通知 / 徽标 / 音频会话 / 报表
     # Notification / PushManager / PushSubscription / PushSubscriptionOptions
-    # 与 setAppBadge / clearAppBadge **不在**此表：它们整族由 pref 门控
-    # （NotificationsEnabled 在 PLATFORM(IOS_FAMILY) 为 false、
-    # PushAPIEnabled / AppBadgeEnabled 默认 false），已在
-    # _IOS_REMOVE_GLOBALS / _IOS_REMOVE_NAV_PROPS 里无条件删除。留在这里
-    # 会变成 vestigial 条目——将来有人按 16.4「放行」就会让低版本档泄漏
-    # （F-141 现象一）。
+    # 与 setAppBadge / clearAppBadge 已从本表移除（F-141 门控表卫生）：
+    # 它们整族由 pref 门控（NotificationsEnabled / PushAPIEnabled /
+    # AppBadgeEnabled 均为 false），已在 _IOS_REMOVE_GLOBALS /
+    # _IOS_REMOVE_NAV_PROPS 里无条件删除；留在版本门控表会形成 vestigial
+    # 条目，误导将来对低版本 profile「放行」导致泄漏。
     "Report": (16, 4), "AudioSession": (16, 4),
     # 标准全屏族 5 名（webkit 前缀别名 8 名无条件保留，不进表）
     "fullscreen": (16, 4), "exitFullscreen": (16, 4),
@@ -898,7 +1019,18 @@ def _ios_add_members_gated(add: Dict[str, Any], os_version: Any) -> Dict[str, An
     for key in ("protos", "statics", "constants", "handlers"):
         rows = add.get(key)
         if rows:
-            add[key] = [r for r in rows if r.get("ctor") not in drop]
+            # F-221：行级下限（`min`）用于同一接口里只在较新版本才有的成员，
+            # 例如 HTMLElement 的 headingOffset/headingReset（HeadingOffsetEnabled
+            # 是 WebKit 26 引入的）。ctor 级下限仍走 drop 集合。
+            kept = []
+            for r in rows:
+                if r.get("ctor") in drop:
+                    continue
+                minimum = r.get("min")
+                if minimum is not None and version < tuple(minimum):
+                    continue
+                kept.append(r)
+            add[key] = kept
     ifaces = add.get("interfaces")
     if ifaces:
         add["interfaces"] = {k: v for k, v in ifaces.items() if k not in drop}
@@ -1342,6 +1474,10 @@ def derive_spec(fingerprint: dict, target_os: str,
         # F-89：CSS 白名单的版本门控（低于 profile 版本的属性一律 false）
         "cssGate": (_css_version_gated(extra.get("osVersion"))
                     if target_os == "ios" else []),
+        # F-222：WebTransport 族整体接管只在 iOS 26.4+ 开启——低于该版本的
+        # profile 上这 8 个名字走 removeGlobals 删除，安装器不得把它们装回来。
+        "wt": bool(target_os == "ios" and _ios_ver is not None
+                   and _ios_ver >= (26, 4)),
         # F-163：设备声明的字体子集。宿主 macOS 的本地字体（Helvetica Neue /
         # Luminari / Galvji / InaiMathi Bold / PingFang HK Light）会经
         # `new FontFace(n, 'local("<n>")').load()` 解析成功，creepjs 的
@@ -2454,6 +2590,7 @@ var __wcCodecOk = function (codec, kind, cfg) {
 // 这里按 WebKit IDL 逐成员复刻：字典转换 → 必填 → 有效性 → 能力 → 回显。
 var __WC_RANGE_U32 = [0, 4294967295];
 var __WC_RANGE_U64 = [0, 9007199254740991];
+var __WC_RANGE_I64 = [-9007199254740991, 9007199254740991];
 // DOMString：Symbol 抛文案，其余走 String()（null → "null"、true → "true"）。
 var __wcStr = function (v) {
     if (typeof v === 'symbol') {
@@ -2859,6 +2996,624 @@ var __wcIcsKind = function (name) {
     return (name === 'AudioDecoder') ? 'ad'
          : (name === 'AudioEncoder') ? 'ae'
          : (name === 'VideoDecoder') ? 'vd' : 've';
+};
+
+// ---- 成员级文案（F-132 延伸；152 直播 × WebKit 26.5 差分实测）----
+// 探针 /tmp/fb152s/mcmat.py（68 行）、mcmat2.py（62 行：零参、有效路径、
+// 闭包态、描述符）、mcmat3.py（36 行：接收者次序、init 字典必填序）、
+// mcmat4.py（70 行：getter 接收者）。三层顺序实测为
+// 接收者 → 参数个数 → 字典/实例转换 → 原生实现，Blink 三层全是自家口径：
+//   · 原型上多 configure:1 / decode:1 / encode:1 三个键——**是我们自己造
+//     出来的**：页面侧补建过去不解析成员表里的 `name:arity` 后缀，整串当
+//     字面名装上（见 __addIfaceObj 的 members 循环）。WebKit 在 44 个原型
+//     （含 Document 237 键、CanvasRenderingContext2D 77 键）上普查为 0 键，
+//     Blink 原生同为 0（Android 档不跑 iOS 规格，实测无这些键）。
+//   · 接收者不符：Blink 一律 Illegal invocation；WebKit 逐成员给接口名。
+//   · 缺参：Blink "Failed to execute 'm' on 'I': 1 argument required…"；
+//     WebKit 裸 "Not enough arguments"。
+//   · 字典/实例转换：Blink "Failed to read the 'p' property from 'C'…"；
+//     WebKit "Member WebCodecs<C>.<p> is required and must be an instance
+//     of <T>"——与上面 isConfigSupported 用的是同一套转换器。
+// 做法是「先校验、再委托原生」的薄包装：实例形态、品牌、原型链、描述符与
+// length/name/[native code] 全部保持内核原样（实测两侧这些元数据本就相同，
+// 所以缺陷类别只有文案，不能换原型）。
+// 接收者判定用原生 state getter 当品牌探针（F-150 同一手法）：实测两侧都
+// 不认 Object.create(原型)，而 instanceof 会放行它；close/reset/flush 有
+// 副作用，不能拿空参调用当探针，getter 是唯一无副作用的品牌检查。
+var __WC_MEMBER = {
+    VideoDecoder: {
+        take: { member: 'decode', arg: 'chunk', of: 'EncodedVideoChunk' },
+        get: ['state', 'decodeQueueSize'],
+        outCb: 'WebCodecsVideoFrameOutputCallback',
+    },
+    AudioDecoder: {
+        take: { member: 'decode', arg: 'chunk', of: 'EncodedAudioChunk' },
+        get: ['state', 'decodeQueueSize'],
+        outCb: 'WebCodecsAudioDataOutputCallback',
+    },
+    VideoEncoder: {
+        take: { member: 'encode', arg: 'frame', of: 'VideoFrame' },
+        get: ['state', 'encodeQueueSize'],
+        outCb: 'WebCodecsEncodedVideoChunkOutputCallback',
+    },
+    AudioEncoder: {
+        take: { member: 'encode', arg: 'data', of: 'AudioData' },
+        get: ['state', 'encodeQueueSize'],
+        outCb: 'WebCodecsEncodedAudioChunkOutputCallback',
+    },
+};
+// ---- 构造器 init 字典（F-202；探针 /tmp/fb152s/mcinit6.py 的 A 段，
+//      108 行里 52 行属于这一族）----
+// WebKit 按 WebIDL「字典成员逆序转换」报错：Init 里 output 先声明，所以
+// error 先校验。交叉态实测坐实——`{output:1}` 报的是 error 缺失（压根没走到
+// output），`{error:1}` 报 Type error（output 没被读）。两侧口径全不同：
+//   · 必填缺失 WebKit `Member WebCodecs<I>Init.error is required and must be
+//     an instance of WebCodecsErrorCallback` / Blink `Failed to read the
+//     'error' property from '<I>Init': Required member is undefined.`
+//   · 成员在但不是函数：WebKit 裸 `Type error` / Blink `…: The given value
+//     is not a function.`
+//   · null / undefined：规范把它们当空字典，WebKit 落进「必填缺失」这一支；
+//     Blink 报 `The provided value is not of type '<I>Init'.`（数字/字符串/
+//     布尔同为这句）。数组与函数是对象 → 走空字典。
+//   · 字典成员自带 getter 且抛错：WebKit 原样透传（实测 Error: boom），
+//     Blink 已被 V8 换成 TypeError。
+// 最后一条决定了顺序：必须在把构造交回原生**之前**自己读到值，翻译原生报错
+// 永远拿不回原对象。校验过了才委托，原生仍可能报我们没料到的错，那一层
+// 继续走各站点原有的文案归一化器兜底。
+var __wcInitCheck = function (iface, args) {
+    var spec = __WC_MEMBER[iface];
+    if (!spec) { return; }
+    var dict = args[0];
+    if (dict === undefined || dict === null) { dict = {}; }
+    else if (typeof dict !== 'object' && typeof dict !== 'function') {
+        throw new TypeError('Type error');
+    }
+    var members = [['error', 'WebCodecsErrorCallback'], ['output', spec.outCb]];
+    for (var i = 0; i < members.length; i++) {
+        var member = members[i][0];
+        var v = dict[member];
+        if (v === undefined) {
+            throw new TypeError('Member WebCodecs' + iface + 'Init.' + member
+                                + ' is required and must be an instance of '
+                                + members[i][1]);
+        }
+        if (typeof v !== 'function') { throw new TypeError('Type error'); }
+    }
+};
+// ---- 数据类构造器的 init 字典（F-202b；探针 /tmp/fb152s/mcdata.py 270 行、
+//      mcdata2.py 94 行、mcdata3.py 80 行）----
+// EncodedVideoChunk / EncodedAudioChunk / AudioData / VideoFrame 在内核里是
+// 原生全局，也没有 _IOS_ADD_SPEC 条目（没有 repair 接管点可挂），所以本层
+// 自己 Proxy 这四个全局构造器。
+// 与 F-202 的做法相反：这里**不先校验、而是把原生的报错翻成 WebKit 的句子**。
+// 依据是 mcdata2 的四条 readOrder——两侧读取字典成员的顺序逐字节相同
+// （AudioData 是 data,format,numberOfChannels,numberOfFrames,sampleRate,
+// timestamp；chunk 是 data,duration,timestamp,type），交叉态 x.* 也和该序
+// 吻合，说明 WebIDL「字典成员逆序转换」两家都照做。既然同序，翻译原生报错
+// 天然落在 WebKit 也会报的那个成员上，而透传原字典意味着成功路径一次成员都
+// 不多读（先校后委托则每人多读一次）。getter 抛出的异常两侧本来就都是透传
+// （实测 Error: boom / boom2 同串），不需要靠预读来保。
+// 枚举**集合**两侧也一致（mcdata3：AudioSampleFormat 只有 u8/s16/s32/f32，
+// VideoPixelFormat 七个值，Encoded*ChunkType 两个值），所以把「不是合法枚举值」
+// 翻成 Type error 不改变任何一次构造的成败；唯一的能力差是 I444（WebKit 落
+// NotSupportedError、内核直接接受），那句不是文案问题，另立。
+// 只翻实测「两侧都拒」的那几种句式：表里没写的成员、以及成败不同的句子
+// （chunk 的 timestamp 在 WebKit 是选填、VideoFrameInit 的数值成员 WebKit 不
+// 按 [EnforceRange] 校、`Invalid init data` 那一整族有效性报错）一律原样抛回，
+// 不猜——猜错就是把 WebKit 不会报的错报出来。
+var __WC_DATA = {
+    EncodedVideoChunk: {
+        pos: 0,
+        // chunk 的 timestamp 实测在 WebKit 是选填（缺失得到 0），内核按必填。
+        // 这一条是成败差，翻文案翻不掉：只能按 WebKit 的读取序把四个成员各读
+        // 一次、缺 timestamp 就补 0，拿这份干净字典委托原生。顺带让 getter
+        // 仍然每人只被调一次、序也和 WebKit 一致。
+        order: ['data', 'duration', 'timestamp', 'type'],
+        tsFix: 0,
+        dicts: {
+            EncodedVideoChunkInit: {
+                label: 'WebCodecsEncodedVideoChunkInit',
+                first: 'data',
+                members: {
+                    data: ['(ArrayBufferView or ArrayBuffer)', 't'],
+                    duration: ['unsigned long long', 'r'],
+                    timestamp: ['long long', 'r'],
+                    type: ['WebCodecsEncodedVideoChunkType', 't'],
+                },
+            },
+        },
+    },
+    EncodedAudioChunk: {
+        pos: 0,
+        order: ['data', 'duration', 'timestamp', 'type'],
+        tsFix: 0,
+        dicts: {
+            EncodedAudioChunkInit: {
+                label: 'WebCodecsEncodedAudioChunkInit',
+                first: 'data',
+                members: {
+                    data: ['(ArrayBufferView or ArrayBuffer)', 't'],
+                    duration: ['unsigned long long', 'r'],
+                    timestamp: ['long long', 'r'],
+                    type: ['WebCodecsEncodedAudioChunkType', 't'],
+                },
+            },
+        },
+    },
+    AudioData: {
+        pos: 0,
+        dicts: {
+            // AudioDataInit 不带 WebCodecs 前缀（同 §71 的记录；codec 的
+            // Init 带，这里以实测为准）。
+            AudioDataInit: {
+                label: 'AudioDataInit',
+                first: 'data',
+                members: {
+                    data: ['(ArrayBufferView or ArrayBuffer)', 't'],
+                    format: ['AudioSampleFormat', 't'],
+                    numberOfChannels: ['unsigned long', 'r'],
+                    numberOfFrames: ['unsigned long', 'r'],
+                    // sampleRate 在 WebKit 是 float：越界它不报（落到有效性
+                    // 层），只有非有限值这一句对得上。
+                    sampleRate: ['float', 'f'],
+                    timestamp: ['long long', 'r'],
+                },
+            },
+        },
+    },
+    VideoFrame: {
+        pos: 1,
+        dicts: {
+            VideoFrameBufferInit: {
+                label: 'VideoFrameBufferInit',
+                members: {
+                    codedHeight: ['unsigned long', 'r'],
+                    codedWidth: ['unsigned long', 'r'],
+                    duration: ['unsigned long long', 'r'],
+                    format: ['VideoPixelFormat', 't'],
+                    timestamp: ['long long', 'r'],
+                    // 这两个也是实测补的：colorSpace 是非对象**或**里面的枚举
+                    // 不对，WebKit 都只回一句裸 Type error；visibleRect 同理。
+                    colorSpace: ['VideoColorSpace', 't'],
+                    visibleRect: ['DOMRectInit', 't'],
+                },
+            },
+            // 图像形（第二个参数是 VideoFrameInit）只翻两侧都拒的两条。
+            // 它的 timestamp/duration 在 WebKit 不按 [EnforceRange] 校
+            // （'x'、-1、Infinity 都能构造），那是成败差不是文案差。
+            VideoFrameInit: {
+                label: 'VideoFrameInit',
+                members: {
+                    alpha: ['AlphaOption', 't'],
+                    visibleRect: ['DOMRectInit', 't'],
+                },
+            },
+        },
+    },
+};
+var __wcDataRange = function (type) {
+    return type === 'unsigned long' ? __WC_RANGE_U32
+        : type === 'unsigned long long' ? __WC_RANGE_U64 : __WC_RANGE_I64;
+};
+// 数值成员：WebKit 的句子带实际值，内核的句子不带，所以拿回原值重算。
+// 复用 __wcRange 的显示口径（NaN / Infinity 的字面量两侧实测相同）。
+var __wcDataNumMsg = function (rule, raw) {
+    var r = __wcDataRange(rule[0]);
+    try {
+        __wcRange(raw, rule[0], r[0], r[1]);
+    } catch (e) {
+        return e.message;
+    }
+    return null;
+};
+// 转换层句式：字典本身、必填序、类型与枚举、数值区间。认不出来返回 null。
+var __wcDataConv = function (name, spec, msg, args) {
+    if (msg.indexOf('argument required, but only') >= 0) {
+        return new TypeError('Not enough arguments');
+    }
+    if (msg === 'VideoFrameInit must provide timestamp') {
+        return new TypeError('timestamp is not provided');
+    }
+    var m = /^The provided value is not of type '([^']*)'\.$/.exec(msg);
+    if (m) {
+        // 参数本身不是字典：原始值两侧都拒；null/undefined 只有内核拒，
+        // WebKit 把它们当空字典，落进「第一个必填成员缺失」那一句。
+        // VideoFrame 的参数字典在 args[1]，第一个参数是联合类型——非字典
+        // 值（含 null）在 WebKit 那边统一就是 Type error。
+        var dict = spec.dicts[m[1]];
+        var raw = args[spec.pos];
+        if (dict && dict.first && (raw === null || raw === undefined)) {
+            return new TypeError('Member ' + dict.label + '.' + dict.first
+                                + ' is required and must be an instance of '
+                                + dict.members[dict.first][0]);
+        }
+        return new TypeError('Type error');
+    }
+    m = /^Failed to read the '([^']+)' property from '([^']+)': (.*)\.$/.exec(msg);
+    if (!m) { return null; }
+    var dict = spec.dicts[m[2]];
+    var rule = dict && dict.members[m[1]];
+    if (!rule) { return null; }
+    var why = m[3];
+    if (why === 'Required member is undefined') {
+        return new TypeError('Member ' + dict.label + '.' + m[1]
+                            + ' is required and must be an instance of '
+                            + rule[0]);
+    }
+    if (rule[1].indexOf('t') >= 0
+            && (why.indexOf('The provided value is not of type ') === 0
+                || /^The provided value '[^']*' is not a valid enum value of type /
+                    .test(why)
+                // 嵌套字典成员（colorSpace）失败时内核把整句套了两层，WebKit
+                // 不看里面——实测九种 colorSpace 取值一律裸 Type error。
+                || why.indexOf('Failed to read the ') === 0)) {
+        return new TypeError('Type error');
+    }
+    if (rule[1] === 'f' && why === 'The provided float value is non-finite') {
+        return new TypeError('The provided value is non-finite');
+    }
+    if (rule[1] === 'r'
+            && (why === 'Value is outside the ' + "'" + rule[0] + "' value range"
+                || why === 'Value is infinite and not of type ' + "'" + rule[0] + "'"
+                || why === 'Value is not of type ' + "'" + rule[0] + "'")) {
+        var shown = __wcDataNumMsg(rule, args[spec.pos] && args[spec.pos][m[1]]);
+        if (shown) { return new TypeError(shown); }
+    }
+    return null;
+};
+// ---- F-205：有效性层 ----
+// 转换过了之后还有一层「字典内容合不合逻辑」的校验。WebKit 这一族只有五句
+// 话，而且选哪一句取决于**失败的是哪类成员**，不是失败的具体原因（实测见
+// docs §74）：AudioData 全部收成 Invalid init data；VideoFrame buffer 形的
+// 尺寸/矩形并到 buffer init is not valid，只有矩形宽高本身不合法单列
+// overrideRect is not valid；图像形不分原因一律 VideoFrameInit is not valid；
+// 字节不够那一句两边都要报实际数与需要数。
+// 所以照旧只搬实测「两侧都拒」的分支：内核收了而 WebKit 拒（或反之）的那些
+// 是成败差，翻文案救不回来——我们手里没有实例可以伪造。
+var __wcIsBufSrc = function (x) {
+    if (!x || (typeof x !== 'object' && typeof x !== 'function')) { return false; }
+    var s = Object.prototype.toString.call(x);
+    if (s === '[object ArrayBuffer]' || s === '[object SharedArrayBuffer]') {
+        return true;
+    }
+    try { return ArrayBuffer.isView(x); } catch (e) { return false; }
+};
+// 平面字节数：Y = w*h，两个色度平面各 ceil(w/2)*ceil(h/2)（I420A 再加一个
+// 与 Y 同尺寸的 alpha 面），四通道格式 = w*h*4。实测六个格式 × 六档尺寸，
+// 与 WebKit 印在句子里的那个数逐一对上。I444 之类 WebKit 本就不支持
+// （F-210），返回 -1 表示不猜。
+var __wcVfNeed = function (fmt, cw, ch) {
+    if (!(cw > 0) || !(ch > 0)) { return -1; }
+    var y = cw * ch;
+    var c = Math.ceil(cw / 2) * Math.ceil(ch / 2);
+    if (fmt === 'I420' || fmt === 'NV12') { return y + 2 * c; }
+    if (fmt === 'I420A') { return y + 2 * c + y; }
+    if (fmt === 'RGBA' || fmt === 'BGRA' || fmt === 'RGBX') { return y * 4; }
+    return -1;
+};
+var __wcByteLen = function (x) {
+    var n = x && x.byteLength;
+    return (typeof n === 'number' && isFinite(n) && n >= 0) ? n : -1;
+};
+var __wcDataValid = function (name, msg, args) {
+    if (name === 'AudioData') {
+        if (/^(data is too small: needs \d+ bytes, received \d+\.$|numberOfChannels must be greater than 0\.$|numberOfChannels exceeds supported implementation limits|numberOfFrames must be greater than 0\.$|numberOfFrames exceeds supported implementation limits|AudioData allocation size exceeds implementation limits)/
+                .test(msg)) {
+            return new TypeError('Invalid init data');
+        }
+        // 内核的 sampleRate 除了 float 还叠一层实现上限（3000~768000，并把
+        // 值截到 int32），WebKit 只要求「> 0」。所以只改写下界这一半：
+        // 1、2、true、1e-9 这些 WebKit 能构造成功的，交回原生，一个字都不动。
+        if (/^sampleRate is outside of supported implementation limits/.test(msg)) {
+            var sr;
+            try { sr = Number(args[0] && args[0].sampleRate); }
+            catch (e) { return null; }
+            if (!(sr > 0)) { return new TypeError('Invalid init data'); }
+        }
+        return null;
+    }
+    if (name !== 'VideoFrame') { return null; }
+    var img = args.length >= 2 && !__wcIsBufSrc(args[0]);
+    var d = args.length >= 2 ? args[1] : args[0];
+    if (msg.indexOf('Invalid visibleRect. ') === 0) {
+        if (img) { return new TypeError('VideoFrameInit is not valid'); }
+        if (/^Invalid visibleRect\. (width|height) must be nonzero\.$/.test(msg)) {
+            return new TypeError('overrideRect is not valid');
+        }
+        return new TypeError('buffer init is not valid');
+    }
+    if (img) {
+        // 图像形只认实测到的这三类；别的（含 F-204② 的源状态）不动。
+        if (/^display(Width|Height) (specified without|must be nonzero)/.test(msg)) {
+            return new TypeError('VideoFrameInit is not valid');
+        }
+        return null;
+    }
+    if (/^(coded|display)(Width|Height) must be nonzero\.$/.test(msg)) {
+        return new TypeError('buffer init is not valid');
+    }
+    if (msg === 'data is not large enough.') {
+        var cw, ch, fmt;
+        try {
+            cw = d.codedWidth >>> 0;
+            ch = d.codedHeight >>> 0;
+            fmt = String(d.format);
+        } catch (e2) { return null; }
+        var need = __wcVfNeed(fmt, cw, ch);
+        var got = __wcByteLen(args[0]);
+        // 数字要回读**交出去的那份参数**，不再碰页面原始的 getter 第二次；
+        // 读不出来就交回原生，宁可留一行差异也不造一个 WebKit 不会报的数。
+        if (need > 0 && got >= 0) {
+            return new TypeError('Data is too small ' + got + ' / ' + need);
+        }
+    }
+    return null;
+};
+// 认不出来的句式返回 null，调用方把原生异常原样抛回去。
+var __wcDataMsg = function (name, e, args) {
+    // 内核把两类上限判成 NotSupportedError（sampleRate、numberOfChannels），
+    // WebKit 那一句仍是 TypeError，所以两种异常都进得来。
+    if (!e || (e.name !== 'TypeError' && e.name !== 'NotSupportedError')) {
+        return null;
+    }
+    var msg = String(e.message || '');
+    var pre = "Failed to construct '" + name + "': ";
+    if (msg.indexOf(pre) !== 0) {
+        if (name === 'VideoFrame'
+                && msg === 'VideoFrameInit must provide timestamp') {
+            // 这一句内核没带 Failed to construct 前缀（实测）。
+            return new TypeError('timestamp is not provided');
+        }
+        return null;
+    }
+    msg = msg.slice(pre.length);
+    var spec = __WC_DATA[name];
+    if (!spec) { return null; }
+    if (e.name === 'TypeError') {
+        var c = __wcDataConv(name, spec, msg, args);
+        if (c) { return c; }
+    }
+    return __wcDataValid(name, msg, args);
+};
+// 干净字典：按 WebKit 的序读一遍，缺 timestamp 补 0（见表内 tsFix 注释）。
+var __wcDataSnap = function (args, spec) {
+    var d = args[0];
+    // null 的 typeof 也是 object，但它不是字典——交回原参数让原生报错，
+    // 再由 __wcDataMsg 翻成「第一个必填成员缺失」（WebKit 把 null 当空字典）。
+    if (d === null || d === undefined
+            || (typeof d !== 'object' && typeof d !== 'function')) {
+        return args;
+    }
+    var out = {}, i;
+    for (i = 0; i < spec.order.length; i++) { out[spec.order[i]] = d[spec.order[i]]; }
+    if (out.timestamp === undefined) { out.timestamp = spec.tsFix; }
+    return [out];
+};
+var __wcDataTaken = function (name, C) {
+    // 幂等：SW 的 defer 安装器会反复重跑整层，第二次再把 Proxy 套在 Proxy 上
+    // 虽然结果相同，但会把接管次数留在栈里。接过的构造器报 WebKit 的句子，
+    // 没接过的报内核的句子——用 {}/空参这一次构造的报错来分辨（四个类在这一
+    // 句上两侧都抛，且抛在转换层，没有任何副作用）。
+    try {
+        new C({});
+    } catch (e) {
+        var msg = String((e && e.message) || '');
+        if (name === 'VideoFrame') { return msg === 'Type error'; }
+        return msg.indexOf(' is required and must be an instance of ') >= 0;
+    }
+    return false;
+};
+var __wcPatchDataCtors = function () {
+    if (!D || !D.ios) { return; }
+    Object.keys(__WC_DATA).forEach(function (name) {
+        try {
+            var C = self[name];
+            if (typeof C !== 'function' || !C.prototype) { return; }
+            if (__wcDataTaken(name, C)) { return; }
+            var spec = __WC_DATA[name];
+            var out = new Proxy(C, {
+                apply: function () {
+                    // 实测 WebKit 对 `AudioData(init)` 报的是这句（内核是
+                    // Please use the 'new' operator 长句）。
+                    throw new TypeError("Constructor requires 'new' operator");
+                },
+                construct: function (t, args) {
+                    if (!args.length) { throw new TypeError('Not enough arguments'); }
+                    var use = spec.order ? __wcDataSnap(args, spec) : args;
+                    try {
+                        return Reflect.construct(C, use, t);
+                    } catch (e) {
+                        // 翻译用的是**委托出去的那份参数**：chunk 那两类交出去
+                        // 的是干净字典，数值成员要回读就落在这份 plain 对象上，
+                        // 不会再碰页面原始的 getter。
+                        throw __wcDataMsg(name, e, use) || e;
+                    }
+                },
+            });
+            try { __maskNative(out, name, null, true); } catch (e2) {}
+            var gd = Object.getOwnPropertyDescriptor(self, name) || {};
+            try {
+                Object.defineProperty(self, name, {
+                    value: out,
+                    writable: gd.writable !== false,
+                    enumerable: !!gd.enumerable,
+                    configurable: gd.configurable !== false,
+                });
+            } catch (e3) {}
+            try {
+                Object.defineProperty(C.prototype, 'constructor', {
+                    value: out, writable: true,
+                    enumerable: false, configurable: true,
+                });
+            } catch (e4) {}
+        } catch (e) {}
+    });
+};
+// close/reset 只有接收者一层（多余参数两侧都忽略）。flush 不在那一层里：实测
+// 两侧 `flush.call({})` 都直接返回 Promise，接收者要等 promise 内部才校验，
+// 同步套守卫反而会造出新差异——本层只改写它的拒绝值（见 __wcWrapFlush）。
+var __WC_PLAIN = ['close', 'reset'];
+// ---- 闭合 / 未配置态（F-203；同一探针的 B、C 段）----
+// WebKit 只有两档，且 decode 在闭合态报的也是「未配置」而不是「已闭合」：
+//   · configure/reset/close：state === 'closed' → `<I> is closed`
+//   · decode/encode/flush：state !== 'configured' → `<I> is not configured`
+// Blink 给的是 `Failed to execute 'm' on 'I': Cannot call 'x' on a
+// closed|unconfigured codec.`，内层动词还写错（152 实测 decoder 的 configure
+// 报 'decode'），所以不能搬它的措辞，只能自己读 state。state 用原生 getter
+// 读：包装后的 P.state 会绕回我们自己的函数，probeGet 是接管前抓的那一个。
+var __wcStateOf = function (probeGet, recv) {
+    try { return probeGet.call(recv); } catch (e) { return undefined; }
+};
+var __wcStateErr = function (iface, closed) {
+    return new DOMException(iface + (closed ? ' is closed'
+                                           : ' is not configured'),
+                            'InvalidStateError');
+};
+var __wcRecvOk = function (probeGet, recv) {
+    try { probeGet.call(recv); return true; } catch (e) { return false; }
+};
+var __wcRecvMsg = function (iface, member) {
+    return new TypeError('Can only call ' + iface + '.' + member
+                         + ' on instances of ' + iface);
+};
+var __wcWrapConfigure = function (iface, native, probeGet) {
+    var fn = function (config) {
+        if (!__wcRecvOk(probeGet, this)) { throw __wcRecvMsg(iface, 'configure'); }
+        if (!arguments.length) { throw new TypeError('Not enough arguments'); }
+        // 与 isConfigSupported 同一张转换表：必填成员按字典名字典序报错，
+        // 区间越界报 Value NaN is outside the range […]。
+        __wcConv[iface]('WebCodecs' + iface + 'Config', __wcDict(config));
+        if (__wcStateOf(probeGet, this) === 'closed') {
+            throw __wcStateErr(iface, true);
+        }
+        return native.apply(this, arguments);
+    };
+    return __maskNative(fn, 'configure');
+};
+var __wcWrapTake = function (iface, spec, native, probeGet) {
+    var member = spec.member;
+    var fn = function (arg) {
+        if (!__wcRecvOk(probeGet, this)) { throw __wcRecvMsg(iface, member); }
+        if (!arguments.length) { throw new TypeError('Not enough arguments'); }
+        var C = self[spec.of];
+        // 实测 WebKit 在参数文案里给这些接口名加 WebCodecs 前缀（字典、
+        // 回调、实例类型同一规则）。拿不到构造器就交给原生，不自己造错。
+        if (typeof C === 'function' && !(arg instanceof C)) {
+            throw new TypeError("Argument 1 ('" + spec.arg + "') to " + iface
+                                + '.' + member + ' must be an instance of WebCodecs'
+                                + spec.of);
+        }
+        // 闭合态在这里也报「未配置」（F-203 实测），所以判的不是 closed。
+        if (__wcStateOf(probeGet, this) !== 'configured') {
+            throw __wcStateErr(iface, false);
+        }
+        return native.apply(this, arguments);
+    };
+    return __maskNative(fn, member);
+};
+var __wcWrapPlain = function (iface, member, native, probeGet) {
+    var fn = function () {
+        if (!__wcRecvOk(probeGet, this)) { throw __wcRecvMsg(iface, member); }
+        if (__wcStateOf(probeGet, this) === 'closed') {
+            throw __wcStateErr(iface, true);
+        }
+        return native.apply(this, arguments);
+    };
+    return __maskNative(fn, member);
+};
+// flush：接收者与参数都不动（动了就造出新差异，见 __WC_PLAIN 上方注释），
+// 只在拒绝值落回页面之前改写文案。认不出内核那句 codec 措辞就原样抛回去，
+// 品牌错误之类的拒绝不参与翻译。
+var __wcWrapFlush = function (iface, native) {
+    var fn = function () {
+        var p = native.apply(this, arguments);
+        if (!p || typeof p.then !== 'function') { return p; }
+        return p.then(undefined, function (e) {
+            var msg = (e && e.message) || '';
+            if (e && e.name === 'InvalidStateError'
+                    && (msg.indexOf('on a closed codec') >= 0
+                        || msg.indexOf('on an unconfigured codec') >= 0)) {
+                throw __wcStateErr(iface, false);
+            }
+            throw e;
+        });
+    };
+    return __maskNative(fn, 'flush');
+};
+// getter 只翻译原生自己的报错，不猜实现：品牌不符时 Blink 抛裸
+// Illegal invocation，换成 WebKit 的接口名文案；其余异常原样透传。
+var __wcWrapGetter = function (iface, prop, native) {
+    var fn = function () {
+        try {
+            return native.call(this);
+        } catch (e) {
+            if (e && e.message === 'Illegal invocation') {
+                throw new TypeError('The ' + iface + '.' + prop
+                                    + ' getter can only be used on instances of '
+                                    + iface);
+            }
+            throw e;
+        }
+    };
+    return __maskNative(fn, 'get ' + prop);
+};
+var __wcPatchMembers = function () {
+    if (!D || !D.ios) { return; }
+    Object.keys(__WC_MEMBER).forEach(function (iface) {
+        try {
+            var P = self[iface] && self[iface].prototype;
+            if (!P) { return; }
+            var sd = Object.getOwnPropertyDescriptor(P, 'state');
+            if (!sd || typeof sd.get !== 'function') { return; }
+            var probeGet = sd.get;
+            // 幂等：SW 的 defer 安装器会反复重跑整层。已被接管的 state
+            // getter 抛 WebKit 文案，未接管的抛 Illegal invocation。
+            var taken = false;
+            try { probeGet.call({}); }
+            catch (e) { taken = String((e && e.message) || '').indexOf('Illegal invocation') !== 0; }
+            if (taken) { return; }
+            var spec = __WC_MEMBER[iface];
+            var wrapOne = function (member) {
+                var d = Object.getOwnPropertyDescriptor(P, member);
+                if (!d || typeof d.value !== 'function') { return; }
+                var impl = (member === 'configure')
+                    ? __wcWrapConfigure(iface, d.value, probeGet)
+                    : (member === spec.take.member
+                        ? __wcWrapTake(iface, spec.take, d.value, probeGet)
+                        : (member === 'flush'
+                            ? __wcWrapFlush(iface, d.value)
+                            : __wcWrapPlain(iface, member, d.value, probeGet)));
+                try {
+                    Object.defineProperty(P, member, {
+                        value: impl,
+                        writable: d.writable,
+                        enumerable: d.enumerable,
+                        configurable: d.configurable,
+                    });
+                } catch (e) {}
+            };
+            ['configure', spec.take.member, 'flush']
+                .concat(__WC_PLAIN).forEach(wrapOne);
+            spec.get.forEach(function (prop) {
+                var d = Object.getOwnPropertyDescriptor(P, prop);
+                if (!d || typeof d.get !== 'function') { return; }
+                try {
+                    Object.defineProperty(P, prop, {
+                        get: __wcWrapGetter(iface, prop, d.get),
+                        set: d.set,
+                        enumerable: d.enumerable,
+                        configurable: d.configurable,
+                    });
+                } catch (e) {}
+            });
+        } catch (e) {}
+    });
+    // 这里曾有一段「删掉 configure:1 / decode:1 / encode:1」的兜底（还要挂
+    // queueMicrotask / DOMContentLoaded / load 重跑，因为键出现在
+    // document-start 之后的一个微任务里）。那条时序观察是真的，成因是错的：
+    // 装键的是页面补建自己不解析 `name:arity`（见 __addIfaceObj），不是内核。
+    // 解析修好后键不再产生，兜底删除一并撤掉——留着就是一段永远不会命中的
+    // 代码，还会把「为什么没有键」这个结论再次藏起来。
 };
 """
 
@@ -9087,7 +9842,847 @@ _CSP_SRC = (_CSP_SRC
           .replace("__CSP_F_NAMES__", json.dumps(_CSP_F_NAMES))
           .replace("__CSP_G_NAMES__", json.dumps(_CSP_G_NAMES)))
 
+_WT_SRC = r"""
+// ---- F-222：WebTransport 族（WebKit 26.4 起的 8 个接口）----
+// Blink 只实现其中 4 个（WebTransport / BidirectionalStream /
+// DatagramDuplexStream / Error），且每个都与 WebKit 有口径差：品牌错误文案
+// （Illegal invocation vs "Can only call X.m on instances of X"）、
+// maxDatagramSize（1024 vs 65535）、缺 supportsReliableOnly、多出 writable /
+// incomingMaxBufferedDatagrams / outgoingMaxBufferedDatagrams、构造函数消息
+// 前缀、WebTransportError 的 toStringTag 与 instanceof、以及 4 个整族缺席的
+// 类。逐项真值见 /tmp/f388–/tmp/f401。
+//
+// 整体接管而非按表补成员：`__addIfaceObj` 表达不了「某些成员 reject 而非
+// throw」「选项字典先于 URL 校验」「实例零 own 属性」这些形态。故这里自带
+// 一套安装器，模块末尾调用一次。
+var __wtInstall = function () {
+    var g = (typeof self !== 'undefined' && self) ? self : window;
+    if (!g || typeof g.WebTransport !== 'function') { return; }
+    if (typeof WeakMap === 'undefined' || typeof Reflect === 'undefined') { return; }
+    var mask = __maskNative;
+    var getOwn = Object.getOwnPropertyDescriptor;
+    var defineProp = Object.defineProperty;
 
+    var defv = function (o, n, v, w, e, c) {
+        try {
+            defineProp(o, n, {
+                value: v,
+                writable: (w === undefined) ? true : !!w,
+                enumerable: !!e,
+                configurable: (c === undefined) ? true : !!c,
+            });
+            return true;
+        } catch (x) { return false; }
+    };
+    var defg = function (o, n, getter, setter) {
+        try {
+            var d = { get: getter, enumerable: true, configurable: true };
+            if (setter) { d.set = setter; }
+            defineProp(o, n, d);
+            return true;
+        } catch (x) { return false; }
+    };
+    // 方法一律是数据属性（可写、可枚举、可配置），length 恒 0（真机实测
+    // close/create*/getStats/createWritable 全部 length 0）。
+    var defm = function (o, n, fn) {
+        try { defv(fn, 'length', 0, false, false, true); } catch (x) {}
+        return defv(o, n, mask(fn, n), true, true, true);
+    };
+
+    // WebKit 的接收者校验文案（/tmp/f392、/tmp/f393 逐成员实测）：
+    //   getter → The X.m getter can only be used on instances of X
+    //   setter → The X.m setter can only be used on instances of X
+    //   方法   → Can only call X.m on instances of X
+    // Blink 侧统一是 Illegal invocation，检测站一行即可判假。
+    var BERR = function (iface, member, kind) {
+        if (kind === 'method') {
+            return new TypeError('Can only call ' + iface + '.' + member
+                                 + ' on instances of ' + iface);
+        }
+        return new TypeError('The ' + iface + '.' + member + ' ' + kind
+                             + ' can only be used on instances of ' + iface);
+    };
+    var rej = function (e) { return Promise.reject(e); };
+
+    // JSC 的符号转换文案是 'Cannot convert a symbol to a number/string'，
+    // V8 是 'Cannot convert a Symbol value to ...'，目标文案逐字对齐 JSC。
+    var tonum = function (v) {
+        try { return +(v); } catch (e) {
+            if (typeof v === 'symbol') {
+                throw new TypeError('Cannot convert a symbol to a number');
+            }
+            throw e;
+        }
+    };
+    // 注意 String(Symbol()) 在 ES2015+ 不抛（返回 'Symbol()'），但 WebIDL 的
+    // ToString 抛——必须显式判类型，不能靠 try/catch。
+    var tostr = function (v) {
+        if (typeof v === 'symbol') {
+            throw new TypeError('Cannot convert a symbol to a string');
+        }
+        return String(v);
+    };
+
+    // ---- WebIDL 转换（逐项按 /tmp/f396–/tmp/f399 实测表建模）----
+    // [Clamp] unsigned long：NaN→0、负数→0、超界→4294967295、半数取偶
+    // （2.5→2、3.5→4 是 JSC 的 round-half-even，不是 V8 的 ToUint32）。
+    var toULongClamp = function (v) {
+        var n = tonum(v);
+        if (n !== n || n <= 0) { return 0; }
+        if (n >= 4294967295) { return 4294967295; }
+        var f = Math.floor(n);
+        var d = n - f;
+        if (d > 0.5 || (d === 0.5 && f % 2 === 1)) { f += 1; }
+        return f;
+    };
+    // unsigned short?（anticipatedConcurrentIncoming*Streams）：null/undefined
+    // 保持 null，其余按 uint16 回绕（65537→1）。
+    var toU16null = function (v) {
+        if (v === null || v === undefined) { return null; }
+        var n = tonum(v);
+        if (n !== n || !isFinite(n)) { return 0; }
+        n = Math.trunc(n) % 65536;
+        if (n < 0) { n += 65536; }
+        return n;
+    };
+    // unrestricted double?（incomingMaxAge/outgoingMaxAge）：0/-0/''/false/null
+    // 一律读回 null；负数、NaN、-Infinity → RangeError('Bad value')。
+    var toMaxAge = function (v) {
+        if (v === null || v === undefined) { return null; }
+        var n = tonum(v);
+        if (n !== n || n < 0) { throw new RangeError('Bad value'); }
+        return n === 0 ? null : n;
+    };
+    // double，下限 1（incoming/outgoingHighWaterMark）：0/0.5/''/true/false/null
+    // → 1；负数与 NaN → RangeError('Bad value')。失败时保留旧值。
+    var toHwm = function (v) {
+        var n = tonum(v);
+        if (n !== n || n < 0) { throw new RangeError('Bad value'); }
+        return (n < 1) ? 1 : n;
+    };
+    // long long（sendOrder）：NaN/±Infinity→0，按 64 位回绕（2**70→0）。
+    var toLL = function (v) {
+        var n = tonum(v);
+        if (n !== n || !isFinite(n)) { return 0; }
+        n = Math.trunc(n);
+        // |n| < 2**53 时原值即结果；再走一次 2**64 取模会因浮点精度把 -1
+        // 舍成 2**64（实测 -1 → 0）。
+        if (n > -9007199254740992 && n < 9007199254740992) { return n; }
+        n = n % 18446744073709551616;
+        if (n < 0) { n += 18446744073709551616; }
+        if (n >= 9223372036854775808) { n -= 18446744073709551616; }
+        return n;
+    };
+
+    // 实例状态记账。真机实例自身零 own 属性（/tmp/f392 实测），内部槽读不到，
+    // WeakMap 是唯一不落痕迹的存法。__slotHas 在这里不可用——它把
+    // Object.create(proto) 判为合格，而 WebKit 对后者逐成员抛品牌错。
+    var ST = new WeakMap();
+    var stOf = function (x) {
+        if (x === null || x === undefined) { return null; }
+        var t = typeof x;
+        if (t !== 'object' && t !== 'function') { return null; }
+        try { return ST.get(x) || null; } catch (e) { return null; }
+    };
+    var order = function (proto, names) {
+        try {
+            var descs = {};
+            var have = Object.getOwnPropertyNames(proto);
+            for (var i = 0; i < have.length; i++) {
+                var d = getOwn(proto, have[i]);
+                if (d && d.configurable) {
+                    descs[have[i]] = d;
+                    delete proto[have[i]];
+                }
+            }
+            for (var j = 0; j < names.length; j++) {
+                if (descs[names[j]]) {
+                    defineProp(proto, names[j], descs[names[j]]);
+                }
+            }
+        } catch (e) {}
+    };
+    var tag = function (proto, name) {
+        defv(proto, Symbol.toStringTag, name, false, false, true);
+    };
+
+    var RS = null, WS = null, BI = null, DD = null, RealWTE = null, RealWT = null;
+    try { RS = g.ReadableStream; } catch (e0) {}
+    try { WS = g.WritableStream; } catch (e1) {}
+    try { BI = g.WebTransportBidirectionalStream; } catch (e2) {}
+    try { DD = g.WebTransportDatagramDuplexStream; } catch (e3) {}
+    try { RealWTE = g.WebTransportError; } catch (e4) {}
+    try { RealWT = g.WebTransport; } catch (e5) {}
+    var RSProto = (RS && RS.prototype) || Object.prototype;
+    var WSProto = (WS && WS.prototype) || Object.prototype;
+    var FnProto = Function.prototype;
+
+    // ================= WebTransportError =================
+    // 真机 ctor 是「对象优先」的联合分派（/tmp/f399 全量实测）：
+    //   0 参 → ("", stream, null)
+    //   1 参：null/undefined → 空消息；对象/函数 → 当 init 字典；基本类型 → 消息
+    //   ≥2 参：message = ToString(arg0)；arg1 必须是对象/null/undefined，
+    //          基本类型 → TypeError('Type error')
+    // 字典的 message 成员从不读取（实测 {message:'x'} 仍是 ""）。
+    // Blink 的 WebTransportError 本身就是 DOMException 子类，内部槽（name、
+    // source、streamErrorCode）都是真货，故用 Reflect.construct 造真实例，
+    // 再在原型上重写品牌文案与 toStringTag。
+    if (RealWTE && RealWTE.prototype) {
+        var WEP = RealWTE.prototype;
+        var dSrc = getOwn(WEP, 'source');
+        var dCode = getOwn(WEP, 'streamErrorCode');
+        var oSrc = dSrc && dSrc.get;
+        var oCode = dCode && dCode.get;
+
+        var srcFromInit = function (d) {
+            if (d === null || d === undefined) { return 'stream'; }
+            var s = d.source;
+            if (s === undefined) { return 'stream'; }
+            s = tostr(s);
+            if (s !== 'stream' && s !== 'session') { throw new TypeError('Type error'); }
+            return s;
+        };
+        var codeFromInit = function (d) {
+            if (d === null || d === undefined) { return null; }
+            var c = d.streamErrorCode;
+            return (c === undefined) ? null : toULongClamp(c);
+        };
+
+        var WTE = function WebTransportError(message, init) {
+            if (this === null || this === undefined || !(this instanceof WTE)) {
+                throw new TypeError("Constructor requires 'new' operator");
+            }
+            var n = arguments.length;
+            var msg = '';
+            var dict = null;
+            if (n === 1) {
+                var a = message;
+                if (a !== undefined && a !== null) {
+                    if (typeof a === 'object' || typeof a === 'function') {
+                        dict = a;
+                    } else {
+                        msg = tostr(a);
+                    }
+                }
+            } else if (n > 1) {
+                msg = tostr(message);
+                var b = init;
+                if (b !== undefined && b !== null) {
+                    if (typeof b === 'object' || typeof b === 'function') {
+                        dict = b;
+                    } else {
+                        throw new TypeError('Type error');
+                    }
+                }
+            }
+            var opts = { source: srcFromInit(dict) };
+            var code = codeFromInit(dict);
+            if (code !== null) { opts.streamErrorCode = code; }
+            // Blink 的构造器只认**单参** init 字典（`Reflect.construct(C, ['m',{}])`
+            // 直接 TypeError），且把 streamErrorCode 截成 uint8（4294967296 →
+            // 255）。故一律用单参构造、消息为空，再在原型的 message / name /
+            // message 访问器上按实例记账补回真值（/tmp/f404 实测）。
+            var inst = null;
+            try { inst = Reflect.construct(RealWTE, [opts]); }
+            catch (e6) { inst = Reflect.construct(RealWTE, [{ source: 'stream' }]); }
+            var rec = { message: msg, source: opts.source, code: code };
+            try { ST.set(inst, { kind: 'WebTransportError', wte: rec }); } catch (e7) {}
+            try { delete inst.stack; } catch (e8) {}
+            return inst;
+        };
+        mask(WTE, 'WebTransportError', null, true);
+        defv(WTE, 'length', 0, false, false, true);
+        defv(WTE, 'prototype', WEP, false, false, false);
+        defv(WEP, 'constructor', WTE, true, false, true);
+        var weRecOf = function (x) {
+            var s0 = stOf(x);
+            return (s0 && s0.kind === 'WebTransportError') ? s0.wte : null;
+        };
+        defg(WEP, 'source', mask(function () {
+            var r = weRecOf(this);
+            if (r) { return r.source; }
+            if (!oSrc) { throw BERR('WebTransportError', 'source', 'getter'); }
+            try { return oSrc.call(this); }
+            catch (e) { throw BERR('WebTransportError', 'source', 'getter'); }
+        }, 'get source'), null);
+        defg(WEP, 'streamErrorCode', mask(function () {
+            var r = weRecOf(this);
+            if (r) { return r.code; }
+            if (!oCode) { throw BERR('WebTransportError', 'streamErrorCode', 'getter'); }
+            try { return oCode.call(this); }
+            catch (e) { throw BERR('WebTransportError', 'streamErrorCode', 'getter'); }
+        }, 'get streamErrorCode'), null);
+        // 消息/名称同样走实例记账：Blink 的 DOMException 单参构造只接受
+        // 一个 init 字典，拿不到第二个 message 实参。
+        var dxMsg = (typeof DOMException !== 'undefined' && DOMException.prototype)
+            ? getOwn(DOMException.prototype, 'message') : null;
+        var dxName = (typeof DOMException !== 'undefined' && DOMException.prototype)
+            ? getOwn(DOMException.prototype, 'name') : null;
+        if (dxMsg && dxMsg.get) {
+            defg(DOMException.prototype, 'message', mask(function () {
+                var r = weRecOf(this);
+                if (r) { return r.message; }
+                try { return dxMsg.get.call(this); }
+                catch (e) { throw new TypeError('Illegal invocation'); }
+            }, 'get message'), null);
+        }
+        if (dxName && dxName.get) {
+            defg(DOMException.prototype, 'name', mask(function () {
+                var r = weRecOf(this);
+                if (r) { return 'WebTransportError'; }
+                try { return dxName.get.call(this); }
+                catch (e) { throw new TypeError('Illegal invocation'); }
+            }, 'get name'), null);
+        }
+        tag(WEP, 'WebTransportError');
+        order(WEP, ['constructor', 'source', 'streamErrorCode']);
+        defv(g, 'WebTransportError', WTE, true, false, true);
+    }
+    var newWtError = function () {
+        if (typeof g.WebTransportError === 'function') {
+            try { return new g.WebTransportError('', { source: 'session' }); } catch (e) {}
+        }
+        return null;
+    };
+    var invalidState = function () {
+        var msg = 'The object is in an invalid state.';
+        try { return new g.DOMException(msg, 'InvalidStateError'); }
+        catch (e) { var x = new Error(msg); x.name = 'InvalidStateError'; return x; }
+    };
+
+    if (!RealWT || !RealWT.prototype) { return; }
+    var WTP = RealWT.prototype;
+
+    // ================= 合成类（真机有、Blink 整族缺席的四个）=================
+    // Blink 侧没有任何实现可供包装，只能造。父类按真机结果挂：ReceiveStream
+    // → ReadableStream、SendStream/DatagramsWritable → WritableStream、
+    // SendGroup → 无父（原型是 Object.prototype，构造函数原型是
+    // Function.prototype）。实例由真实流对象换原型得到（/tmp/f391 实测
+    // setPrototypeOf 不破坏内部槽，instanceof/getReader/getWriter 全部保留）。
+    var buildClass = function (name, parentCtor, parentProto) {
+        var ctor = function () { throw new TypeError('Illegal constructor'); };
+        mask(ctor, name, null, true);
+        defv(ctor, 'length', 0, false, false, true);
+        var proto = {};
+        defv(proto, 'constructor', ctor, true, false, true);
+        defv(ctor, 'prototype', proto, false, false, false);
+        try { Object.setPrototypeOf(ctor, parentCtor); } catch (e) {}
+        try { Object.setPrototypeOf(proto, parentProto); } catch (e2) {}
+        tag(proto, name);
+        return { ctor: ctor, proto: proto };
+    };
+    var SG = buildClass('WebTransportSendGroup', FnProto, Object.prototype);
+    var RSX = buildClass('WebTransportReceiveStream', RS || FnProto, RSProto);
+    var SSX = buildClass('WebTransportSendStream', WS || FnProto, WSProto);
+    var DWX = buildClass('WebTransportDatagramsWritable', WS || FnProto, WSProto);
+
+    var sendGroupGet = function (iface) {
+        return mask(function () {
+            var s = stOf(this);
+            if (!s || s.kind !== iface) {
+                throw BERR(iface, 'sendGroup', 'getter');
+            }
+            return s.sendGroup === undefined ? null : s.sendGroup;
+        }, 'get sendGroup');
+    };
+    var sendGroupSet = function (iface) {
+        return mask(function (v) {
+            var s = stOf(this);
+            if (!s || s.kind !== iface) {
+                throw BERR(iface, 'sendGroup', 'setter');
+            }
+            if (v === null || v === undefined) { s.sendGroup = null; return; }
+            var t = stOf(v);
+            if (!t || t.kind !== 'WebTransportSendGroup') {
+                throw new TypeError('The ' + iface + '.sendGroup attribute must be'
+                                    + ' an instance of WebTransportSendGroup');
+            }
+            s.sendGroup = v;
+        }, 'set sendGroup');
+    };
+    var sendOrderGet = function (iface) {
+        return mask(function () {
+            var s = stOf(this);
+            if (!s || s.kind !== iface) {
+                throw BERR(iface, 'sendOrder', 'getter');
+            }
+            return s.sendOrder;
+        }, 'get sendOrder');
+    };
+    var sendOrderSet = function (iface) {
+        return mask(function (v) {
+            var s = stOf(this);
+            if (!s || s.kind !== iface) {
+                throw BERR(iface, 'sendOrder', 'setter');
+            }
+            s.sendOrder = toLL(v);
+        }, 'set sendOrder');
+    };
+
+    // ---- WebTransportSendGroup ----
+    defm(SG.proto, 'getStats', function () {
+        var s = stOf(this);
+        if (!s || s.kind !== 'WebTransportSendGroup') {
+            return rej(BERR('WebTransportSendGroup', 'getStats', 'method'));
+        }
+        return Promise.resolve({ bytesAcknowledged: 0, bytesSent: 0, bytesWritten: 0 });
+    });
+
+    // ---- WebTransportReceiveStream ----
+    defm(RSX.proto, 'getStats', function () {
+        var s = stOf(this);
+        if (!s || s.kind !== 'WebTransportReceiveStream') {
+            return rej(BERR('WebTransportReceiveStream', 'getStats', 'method'));
+        }
+        return Promise.resolve({ bytesReceived: 0 });
+    });
+
+    // ---- WebTransportSendStream ----
+    defg(SSX.proto, 'sendGroup', sendGroupGet('WebTransportSendStream'),
+         sendGroupSet('WebTransportSendStream'));
+    defg(SSX.proto, 'sendOrder', sendOrderGet('WebTransportSendStream'),
+         sendOrderSet('WebTransportSendStream'));
+    defm(SSX.proto, 'getStats', function () {
+        var s = stOf(this);
+        if (!s || s.kind !== 'WebTransportSendStream') {
+            return rej(BERR('WebTransportSendStream', 'getStats', 'method'));
+        }
+        return Promise.resolve({ bytesAcknowledged: 0, bytesSent: 0, bytesWritten: 0 });
+    });
+    order(SSX.proto, ['constructor', 'sendGroup', 'sendOrder', 'getStats']);
+
+    // ---- WebTransportDatagramsWritable ----
+    var DWN = 'WebTransportDatagramsWritable';
+    var mkDatagramsWritable = function (opts) {
+        var so = 0;
+        var sg = null;
+        if (opts !== null && opts !== undefined) {
+            var t = typeof opts;
+            if (t !== 'object' && t !== 'function') { throw new TypeError('Type error'); }
+            if (opts.sendOrder !== undefined) { so = toLL(opts.sendOrder); }
+            var rawGroup = opts.sendGroup;
+            if (rawGroup !== undefined && rawGroup !== null) {
+                var tg = stOf(rawGroup);
+                if (!tg || tg.kind !== 'WebTransportSendGroup') {
+                    throw new TypeError('Type error');
+                }
+                sg = rawGroup;
+            }
+        }
+        var base = null;
+        if (WS) {
+            try { base = new WS({ write: function () { return Promise.resolve(); } }); }
+            catch (e) { base = null; }
+        }
+        if (!base) { base = {}; }
+        try { Object.setPrototypeOf(base, DWX.proto); } catch (e2) {}
+        ST.set(base, { kind: DWN, sendOrder: so, sendGroup: sg });
+        return base;
+    };
+    defg(DWX.proto, 'sendGroup', sendGroupGet(DWN), sendGroupSet(DWN));
+    defg(DWX.proto, 'sendOrder', sendOrderGet(DWN), sendOrderSet(DWN));
+    order(DWX.proto, ['constructor', 'sendGroup', 'sendOrder']);
+    order(SG.proto, ['constructor', 'getStats']);
+    order(RSX.proto, ['constructor', 'getStats']);
+
+    defv(g, 'WebTransportSendGroup', SG.ctor, true, false, true);
+    defv(g, 'WebTransportReceiveStream', RSX.ctor, true, false, true);
+    defv(g, 'WebTransportSendStream', SSX.ctor, true, false, true);
+    defv(g, 'WebTransportDatagramsWritable', DWX.ctor, true, false, true);
+
+    // ================= WebTransport =================
+    // Blink 的两个真实类构造器会把消息拼成
+    // `Failed to construct 'X': Illegal constructor`，真机是裸的
+    // `Illegal constructor`（/tmp/f404 实测）。构造器是平台全局的可写属性，
+    // 直接换成同形包装即可。
+    var rebrandCtor = function (name, parentCtor, protoParent) {
+        var Real = null;
+        try { Real = g[name]; } catch (e) {}
+        if (typeof Real !== 'function' || !Real.prototype) { return; }
+        var P = Real.prototype;
+        var C = function () { throw new TypeError('Illegal constructor'); };
+        mask(C, name, null, true);
+        defv(C, 'length', 0, false, false, true);
+        defv(C, 'prototype', P, false, false, false);
+        defv(P, 'constructor', C, true, false, true);
+        try { Object.setPrototypeOf(C, parentCtor || Function.prototype); } catch (e1) {}
+        try { Object.setPrototypeOf(P, protoParent || Object.prototype); } catch (e2) {}
+        defv(g, name, C, true, false, true);
+        return C;
+    };
+    // 真机原型链：BidirectionalStream → Object.prototype、
+    // DatagramDuplexStream → Object.prototype、构造函数 → Function.prototype。
+    // Blink 侧二者同形，直接沿用。
+    rebrandCtor('WebTransportBidirectionalStream', FnProto, Object.prototype);
+    rebrandCtor('WebTransportDatagramDuplexStream', FnProto, Object.prototype);
+
+    var ORIG = {};
+    var grab = function (n) {
+        var d = getOwn(WTP, n);
+        if (d) { ORIG[n] = d; }
+    };
+    grab('ready'); grab('protocol'); grab('closed'); grab('datagrams');
+    grab('incomingBidirectionalStreams'); grab('incomingUnidirectionalStreams');
+    grab('close'); grab('createBidirectionalStream'); grab('createUnidirectionalStream');
+
+    // 品牌探针：拿真正的原生 getter 试读，缺内部槽时抛 Illegal invocation。
+    // 不能靠原型链判定——Object.create(proto) 在 WebKit 上逐成员被拒。
+    var wtLive = function (x) {
+        if (!ORIG.protocol || !ORIG.protocol.get) { return stOf(x) !== null; }
+        try { ORIG.protocol.get.call(x); return true; } catch (e) { return false; }
+    };
+    var stWT = function (recv) {
+        var s = stOf(recv);
+        return (s && s.kind === 'WebTransport' && wtLive(recv)) ? s : null;
+    };
+
+    var URL_ERR = 'The string did not match the expected pattern.';
+    // 真机 URL 判据（/tmp/f394 39 例归纳）：new URL() 能解析 ∧ protocol 为
+    // https: ∧ **原始串**不含 '#'（解析后 hash 为空的 'https://a/x#' 同样被拒，
+    // 故是原始串包含判定，不是解析结果判定）。
+    var checkURL = function (raw) {
+        var s = tostr(raw);
+        var u = null;
+        try { u = new g.URL(s); } catch (e) { throw new SyntaxError(URL_ERR); }
+        if (!u || u.protocol !== 'https:') { throw new SyntaxError(URL_ERR); }
+        if (s.indexOf('#') !== -1) { throw new SyntaxError(URL_ERR); }
+        return s;
+    };
+    // 选项字典**先于** URL 转换/校验（/tmp/f398：合法 URL + 非法
+    // congestionControl 仍抛 options 的 Type error）。
+    var checkInit = function (o) {
+        if (o === undefined || o === null) { return 'default'; }
+        var t = typeof o;
+        if (t !== 'object' && t !== 'function') { throw new TypeError('Type error'); }
+        var cc = o.congestionControl;
+        if (cc === undefined) { return 'default'; }
+        cc = tostr(cc);
+        if (cc !== 'default' && cc !== 'throughput' && cc !== 'low-latency') {
+            throw new TypeError('Type error');
+        }
+        return cc;
+    };
+
+    var WT = function WebTransport(url, options) {
+        if (this === null || this === undefined || !(this instanceof WT)) {
+            throw new TypeError("Constructor requires 'new' operator");
+        }
+        if (arguments.length === 0) { throw new TypeError('Not enough arguments'); }
+        var cc = checkInit(options);
+        var raw = checkURL(url);
+        var inst = Reflect.construct(RealWT, [raw, { congestionControl: cc }]);
+        ST.set(inst, {
+            kind: 'WebTransport',
+            cc: cc,
+            antU: null,
+            antB: null,
+            draining: null,
+            datagrams: null,
+            closedByUser: false,
+        });
+        return inst;
+    };
+    mask(WT, 'WebTransport', null, true);
+    defv(WT, 'prototype', WTP, false, false, false);
+    defv(WT, 'length', 1, false, false, true);
+    // 真机静态位：{value:true, writable:false, enumerable:true, configurable:true}
+    defv(WT, 'supportsReliableOnly', true, false, true, true);
+    defv(WTP, 'constructor', WT, true, false, true);
+    defv(g, 'WebTransport', WT, true, false, true);
+
+    // ready / closed / draining 的失败形态是 **Promise 拒绝**，不是同步抛。
+    // Blink 在用户 close() 之后拒绝的是 `WebTransportError: close() is called
+    // while connecting.`，真机是空消息的同名错误（/tmp/f393 实测）。
+    var lifecycle = function (member) {
+        return mask(function () {
+            var s = stWT(this);
+            if (!s) { return rej(BERR('WebTransport', member, 'getter')); }
+            if (s[member]) { return s[member]; }
+            if (!ORIG[member] || !ORIG[member].get) {
+                return rej(BERR('WebTransport', member, 'getter'));
+            }
+            var p;
+            try { p = ORIG[member].get.call(this); }
+            catch (e) { return rej(BERR('WebTransport', member, 'getter')); }
+            var mapped = Promise.resolve(p).then(null, function (err) {
+                if (s.closedByUser && err && typeof err === 'object'
+                        && err.name === 'WebTransportError') {
+                    var made = newWtError();
+                    if (made) { return Promise.reject(made); }
+                }
+                return Promise.reject(err);
+            });
+            s[member] = mapped;
+            return mapped;
+        }, 'get ' + member);
+    };
+    var stateGet = function (member, field) {
+        return mask(function () {
+            var s = stWT(this);
+            if (!s) { throw BERR('WebTransport', member, 'getter'); }
+            return s[field];
+        }, 'get ' + member);
+    };
+    var u16Set = function (member, field) {
+        return mask(function (v) {
+            var s = stWT(this);
+            if (!s) { throw BERR('WebTransport', member, 'setter'); }
+            s[field] = toU16null(v);
+        }, 'set ' + member);
+    };
+    // 原生取值的透传（protocol / incoming*Streams / datagrams / readable）
+    var nativeGet = function (d, iface, member, brandOk) {
+        return mask(function () {
+            if (!brandOk(this)) { throw BERR(iface, member, 'getter'); }
+            if (!d || !d.get) { throw BERR(iface, member, 'getter'); }
+            try { return d.get.call(this); }
+            catch (e) { throw BERR(iface, member, 'getter'); }
+        }, 'get ' + member);
+    };
+    var statsPayload = function () {
+        return {
+            atSendCapacity: false,
+            bytesLost: 0,
+            bytesReceived: 0,
+            bytesSent: 0,
+            datagrams: {
+                droppedIncoming: 0,
+                expiredIncoming: 0,
+                expiredOutgoing: 0,
+                lostOutgoing: 0,
+            },
+            estimatedSendRate: null,
+            minRtt: 0,
+            packetsLost: 0,
+            packetsReceived: 0,
+            packetsSent: 0,
+            rttVariation: 0,
+            smoothedRtt: 0,
+        };
+    };
+    // datagrams 惰性建一次并记账（真机 SameObject）
+    var datagramsOf = function (wt) {
+        var s = stWT(wt);
+        if (!s) { return null; }
+        if (s.datagrams) { return s.datagrams; }
+        if (!ORIG.datagrams || !ORIG.datagrams.get) { return null; }
+        var d = null;
+        try { d = ORIG.datagrams.get.call(wt); } catch (e) { return null; }
+        if (d) {
+            ST.set(d, { kind: 'WebTransportDatagramDuplexStream',
+                        ima: null, oma: null, ihwm: 1, ohwm: 1 });
+            s.datagrams = d;
+        }
+        return d;
+    };
+    // create* 的解析值换成真机类型：双向 → WebTransportBidirectionalStream，
+    // 其 readable/writable 再换成 ReceiveStream/SendStream。
+    var streamReturn = function (v, bi) {
+        if (!v || typeof v !== 'object') { return v; }
+        try {
+            var r = null;
+            var w = null;
+            if (bi && BI && BI.prototype) {
+                var dr = getOwn(BI.prototype, 'readable');
+                var dw = getOwn(BI.prototype, 'writable');
+                if (dr && dr.get) {
+                    r = dr.get.call(v);
+                    Object.setPrototypeOf(r, RSX.proto);
+                    ST.set(r, { kind: 'WebTransportReceiveStream' });
+                }
+                if (dw && dw.get) {
+                    w = dw.get.call(v);
+                    Object.setPrototypeOf(w, SSX.proto);
+                    ST.set(w, { kind: 'WebTransportSendStream',
+                                sendOrder: 0, sendGroup: null });
+                }
+            } else {
+                Object.setPrototypeOf(v, SSX.proto);
+                ST.set(v, { kind: 'WebTransportSendStream',
+                            sendOrder: 0, sendGroup: null });
+            }
+        } catch (e) {}
+        return v;
+    };
+
+    defg(WTP, 'ready', lifecycle('ready'), null);
+    defg(WTP, 'reliability', mask(function () {
+        if (!stWT(this)) { throw BERR('WebTransport', 'reliability', 'getter'); }
+        return 'pending';
+    }, 'get reliability'), null);
+    defg(WTP, 'congestionControl', stateGet('congestionControl', 'cc'), null);
+    defg(WTP, 'anticipatedConcurrentIncomingUnidirectionalStreams',
+         stateGet('anticipatedConcurrentIncomingUnidirectionalStreams', 'antU'),
+         u16Set('anticipatedConcurrentIncomingUnidirectionalStreams', 'antU'));
+    defg(WTP, 'anticipatedConcurrentIncomingBidirectionalStreams',
+         stateGet('anticipatedConcurrentIncomingBidirectionalStreams', 'antB'),
+         u16Set('anticipatedConcurrentIncomingBidirectionalStreams', 'antB'));
+    defg(WTP, 'protocol', nativeGet(ORIG.protocol, 'WebTransport', 'protocol', stWT), null);
+    defg(WTP, 'closed', lifecycle('closed'), null);
+    defg(WTP, 'draining', mask(function () {
+        var s = stWT(this);
+        if (!s) { return rej(BERR('WebTransport', 'draining', 'getter')); }
+        if (!s.draining) { s.draining = new Promise(function () {}); }
+        return s.draining;
+    }, 'get draining'), null);
+    defg(WTP, 'datagrams', mask(function () {
+        var d = datagramsOf(this);
+        if (!d) { throw BERR('WebTransport', 'datagrams', 'getter'); }
+        return d;
+    }, 'get datagrams'), null);
+    defg(WTP, 'incomingBidirectionalStreams',
+         nativeGet(ORIG.incomingBidirectionalStreams, 'WebTransport',
+                   'incomingBidirectionalStreams', stWT), null);
+    defg(WTP, 'incomingUnidirectionalStreams',
+         nativeGet(ORIG.incomingUnidirectionalStreams, 'WebTransport',
+                   'incomingUnidirectionalStreams', stWT), null);
+
+    defm(WTP, 'getStats', function () {
+        var s = stWT(this);
+        if (!s) { return rej(BERR('WebTransport', 'getStats', 'method')); }
+        if (s.closedByUser) { return rej(invalidState()); }
+        return Promise.resolve(statsPayload());
+    });
+
+    // close()：真机按 closeCode → reason 的顺序读取，不校验取值，非对象实参
+    // 才抛 TypeError('Type error')（/tmp/f396、/tmp/f398 实测）。
+    defm(WTP, 'close', function (info) {
+        var s = stWT(this);
+        if (!s) { throw BERR('WebTransport', 'close', 'method'); }
+        if (arguments.length > 0 && info !== undefined && info !== null) {
+            if (typeof info !== 'object' && typeof info !== 'function') {
+                throw new TypeError('Type error');
+            }
+            if (info.closeCode !== undefined) { tonum(info.closeCode); }
+            if (info.reason !== undefined) { tostr(info.reason); }
+        }
+        s.closedByUser = true;
+        if (ORIG.close && ORIG.close.value) {
+            try { ORIG.close.value.call(this); } catch (e) {}
+        }
+    });
+
+    var createStream = function (member, bi) {
+        return function () {
+            var s = stWT(this);
+            if (!s) { return rej(BERR('WebTransport', member, 'method')); }
+            if (s.closedByUser) { return rej(invalidState()); }
+            if (!ORIG[member] || !ORIG[member].value) {
+                return rej(invalidState());
+            }
+            var p;
+            try { p = ORIG[member].value.call(this); }
+            catch (e) { return rej(BERR('WebTransport', member, 'method')); }
+            // Blink 未建连时拒绝的是
+            // `NetworkError: Failed to execute 'createXStream' on 'WebTransport':
+            // No connection.`——文案带引擎前缀，真机只会给 WebTransportError。
+            // 统一折成与 ready/closed 同形的空消息错误（/tmp/f406 实测真机
+            // 在未建连时该调用长期挂起，不给可识别的 Blink 文案）。
+            return Promise.resolve(p).then(function (v) {
+                return streamReturn(v, bi);
+            }, function (err) {
+                if (err && typeof err === 'object' && err.name !== 'WebTransportError') {
+                    var made = newWtError();
+                    if (made) { return rej(made); }
+                }
+                return rej(err);
+            });
+        };
+    };
+    defm(WTP, 'createBidirectionalStream', createStream('createBidirectionalStream', true));
+    defm(WTP, 'createUnidirectionalStream', createStream('createUnidirectionalStream', false));
+
+    defm(WTP, 'createSendGroup', function () {
+        if (!stWT(this)) { throw BERR('WebTransport', 'createSendGroup', 'method'); }
+        var o = {};
+        try { Object.setPrototypeOf(o, SG.proto); } catch (e) {}
+        ST.set(o, { kind: 'WebTransportSendGroup' });
+        return o;
+    });
+
+    tag(WTP, 'WebTransport');
+    order(WTP, ['constructor', 'ready', 'reliability', 'congestionControl',
+                'anticipatedConcurrentIncomingUnidirectionalStreams',
+                'anticipatedConcurrentIncomingBidirectionalStreams',
+                'protocol', 'closed', 'draining', 'datagrams',
+                'incomingBidirectionalStreams', 'incomingUnidirectionalStreams',
+                'getStats', 'close', 'createBidirectionalStream',
+                'createUnidirectionalStream', 'createSendGroup']);
+
+    // ================= WebTransportBidirectionalStream =================
+    if (BI && BI.prototype) {
+        var BIP = BI.prototype;
+        var biRead = getOwn(BIP, 'readable');
+        var biWrite = getOwn(BIP, 'writable');
+        var biLive = function (x) {
+            if (!biRead || !biRead.get) { return false; }
+            try { biRead.get.call(x); return true; } catch (e) { return false; }
+        };
+        var biMember = function (n, d) {
+            return mask(function () {
+                if (!biLive(this)) { throw BERR('WebTransportBidirectionalStream', n, 'getter'); }
+                try { return d.get.call(this); }
+                catch (e) { throw BERR('WebTransportBidirectionalStream', n, 'getter'); }
+            }, 'get ' + n);
+        };
+        if (biRead && biRead.get) { defg(BIP, 'readable', biMember('readable', biRead), null); }
+        if (biWrite && biWrite.get) { defg(BIP, 'writable', biMember('writable', biWrite), null); }
+        tag(BIP, 'WebTransportBidirectionalStream');
+        order(BIP, ['constructor', 'readable', 'writable']);
+    }
+
+    // ================= WebTransportDatagramDuplexStream =================
+    if (DD && DD.prototype) {
+        var DDP = DD.prototype;
+        var DD_NAME = 'WebTransportDatagramDuplexStream';
+        // 真机没有这三个成员（Blink 独有）
+        try { delete DDP.writable; } catch (e7) {}
+        try { delete DDP.incomingMaxBufferedDatagrams; } catch (e8) {}
+        try { delete DDP.outgoingMaxBufferedDatagrams; } catch (e9) {}
+        var dgRead = getOwn(DDP, 'readable');
+        var dgLive = function (x) {
+            var s = stOf(x);
+            return !!(s && s.kind === DD_NAME);
+        };
+        if (dgRead && dgRead.get) {
+            defg(DDP, 'readable', nativeGet(dgRead, DD_NAME, 'readable', dgLive), null);
+        }
+        // 宿主是 Blink，maxDatagramSize 读 1024；真机 WebKit 是 65535
+        defg(DDP, 'maxDatagramSize', mask(function () {
+            if (!dgLive(this)) { throw BERR(DD_NAME, 'maxDatagramSize', 'getter'); }
+            return 65535;
+        }, 'get maxDatagramSize'), null);
+        var dgGet = function (n) {
+            return mask(function () {
+                var s = stOf(this);
+                if (!s || s.kind !== DD_NAME) { throw BERR(DD_NAME, n, 'getter'); }
+                return s[n];
+            }, 'get ' + n);
+        };
+        var dgSet = function (n, conv) {
+            return mask(function (v) {
+                var s = stOf(this);
+                if (!s || s.kind !== DD_NAME) { throw BERR(DD_NAME, n, 'setter'); }
+                s[n] = conv(v);
+            }, 'set ' + n);
+        };
+        defg(DDP, 'incomingMaxAge', dgGet('ima'), dgSet('ima', toMaxAge));
+        defg(DDP, 'outgoingMaxAge', dgGet('oma'), dgSet('oma', toMaxAge));
+        defg(DDP, 'incomingHighWaterMark', dgGet('ihwm'), dgSet('ihwm', toHwm));
+        defg(DDP, 'outgoingHighWaterMark', dgGet('ohwm'), dgSet('ohwm', toHwm));
+        defm(DDP, 'createWritable', function (opts) {
+            if (!dgLive(this)) { throw BERR(DD_NAME, 'createWritable', 'method'); }
+            return mkDatagramsWritable(opts);
+        });
+        tag(DDP, 'WebTransportDatagramDuplexStream');
+        order(DDP, ['constructor', 'readable', 'maxDatagramSize',
+                    'incomingMaxAge', 'outgoingMaxAge',
+                    'incomingHighWaterMark', 'outgoingHighWaterMark',
+                    'createWritable']);
+    }
+};
+if (typeof D !== 'undefined' && D && D.wt) { __wtInstall(); }
+"""
 _PATCH_TEMPLATE = r"""
 (function () {
     var D;
@@ -9138,10 +10733,14 @@ __SVG_SRC__
             // 抢占 face 的登记表，隐藏层（下方）按它过滤。必须在第一次
             // __fbInstall 之前建好——否则首轮加的 face 无人登记，页面照旧看得到。
             var __fbHidden = (typeof WeakSet === 'function') ? new WeakSet() : null;
+            // Keep the install marker out of document's visible property bag.
+            // A page can enumerate document own properties, so a sentinel such
+            // as `__fpFontRoot` would itself expose the injection layer.
+            var __fbInstalledDocs = (typeof WeakSet === 'function') ? new WeakSet() : null;
             var __fbInstall = function (doc) {
                 try {
                     if (!doc || !doc.documentElement) { return; }
-                    if (doc.__fpFontRoot === doc.documentElement) { return; }
+                    if (__fbInstalledDocs && __fbInstalledDocs.has(doc)) { return; }
                     var set = doc.fonts;
                     if (!set || !__fbCtor) { return; }
                     for (var i = 0; i < D.fontBlock.length; i++) {
@@ -9154,13 +10753,13 @@ __SVG_SRC__
                         if (__fbHidden) { try { __fbHidden.add(face); } catch (e) {} }
                         try { set.add(face); } catch (e) {}
                     }
-                    doc.__fpFontRoot = doc.documentElement;
+                    if (__fbInstalledDocs) { __fbInstalledDocs.add(doc); }
                 } catch (e) {}
             };
             // 文档起点执行时 documentElement 可能尚未创建：此时挂 document
             // 级监听，等 <html> 一出现立刻注册；about:blank 子帧会二次初始化
-            //（先初始空文档、再正式文档），只在 documentElement 上打标记会漏掉
-            // 后一份——监听常驻到 DOMContentLoaded 为止，每次根节点换新都补一次。
+            //（先初始空文档、再正式文档），监听常驻到 DOMContentLoaded 为止，
+            // 每个 Document 由 WeakSet 去重，不把哨兵写入页面对象。
             __fbInstall(document);
             document.addEventListener('readystatechange', function () {
                 __fbInstall(document);
@@ -10189,15 +11788,17 @@ __SVG_SRC__
             //    （CSS Values 5 新增的 `x` 分辨率单位）。`'x' in CSS` 一行
             //    即判假，且该属性可配置、删得掉（/tmp/f183/symd.py）。
             try { delete CSS.x; } catch (e) {}
-            // 4) iOS WebKit 专有手势事件家族：GestureEvent + ongesturestart 面。
+            // 4) iOS WebKit 专有手势事件：GestureEvent 构造器。
             //    MDN BCD：chrome/chrome_android=false、safari_ios=2 —— 这是
-            //    「Chromium 内核装 iOS」在事件层最直接的证据之一。按真机形态
-            //    补最小完备面：构造器为 UIEvent 子类（原型链/instanceof 成立），
-            //    rotation/scale 为原型访问器，处理属性挂在 Window.prototype
-            //    （enumerable，与原生事件处理属性一致）。
+            //    「Chromium 内核装 iOS」在事件层最直接的证据之一。
+            //    GestureEvent.prototype 只有 `constructor`：`rotation`/`scale`
+            //    两个访问器在 WebKit 源码里不存在（p_wk24 实测同为
+            //    `['constructor']`），故不补。
+            //    ongesturestart/change/end 走 handlers 表（DOMWindow.idl:112-115，
+            //    `Conditional=IOS_GESTURE_EVENTS`，[NotEnumerable]）。macOS
+            //    oracle 构建上该宏为 0 看不到，但 iOS 真机为 1——按源码补。
             if (typeof window.GestureEvent === 'undefined') {
                 try {
-                    var __geState = new WeakMap();
                     var __GE = __maskNative(function GestureEvent(type, init) {
                         init = init || {};
                         var e = new UIEvent(type, {
@@ -10207,56 +11808,32 @@ __SVG_SRC__
                             detail: init.detail || 0,
                         });
                         try { Object.setPrototypeOf(e, __GE.prototype); } catch (e2) {}
-                        __geState.set(e, {
-                            rotation: init.rotation || 0,
-                            scale: init.scale === undefined ? 1 : init.scale,
-                        });
                         return e;
                     }, 'GestureEvent', null, true);
                     __GE.prototype = Object.create(UIEvent.prototype, {
                         constructor: { value: __GE, writable: true, configurable: true },
                     });
-                    Object.defineProperty(__GE.prototype, 'rotation', {
-                        get: __maskNative(function () {
-                            var s = __geState.get(this);
-                            return s ? s.rotation : 0;
-                        }, 'get rotation'),
-                        enumerable: true, configurable: true,
-                    });
-                    Object.defineProperty(__GE.prototype, 'scale', {
-                        get: __maskNative(function () {
-                            var s = __geState.get(this);
-                            return s ? s.scale : 1;
-                        }, 'get scale'),
-                        enumerable: true, configurable: true,
-                    });
                     Object.defineProperty(window, 'GestureEvent', {
                         value: __GE, writable: true, enumerable: false, configurable: true,
                     });
-                    var __geHandlers = ['ongesturestart', 'ongesturechange', 'ongestureend'];
-                    var __geDefineHandler = function (__hn) {
-                        try {
-                            Object.defineProperty(Window.prototype, __hn, {
-                                get: __maskNative(function () {
-                                    return null;
-                                }, 'get ' + __hn),
-                                set: __maskNative(function (v) {
-                                }, 'set ' + __hn),
-                                enumerable: true, configurable: true,
-                            });
-                        } catch (e3) {}
-                    };
-                    for (var __gi = 0; __gi < __geHandlers.length; __gi++) {
-                        __geDefineHandler(__geHandlers[__gi]);
-                    }
                 } catch (e) {}
             }
             // 4) 传感器权限面（iOS 14.5+）：DeviceMotionEvent/DeviceOrientationEvent
-            //    的 requestPermission 静态方法。MDN BCD：chrome=false、
-            //    chrome_android=false、safari_ios=14.5（Chromium 到 152 才实现，
-            //    148 内核与 Chrome Android 口径都不该出现）——一条 typeof 判断
-            //    即可判「不是 iOS」。真机语义：无瞬时激活 → reject
-            //    NotAllowedError（WebKit 原文案）；有激活 → 弹系统授权框，
+            //    的 requestPermission 静态方法。MDN BCD（8.1.8，键名已改为
+            //    api.DeviceMotionEvent.requestPermission_static）：chrome=152、
+            //    chrome_android=152、edge=152、safari_ios=14.5、safari=false。
+            //    即 Chromium 从 152 起桌面与 Android 同时暴露该面，148 内核没有；
+            //    一条 typeof 判断即可判「不是 iOS」（对 152 内核反向判「不是真 iOS」）。
+            //    原生 152 内核实测（有头、零注入）：两个构造器都带该方法
+            //    {writable:true, enumerable:true, configurable:true}、Function.length=0，
+            //    有无瞬时激活都 resolved:'granted'，且
+            //    permissions.query(accelerometer/gyroscope/magnetometer) 全为 'granted'
+            //    ——Chromium 是「默认授予、不弹框」口径。
+            //    本块整体位于 if (D.ios) 之内，Android 档案不改写该面，直接沿用
+            //    上述原生语义（实测与真机口径一致，见 mobile_launch_verify.py
+            //    的「requestPermission 与 Chromium 版本一致」项）。
+            //    iOS 侧必须改写：真机语义是无瞬时激活 → reject NotAllowedError
+            //    （WebKit 原文案）；有激活 → 弹系统授权框，
             //    Promise 保持 pending 直到用户作答。仿真不弹系统框（无法伪造
             //    用户决定），保持 pending 与「用户未作答」一致，不伪造
             //    granted/denied；未授权时真机本就不派发传感器事件。
@@ -10459,7 +12036,9 @@ __SVG_SRC__
             //        DeviceOrientationEvent 都有 initDeviceMotionEvent /
             //        initDeviceOrientationEvent（iOS 版 DOE 的第 7/8 参数是
             //        compassHeading/compassAccuracy，非 absolute），Chromium 148
-            //        已移除；真机 `'initDeviceMotionEvent' in
+            //        已移除（152 复核仍缺：'initDeviceMotionEvent' in
+            //        DeviceMotionEvent.prototype === false）；真机
+            //        `'initDeviceMotionEvent' in
             //        DeviceMotionEvent.prototype` 一行判假。补齐后 alpha/beta/gamma
             //        （与 acceleration / accelerationIncludingGravity /
             //        rotationRate / interval）需回读一致，故以 WeakMap 存值 +
@@ -10471,6 +12050,10 @@ __SVG_SRC__
             //        （Document.cpp 的 ENABLE(DEVICE_ORIENTATION) 分支），Chromium
             //        148 抛 NotSupportedError；真机一行判假，故整链补齐（返回值用
             //        原生构造器造未初始化实例：type=''，与 createForBindings 同形态）。
+            //        152 复核：内核已支持这两个名字，原生直接返回
+            //        [object DeviceMotionEvent] / [object DeviceOrientationEvent]，
+            //        与本补齐的形态一致——补齐在 152 上退化为幂等覆盖，保留以兼容
+            //        148 及更早内核。
             var __dblOrNull = function (v) {
                 if (v === undefined || v === null) { return null; }
                 return Number(v);
@@ -11642,6 +13225,7 @@ __SVG_SRC__
                     // UA 样式表里没有这些 WebKit 专有属性的项，回读为 ""）。
                     if (computed && __cssInit[key] !== undefined
                             && __cssAllow[key] !== undefined
+                            && !__cssGate[key]
                             && !__cssWideExempt[key]
                             && __origGetPropertyValue.apply(this, arguments) === '') {
                         return __cssInit[key];
@@ -12648,9 +14232,32 @@ __SVG_SRC__
             //     MutationObserver 微任务，晚于页面的同步 getComputedStyle。
             //     creepjs 两条路径分别入哈希、不做交叉比对，故只修 matchMedia
             //     仍是净收益（一项从缺失变为正确，另一项保持原样）。
+            //     丙) 真机 MediaQueryFeatures.cpp 的 `allSchemas()`（:1113-1152）
+            //     里没有、Blink 却实现的两个特性名：prefers-reduced-transparency
+            //     （WebKit 全无）与 device-posture（被 DevicePostureEnabled 门控，
+            //     UnifiedWebPreferences.yaml 记 defaultValue:false，与
+            //     `DevicePosture` 全局的无条件删除同源）。真机把它们当**未知
+            //     特性**求值。修复不能改成恒假字面量——WebKit 的三值逻辑是
+            //     Kleene 的：`not (未知)` 仍是未知（实测 /tmp/f272：真机
+            //     `not (prefers-reduced-transparency: reduce)` = false，而
+            //     Blink 按已知特性求值给 true）。改成**另一个 Blink 也不认识
+            //     的特性名**，让它自己走同一套三值逻辑，`not`/`and`/`or` 的
+            //     组合结果就自动一致（/tmp/f274 逐项比对八种组合全同）。
+            //
+            //     丁) 真机恒真的四个 `-webkit-*` 布尔特性：animation / transition /
+            //     transform-2d / video-playable-inline（MediaQueryFeatures.cpp:219
+            //     /:714 /:691 /:742，前三个是 `[](auto&){ return true; }` 硬编码，
+            //     最后一个返回 `allowsInlineMediaPlayback()`）。Blink 36 起重整
+            //     媒体特性解析时删掉了整族，按未知特性走三值逻辑 → 恒 false，
+            //     `(-webkit-video-playable-inline)` 一行即可判出非 Safari。
+            //     改写按 BooleanSchema/NumberSchema 的取值口径：裸形态与 `: 1`
+            //     为真，`:` 其余值（0 / 2 / 标识符）为假；再用恒真/恒假字面量
+            //     落回去。这样 `not (-webkit-transition: 0)` 也保持真机的 true
+            //     （照搬「未知」会把 `not` 一起压成 false，实测 /tmp/f272）。
             var __mmNeedHdr = !!D.dynamicRangeHigh;
             var __mmNeedInv = !!D.ios;
-            if ((__mmNeedHdr || __mmNeedInv)
+            var __mmNeedWk = !!D.ios;
+            if ((__mmNeedHdr || __mmNeedInv || __mmNeedWk)
                     && typeof window.matchMedia === 'function'
                     && typeof MediaQueryList !== 'undefined') {
                 try {
@@ -12674,7 +14281,17 @@ __SVG_SRC__
                         // grayscale。真机非反转态下只有 none 匹配。
                         var __mmInvNoneRe = /\(\s*inverted-colors\s*:\s*none\s*\)/gi;
                         var __mmInvOtherRe = /\(\s*inverted-colors\s*:\s*(?:inverted|grayscale)\s*\)/gi;
-                        var __mmAnyRe = /inverted-colors|dynamic-range/i;
+                        // 丁) 恒真族。按「特性名 + 可选值」整段吃下，值决定真假：
+                        // 缺省或数值 1 → 真；其余值 → 假。值的字符集按 CSS
+                        // <ident>/<number> 收（不含 `(`/`)`），避免跨特性误吞。
+                        var __mmWkRe = /\(\s*-webkit-(?:animation|transition|transform-2d|video-playable-inline)\s*(?::\s*([^()\s]*)\s*)?\)/gi;
+                        var __mmWkTrue = function (v) {
+                            return (v === undefined || v === '' || Number(v) === 1);
+                        };
+                        // 丙) 未知族：换成 Blink 同样不认识的名字。首字母大写、
+                        // 带连字符，任何浏览器都不会注册。
+                        var __mmUnkRe = /\(\s*(prefers-reduced-transparency\s*:\s*[^()]+|device-posture\s*:\s*[^()]+)\)/gi;
+                        var __mmAnyRe = /inverted-colors|dynamic-range|-webkit-(?:animation|transition|transform-2d|video-playable-inline)|prefers-reduced-transparency|device-posture/i;
                         Object.defineProperty(__mmProto, 'matches', {
                             configurable: true,
                             enumerable: __mmDesc.enumerable,
@@ -12688,6 +14305,14 @@ __SVG_SRC__
                                     if (__mmNeedInv) {
                                         rw = rw.replace(__mmInvNoneRe, __mmTrue)
                                                .replace(__mmInvOtherRe, __mmFalse);
+                                    }
+                                    if (__mmNeedWk) {
+                                        rw = rw.replace(__mmWkRe, function (m, v) {
+                                            return __mmWkTrue(v) ? __mmTrue : __mmFalse;
+                                        });
+                                        rw = rw.replace(__mmUnkRe, function (m, body) {
+                                            return '(fpwb-unimplemented-media-feature: ' + body + ')';
+                                        });
                                     }
                                     if (rw !== q) {
                                         return __mmNative.call(window, rw).matches;
@@ -13668,9 +15293,60 @@ __SVG_SRC__
         if (D.battery) {
             try {
                 var B = D.battery;
-                if (typeof BatteryManager !== 'undefined') {
+                // fp-chromium 桌面构建有时完全不导出 BatteryManager（包括
+                // Navigator.prototype.getBattery）。真 Android Chrome 则始终有
+                // 这一整套接口；只在构建缺失时创建兼容的接口骨架，不能把
+                // BatteryManager 当成「可选值」而留下电量档案与运行期 API 的
+                // 明显矛盾。
+                var __BatteryCtor = null;
+                var bProto = null;
+                try {
+                    if (typeof BatteryManager === 'function'
+                            && BatteryManager.prototype) {
+                        __BatteryCtor = BatteryManager;
+                        bProto = BatteryManager.prototype;
+                    }
+                } catch (e) {}
+                if (!__BatteryCtor || !bProto) {
+                    // BatteryManager 是不可直接构造的 EventTarget 接口。保留
+                    // 原生 EventTarget 父链，让 add/remove/dispatchEvent 继续
+                    // 走真实 Blink 实现；构造器仅用于全局/原型检查，调用时
+                    // 与 Chrome 一样抛 Illegal constructor。
+                    var __BatteryFallback = __maskNative(function BatteryManager() {
+                        throw new TypeError('Illegal constructor');
+                    }, 'BatteryManager', null, true);
+                    var __BatteryParent = (typeof EventTarget === 'function'
+                        && EventTarget.prototype) ? EventTarget.prototype : Object.prototype;
+                    try { bProto = Object.create(__BatteryParent); }
+                    catch (e) { bProto = {}; }
+                    try {
+                        Object.defineProperty(__BatteryFallback, 'prototype', {
+                            value: bProto, writable: false,
+                            enumerable: false, configurable: false,
+                        });
+                    } catch (e) {}
+                    try {
+                        Object.defineProperty(bProto, 'constructor', {
+                            value: __BatteryFallback, writable: true,
+                            enumerable: false, configurable: true,
+                        });
+                    } catch (e) {}
+                    try {
+                        Object.defineProperty(bProto, Symbol.toStringTag, {
+                            value: 'BatteryManager', writable: false,
+                            enumerable: false, configurable: true,
+                        });
+                    } catch (e) {}
+                    try {
+                        Object.defineProperty(window, 'BatteryManager', {
+                            value: __BatteryFallback, writable: true,
+                            enumerable: false, configurable: true,
+                        });
+                    } catch (e) {}
+                    __BatteryCtor = __BatteryFallback;
+                }
+                if (bProto) {
                     // 属性/方法整体挂原生原型：实例自身无 own property（与真机一致）
-                    var bProto = BatteryManager.prototype;
                     // 规范语义：充电时 chargingTime 为剩余秒数、dischargingTime 为
                     // Infinity；放电时反过来。生成器只存「是否充电 + 两个有限时长」，
                     // Infinity 无法写进存储的 JSON（Starlette 序列化会 500），故在此
@@ -13691,22 +15367,29 @@ __SVG_SRC__
                     // 必须保留 setter：真机赋值后值存在内部槽、实例上仍无 own
                     // 属性（实测 afterSet.own === []），只读访问器会让
                     // `battery.onlevelchange = fn` 静默失效。
+                    var __evSlots = (typeof WeakMap === 'function') ? new WeakMap() : null;
                     var __evNames = ['chargingchange', 'chargingtimechange',
                                      'dischargingtimechange', 'levelchange'];
                     for (var __ei = 0; __ei < __evNames.length; __ei++) {
                         (function (nm) {
-                            var __cur = null;
+                            var __fallbackCur = null;
                             var g = __maskNative(function () {
                                 if (!__slotHas(bProto, this)) {
                                     throw __brandErr(bProto, nm, 'getter');
                                 }
-                                return __cur;
+                                if (__evSlots) {
+                                    var __stored = __evSlots.get(this);
+                                    return __stored === undefined ? null : __stored;
+                                }
+                                return __fallbackCur;
                             }, 'get ' + nm);
                             var s = __maskNative(function (v) {
                                 if (!__slotHas(bProto, this)) {
                                     throw __brandErr(bProto, nm, 'setter');
                                 }
-                                __cur = typeof v === 'function' ? v : null;
+                                var __next = typeof v === 'function' ? v : null;
+                                if (__evSlots) { __evSlots.set(this, __next); }
+                                else { __fallbackCur = __next; }
                             }, 'set ' + nm);
                             try {
                                 Object.defineProperty(bProto, nm, {
@@ -13844,10 +15527,12 @@ __SVG_SRC__
                         out = out.concat(ao.length ? [ao[0]] : [makeDevice('audiooutput')]);
                         return out.concat(other);
                     });
-                    // 原生 enumerateDevices 是 Blink 里少见的「不校验接收者」实现：
-                    // MediaDevices.prototype.enumerateDevices.call({}) 返回 Promise
-                    // 而不抛 Illegal invocation（实测 Chromium 148 原始内核）。
-                    // 这里不能加校验，否则反而造出一处与原生不同的行为。
+                    // 这里不能加接收者校验：原生 enumerateDevices 对
+                    // MediaDevices.prototype.enumerateDevices.call({}) 不「同步」抛
+                    // Illegal invocation（148 与 152 原始内核实测一致，均返回 Promise）。
+                    // 差异只在异步侧：152 上该 Promise 会 reject（Illegal invocation），
+                    // 而本包装层把 origEnum 的拒绝原样透传，故加校验反而会造出一处
+                    // 与原生不同的行为。
                 }, true);
             } catch (e) {}
         }
@@ -15537,6 +17222,10 @@ __SVG_SRC__
                                       __wcIcsImpl(name, __wcIcsKind(name)), 1);
                         } catch (e) {}
                     });
+                // 原型成员文案（F-132 延伸）：接收者/缺参/字典转换三层按
+                // WebKit 口径，校验完仍交回原生执行。
+                try { __wcPatchMembers(); } catch (e) {}
+                try { __wcPatchDataCtors(); } catch (e) {}
                 // ---- mediaCapabilities 原型方法（F-135）----
                 // 构造器/实例/属性面保持原生（SameObject 与 Illegal constructor
                 // 都对），只换两个原型方法；品牌校验由 __mc 按 WebKit 口径做
@@ -16495,8 +18184,18 @@ __SVG_SRC__
                     return __f168Kw[f] || null;
                 };
 
-                var __f99Norm = function (t, name, val, el) {
-                    if (typeof val !== 'string' || val === '') { return val; }
+                // F-193：font-variant 及其四个长期属性的全部别名（含驼峰/前缀）。
+                var __f193FvRe = /(?:^|\s)(?:emoji|unicode)(?:\s|$)/;
+                var __f193Fv = function (n) {
+                    var k = String(n).replace(/^-webkit-/, '')
+                        .replace(/([A-Z])/g, '-$1').toLowerCase();
+                    return k === 'font-variant'
+                        || k === 'font-variant-ligatures'
+                        || k === 'font-variant-caps'
+                        || k === 'font-variant-numeric'
+                        || k === 'font-variant-east-asian';
+                };
+                var __f99Norm = function (t, name, val, el) {                    if (typeof val !== 'string' || val === '') { return val; }
                     if (name === 'font-family' || name === 'fontFamily'
                             || name === 'font-size' || name === 'fontSize'
                             || name === 'font') {
@@ -16510,6 +18209,17 @@ __SVG_SRC__
                         }
                     }
                     var kind = __f99Kind[name];
+                    // F-193：Blink 接受 emoji / unicode 两个 font-variant 分量，
+                    // 真机（Safari 27）整条简写判非法，font-variant 与四个长期
+                    // 属性全部回落到 normal（/tmp/css193）。任一分量命中即整族
+                    // 作废，与其它分量是否合法无关。
+                    if (__f193Fv(String(name))) {
+                        var fv193 = Reflect.get(t, 'fontVariant', t);
+                        if (typeof fv193 === 'string'
+                                && __f193FvRe.test(fv193)) {
+                            return 'normal';
+                        }
+                    }
                     if (kind === undefined) {
                         // F-100 的 cursor 不是长度，没有归档；仍要走 UA 归一。
                         return name === 'cursor'
@@ -17567,14 +19277,23 @@ __SVG_SRC__
                     }
                     Object.defineProperty(proto, member, d);
                 };
-                var __wkMethod = function (proto, iface, member, brandOk) {
+                var __wkMethod = function (proto, iface, member, brandOk, mlen) {
                     var ok = brandOk || function (recv) { return __slotHas(proto, recv); };
-                    var fn = __maskNative(function () {
+                    var impl = function () {
                         if (!ok(this)) {
                             throw __wkBrandErr(iface, member, 'method');
                         }
                         return undefined;
-                    }, member);
+                    };
+                    // 成员表里的 `name:arity` 后缀只在这里有意义（与 Worker 侧
+                    // __wkMethodW 同语义），补建出来的桩默认 length 0。
+                    if (mlen) {
+                        try {
+                            Object.defineProperty(impl, 'length',
+                                                  { value: mlen, configurable: true });
+                        } catch (e) {}
+                    }
+                    var fn = __maskNative(impl, member);
                     __wkStubFn.add(fn);
                     Object.defineProperty(proto, member, {
                         value: fn,
@@ -17640,6 +19359,649 @@ __SVG_SRC__
                     }
                     return body;
                 };
+                // ---- F-226：原型自有成员集合补齐 ----
+                // 与顺序表互补：__protoOrder 只能重排**已存在**的成员，这里补建
+                // 真机有、Blink 没有的。判据是
+                // Object.getOwnPropertyNames(Ctor.prototype) 的集合相等。
+                // 逐个成员的 WebKit 依据见 _IOS_PROTO_ORDER 的 F-226 注释。
+                var __f226Str = function (v) {
+                    try { return String(v); }
+                    catch (e) { throw new TypeError('Cannot convert a symbol to a string'); }
+                };
+                var __f226Long = function (v) {
+                    try { return Number(v) | 0; }
+                    catch (e) { throw new TypeError('Cannot convert a symbol to a number'); }
+                };
+                // WebIDL unsigned long：ToUint32 后再截断（Infinity/NaN → 0，
+                // 4294967296 → 0，-1 → 4294967295 → 越界返回 null）。
+                var __f226Idx = function (v) {
+                    try { return Number(v) >>> 0; }
+                    catch (e) { throw new TypeError('Cannot convert a symbol to a number'); }
+                };
+                var __f226Fn = function (proto, iface, member, impl, mlen) {
+                    var fn = __maskNative(function () {
+                        if (!__slotHas(proto, this)) {
+                            throw __wkBrandErr(iface, member, 'method');
+                        }
+                        return impl.apply(this, arguments);
+                    }, member);
+                    try {
+                        Object.defineProperty(fn, 'length',
+                                              { value: mlen || 0, configurable: true });
+                    } catch (e) {}
+                    __wkStubFn.add(fn);
+                    Object.defineProperty(proto, member, {
+                        value: fn, writable: true, enumerable: true,
+                        configurable: true,
+                    });
+                };
+                // 列表族的 item：Blink 只有索引属性（getter），没有 item 方法。
+                ['DataTransferItemList', 'TextTrackCueList'].forEach(function (n) {
+                    var C = window[n];
+                    if (!C || !C.prototype || ('item' in C.prototype)) { return; }
+                    try {
+                        __f226Fn(C.prototype, n, 'item', function (i) {
+                            if (!arguments.length) {
+                                throw new TypeError('Not enough arguments');
+                            }
+                            var v = this[__f226Idx(i)];
+                            return (v === undefined) ? null : v;
+                        }, 1);
+                    } catch (e) {}
+                });
+                // HTMLOptionsCollection.item / namedItem 在 WebKit 是**自有**
+                // 成员（HTMLOptionsCollection.idl 里带
+                // 「FIXME: Can these just be inherited from HTMLCollection」），
+                // 实现转交父接口，但接收者文案报自己的接口名。
+                (function () {
+                    var C = window.HTMLOptionsCollection;
+                    var HC = window.HTMLCollection;
+                    if (!C || !C.prototype || !HC || !HC.prototype) { return; }
+                    var hasOwn = function (o, n) {
+                        return Object.prototype.hasOwnProperty.call(o, n);
+                    };
+                    if (!hasOwn(C.prototype, 'item')) {
+                        try {
+                            __f226Fn(C.prototype, 'HTMLOptionsCollection', 'item',
+                                     function (i) {
+                                         if (!arguments.length) {
+                                             throw new TypeError('Not enough arguments');
+                                         }
+                                         return HC.prototype.item.call(
+                                             this, __f226Idx(i));
+                                     }, 1);
+                        } catch (e) {}
+                    }
+                    if (!hasOwn(C.prototype, 'namedItem')) {
+                        try {
+                            __f226Fn(C.prototype, 'HTMLOptionsCollection', 'namedItem',
+                                     function (n) {
+                                         if (!arguments.length) {
+                                             throw new TypeError('Not enough arguments');
+                                         }
+                                         return HC.prototype.namedItem.call(
+                                             this, __f226Str(n));
+                                     }, 1);
+                        } catch (e) {}
+                    }
+                })();
+                // MediaSession.callActionHandler：真机恒返回 Promise，品牌校验
+                // 失败也在 Promise 内 reject（不同步抛）。字典缺 action 或
+                // action 非法 → TypeError 'Type error'；合法 action 且已注册
+                // 处理器 → 调用并 resolve；否则 DOMException InvalidStateError。
+                (function () {
+                    var C = window.MediaSession;
+                    if (!C || !C.prototype || ('callActionHandler' in C.prototype)) {
+                        return;
+                    }
+                    var proto = C.prototype;
+                    var ACTIONS = ['play', 'pause', 'stop', 'nexttrack', 'previoustrack',
+                                   'seekbackward', 'seekforward', 'seekto', 'skipad',
+                                   'togglemicrophone', 'togglecamera', 'togglescreenshare'];
+                    var origSet = proto.setActionHandler;
+                    if (typeof origSet === 'function') {
+                        try {
+                            var wrapped = __maskNative(function (action, handler) {
+                                try {
+                                    __wkSt(this)['__act_' + action] = handler || null;
+                                } catch (e) {}
+                                return origSet.apply(this, arguments);
+                            }, 'setActionHandler');
+                            Object.defineProperty(wrapped, 'length',
+                                                  { value: origSet.length,
+                                                    configurable: true });
+                            Object.defineProperty(proto, 'setActionHandler', {
+                                value: wrapped, writable: true, enumerable: true,
+                                configurable: true,
+                            });
+                        } catch (e) {}
+                    }
+                    var fn = __maskNative(function (details) {
+                        var self = this;
+                        var ok = __slotHas(proto, self);
+                        return new Promise(function (resolve, reject) {
+                            if (!ok) {
+                                reject(__wkBrandErr('MediaSession',
+                                                    'callActionHandler', 'method'));
+                                return;
+                            }
+                            // 字典转换先做：action 缺失/非字符串 → 「required」；
+                            // 字符串但不在枚举内 → 「Type error」。
+                            var a = null;
+                            if (details !== null && typeof details === 'object') {
+                                a = details.action;
+                            }
+                            if (typeof a !== 'string') {
+                                reject(new TypeError('Member MediaSessionActionDetails.'
+                                    + 'action is required and must be an instance of '
+                                    + 'MediaSessionAction'));
+                                return;
+                            }
+                            if (ACTIONS.indexOf(a) < 0) {
+                                reject(new TypeError('Type error'));
+                                return;
+                            }
+                            var h = null;
+                            try { h = __wkSt(self)['__act_' + a] || null; } catch (e) {}
+                            if (typeof h === 'function') {
+                                try { h(details); } catch (e) {}
+                                resolve(undefined);
+                                return;
+                            }
+                            try {
+                                reject(new DOMException(
+                                    'The object is in an invalid state.',
+                                    'InvalidStateError'));
+                            } catch (e) { reject(new TypeError('InvalidStateError')); }
+                        });
+                    }, 'callActionHandler');
+                    try {
+                        Object.defineProperty(fn, 'length',
+                                              { value: 1, configurable: true });
+                    } catch (e) {}
+                    __wkStubFn.add(fn);
+                    Object.defineProperty(proto, 'callActionHandler', {
+                        value: fn, writable: true, enumerable: true,
+                        configurable: true,
+                    });
+                })();
+                // FileSystemHandle.move：同上恒 Promise；Blink 完全没有实现，
+                // 真实句柄也一律以 InvalidStateError reject（没有可转交的原生）。
+                (function () {
+                    var C = window.FileSystemHandle;
+                    if (!C || !C.prototype || ('move' in C.prototype)) { return; }
+                    var proto = C.prototype;
+                    var fn = __maskNative(function () {
+                        var self = this;
+                        var ok = __slotHas(proto, self);
+                        return new Promise(function (resolve, reject) {
+                            if (!ok) {
+                                reject(__wkBrandErr('FileSystemHandle', 'move', 'method'));
+                                return;
+                            }
+                            try {
+                                reject(new DOMException(
+                                    'The object is in an invalid state.',
+                                    'InvalidStateError'));
+                            } catch (e) { reject(new TypeError('InvalidStateError')); }
+                        });
+                    }, 'move');
+                    try {
+                        Object.defineProperty(fn, 'length',
+                                              { value: 2, configurable: true });
+                    } catch (e) {}
+                    __wkStubFn.add(fn);
+                    Object.defineProperty(proto, 'move', {
+                        value: fn, writable: true, enumerable: true,
+                        configurable: true,
+                    });
+                })();
+                // Document.getCSSCanvasContext：WebKit 的非标准遗留 API，Blink
+                // 早已删除（Document.idl 注「It has been dropped from Blink
+                // already」）。缓存按**文档 + 名字**键控，同名先注册的类型优先，
+                // 类型不符返回 null；宽度/高度走 long 转换后交给 canvas 自己的
+                // 无符号钳制（负数/超界回落 300×150 默认值）。
+                (function () {
+                    var C = window.Document;
+                    if (!C || !C.prototype || ('getCSSCanvasContext' in C.prototype)) {
+                        return;
+                    }
+                    var proto = C.prototype;
+                    var cache = new WeakMap();
+                    var TYPES = ['2d', 'bitmaprenderer', 'webgl', 'webgl2'];
+                    __f226Fn(proto, 'Document', 'getCSSCanvasContext',
+                             function (ctxId, name, width, height) {
+                                 if (arguments.length < 4) {
+                                     throw new TypeError('Not enough arguments');
+                                 }
+                                 var type = __f226Str(ctxId);
+                                 var key = __f226Str(name);
+                                 var w = __f226Long(width);
+                                 var h = __f226Long(height);
+                                 if (TYPES.indexOf(type) < 0) { return null; }
+                                 var m = cache.get(this);
+                                 if (!m) {
+                                     m = Object.create(null);
+                                     cache.set(this, m);
+                                 }
+                                 var hit = m[key];
+                                 if (hit) { return (hit.type === type) ? hit.ctx : null; }
+                                 var cv = this.createElement('canvas');
+                                 cv.width = w;
+                                 cv.height = h;
+                                 var ctx = null;
+                                 try { ctx = cv.getContext(type); } catch (e) {}
+                                 if (!ctx) { return null; }
+                                 m[key] = { type: type, ctx: ctx };
+                                 return ctx;
+                             }, 4);
+                })();
+                // GPU 三兄弟：真机没有 GPUError 全局，三个原型直接挂
+                // Object.prototype，构造器挂在 Function.prototype 上；message
+                // 与 stack 是各自的自有 getter（stack 恒 "_"，OOM 没有 stack）。
+                (function () {
+                    var store = new WeakMap();
+                    var mk = function (name, hasStack) {
+                        var base = window[name];
+                        if (typeof base !== 'function' || !base.prototype) { return; }
+                        var proto = base.prototype;
+                        var out = new Proxy(base, {
+                            construct: function (t, args) {
+                                if (!args.length) {
+                                    throw new TypeError('Not enough arguments');
+                                }
+                                var o = Reflect.construct(base, args, t);
+                                store.set(o, __f226Str(args[0]));
+                                return o;
+                            },
+                        });
+                        try { __maskNative(out, name, null, true); } catch (e) {}
+                        try {
+                            Object.defineProperty(out, 'length',
+                                                  { value: 1, configurable: true });
+                        } catch (e) {}
+                        try { Object.setPrototypeOf(out, Function.prototype); } catch (e) {}
+                        try { Object.setPrototypeOf(proto, Object.prototype); } catch (e) {}
+                        try {
+                            Object.defineProperty(proto, 'constructor', {
+                                value: out, writable: true, enumerable: false,
+                                configurable: true,
+                            });
+                        } catch (e) {}
+                        try {
+                            Object.defineProperty(window, name, {
+                                value: out, writable: true, enumerable: false,
+                                configurable: true,
+                            });
+                        } catch (e) {}
+                        var mem = function (member, get) {
+                            try { delete proto[member]; } catch (e) {}
+                            try {
+                                Object.defineProperty(proto, member, {
+                                    get: __maskNative(function () {
+                                        if (!store.has(this)) {
+                                            throw __wkBrandErr(name, member, 'getter');
+                                        }
+                                        return get(this);
+                                    }, 'get ' + member),
+                                    enumerable: true, configurable: true,
+                                });
+                            } catch (e) {}
+                        };
+                        mem('message', function (o) { return store.get(o); });
+                        if (hasStack) { mem('stack', function () { return '_'; }); }
+                    };
+                    mk('GPUValidationError', true);
+                    mk('GPUInternalError', true);
+                    mk('GPUOutOfMemoryError', false);
+                })();
+                // GPUPipelineError：继承 DOMException，构造器 length 0，stack
+                // 是自有 getter（"_"），reason 由 Blink 原生实现提供。
+                // 真机（/tmp/ord226/p_wk53）的构造顺序是：先查元数、再
+                // ToString(message)、再校验 init 字典与 reason，文案分三种；
+                // Blink 全用 'Failed to construct …' 前缀，直接暴露引擎。
+                (function () {
+                    var C = window.GPUPipelineError;
+                    if (!C || !C.prototype) { return; }
+                    var proto = C.prototype;
+                    var dR = Object.getOwnPropertyDescriptor(proto, 'reason');
+                    var oR = dR && dR.get;
+                    if (!oR) { return; }
+                    // 原生 reason getter 是唯一的内部槽探针：Object.create(proto)
+                    // 在 __slotHas 下算「是原型链上的一员」，真机却抛品牌错。
+                    var isReal = function (o) {
+                        if (o === null || o === undefined) { return false; }
+                        try { oR.call(o); return true; } catch (e) { return false; }
+                    };
+                    var REQ = 'Member GPUPipelineErrorInit.reason is required '
+                        + 'and must be an instance of GPUPipelineErrorReason';
+                    var out = new Proxy(C, {
+                        construct: function (t, args) {
+                            if (args.length < 2) {
+                                throw new TypeError('Not enough arguments');
+                            }
+                            var msg = __f226Str(args[0]);
+                            var init = args[1];
+                            if (init !== null && init !== undefined
+                                    && typeof init !== 'object'
+                                    && typeof init !== 'function') {
+                                throw new TypeError('Type error');
+                            }
+                            var r = (init === null || init === undefined)
+                                ? undefined : init.reason;
+                            if (r === undefined) { throw new TypeError(REQ); }
+                            var rs = __f226Str(r);
+                            if (rs !== 'validation' && rs !== 'internal') {
+                                throw new TypeError('Type error');
+                            }
+                            return Reflect.construct(C, [msg, { reason: rs }], t);
+                        },
+                    });
+                    try { __maskNative(out, 'GPUPipelineError', null, true); } catch (e) {}
+                    try {
+                        Object.defineProperty(out, 'length',
+                                              { value: 0, configurable: true });
+                    } catch (e) {}
+                    try { Object.defineProperty(window, 'GPUPipelineError',
+                                                 { value: out, writable: true,
+                                                   enumerable: false,
+                                                   configurable: true }); } catch (e) {}
+                    // 自有成员序：constructor, reason, stack（真机 JSC 序）。
+                    try { delete proto.reason; } catch (e) {}
+                    try { delete proto.stack; } catch (e) {}
+                    try { delete proto.constructor; } catch (e) {}
+                    try {
+                        Object.defineProperty(proto, 'constructor', {
+                            value: out, writable: true, enumerable: false,
+                            configurable: true,
+                        });
+                    } catch (e) {}
+                    try {
+                        Object.defineProperty(proto, 'reason', {
+                            get: __maskNative(function () {
+                                if (!isReal(this)) {
+                                    throw __wkBrandErr('GPUPipelineError',
+                                                       'reason', 'getter');
+                                }
+                                return oR.call(this);
+                            }, 'get reason'),
+                            enumerable: true, configurable: true,
+                        });
+                    } catch (e) {}
+                    try {
+                        Object.defineProperty(proto, 'stack', {
+                            get: __maskNative(function () {
+                                if (!isReal(this)) {
+                                    throw __wkBrandErr('GPUPipelineError',
+                                                       'stack', 'getter');
+                                }
+                                return '_';
+                            }, 'get stack'),
+                            enumerable: true, configurable: true,
+                        });
+                    } catch (e) {}
+                })();
+                // HTMLInputElement.colorSpace：反射 colorspace 属性，只认
+                // display-p3（大小写不敏感），其余一律 limited-srgb；setter
+                // 原样写属性。
+                (function () {
+                    var C = window.HTMLInputElement;
+                    if (!C || !C.prototype || ('colorSpace' in C.prototype)) { return; }
+                    var proto = C.prototype;
+                    Object.defineProperty(proto, 'colorSpace', {
+                        get: __maskNative(function () {
+                            if (!__slotHas(proto, this)) {
+                                throw __wkBrandErr('HTMLInputElement',
+                                                   'colorSpace', 'getter');
+                            }
+                            var v = null;
+                            try { v = this.getAttribute('colorspace'); } catch (e) {}
+                            if (v !== null && __f226Str(v).toLowerCase() === 'display-p3') {
+                                return 'display-p3';
+                            }
+                            return 'limited-srgb';
+                        }, 'get colorSpace'),
+                        set: __maskNative(function (v) {
+                            if (!__slotHas(proto, this)) {
+                                throw __wkBrandErr('HTMLInputElement',
+                                                   'colorSpace', 'setter');
+                            }
+                            try { this.setAttribute('colorspace', __f226Str(v)); } catch (e) {}
+                        }, 'set colorSpace'),
+                        enumerable: true, configurable: true,
+                    });
+                })();
+                // VTTCue.region：get/set，setter 只收 VTTRegion 实例或 null。
+                (function () {
+                    var C = window.VTTCue;
+                    if (!C || !C.prototype || ('region' in C.prototype)) { return; }
+                    var proto = C.prototype;
+                    var VR = window.VTTRegion;
+                    Object.defineProperty(proto, 'region', {
+                        get: __maskNative(function () {
+                            if (!__slotHas(proto, this)) {
+                                throw __wkBrandErr('VTTCue', 'region', 'getter');
+                            }
+                            var v = __wkSt(this).region;
+                            return (v === undefined) ? null : v;
+                        }, 'get region'),
+                        set: __maskNative(function (v) {
+                            if (!__slotHas(proto, this)) {
+                                throw __wkBrandErr('VTTCue', 'region', 'setter');
+                            }
+                            if (v === null || v === undefined) {
+                                __wkSt(this).region = null;
+                                return;
+                            }
+                            if (typeof VR === 'function' && !(v instanceof VR)) {
+                                throw new TypeError('The VTTCue.region attribute '
+                                    + 'must be an instance of VTTRegion');
+                            }
+                            __wkSt(this).region = v;
+                        }, 'set region'),
+                        enumerable: true, configurable: true,
+                    });
+                })();
+                // RTCPeerConnectionIceEvent.url：只读，缺席读作字符串 "null"；
+                // Blink 的 IDL 没有这个成员，init 字典里的 url 也得自己接住。
+                (function () {
+                    var C = window.RTCPeerConnectionIceEvent;
+                    if (!C || !C.prototype || ('url' in C.prototype)) { return; }
+                    var base = C;
+                    var out = new Proxy(base, {
+                        construct: function (t, args) {
+                            var o = Reflect.construct(base, args, t);
+                            var init = args[1];
+                            if (init && typeof init === 'object' && ('url' in init)) {
+                                __wkSt(o).url = init.url;
+                            }
+                            return o;
+                        },
+                    });
+                    try { __maskNative(out, 'RTCPeerConnectionIceEvent', null, true); } catch (e) {}
+                    try {
+                        Object.defineProperty(out, 'length',
+                                              { value: base.length, configurable: true });
+                    } catch (e) {}
+                    try {
+                        Object.defineProperty(base.prototype, 'constructor', {
+                            value: out, writable: true, enumerable: false,
+                            configurable: true,
+                        });
+                    } catch (e) {}
+                    try {
+                        Object.defineProperty(window, 'RTCPeerConnectionIceEvent', {
+                            value: out, writable: true, enumerable: false,
+                            configurable: true,
+                        });
+                    } catch (e) {}
+                    Object.defineProperty(base.prototype, 'url', {
+                        get: __maskNative(function () {
+                            if (!__slotHas(base.prototype, this)) {
+                                throw __wkBrandErr('RTCPeerConnectionIceEvent',
+                                                   'url', 'getter');
+                            }
+                            var v = __wkSt(this).url;
+                            return (v === undefined || v === null) ? null : __f226Str(v);
+                        }, 'get url'),
+                        enumerable: true, configurable: true,
+                    });
+                })();
+                // AbstractRange：真机把 startContainer/endContainer 放在
+                // AbstractRange.prototype 上（Range → AbstractRange → Object）；
+                // Blink 把它们留在内部 NodeRange.prototype。复制描述符即可让
+                // 成员集合与顺序都对上，不动 Range 的原型链。
+                (function () {
+                    var AR = window.AbstractRange;
+                    var R = window.Range;
+                    if (!AR || !AR.prototype || !R || !R.prototype) { return; }
+                    ['startContainer', 'endContainer'].forEach(function (n) {
+                        if (Object.prototype.hasOwnProperty.call(AR.prototype, n)) {
+                            return;
+                        }
+                        var d = null;
+                        var x = R.prototype;
+                        while (x && !d) {
+                            d = Object.getOwnPropertyDescriptor(x, n);
+                            if (!d) { x = Object.getPrototypeOf(x); }
+                        }
+                        if (!d) { return; }
+                        try { Object.defineProperty(AR.prototype, n, d); } catch (e) {}
+                    });
+                })();
+                // SVGMarkerElement.orient：反射 orient 属性。真机缺省读作空串
+                // （Blink 读作 null），setter 走 ToString。
+                (function () {
+                    var C = window.SVGMarkerElement;
+                    if (!C || !C.prototype || ('orient' in C.prototype)) { return; }
+                    var proto = C.prototype;
+                    Object.defineProperty(proto, 'orient', {
+                        get: __maskNative(function () {
+                            if (!__slotHas(proto, this)) {
+                                throw __wkBrandErr('SVGMarkerElement', 'orient', 'getter');
+                            }
+                            var v = this.getAttribute('orient');
+                            return (v === null) ? '' : __f226Str(v);
+                        }, 'get orient'),
+                        set: __maskNative(function (v) {
+                            if (!__slotHas(proto, this)) {
+                                throw __wkBrandErr('SVGMarkerElement', 'orient', 'setter');
+                            }
+                            try { this.setAttribute('orient', __f226Str(v)); } catch (e) {}
+                        }, 'set orient'),
+                        enumerable: true, configurable: true,
+                    });
+                    // orientType：Blink 原生已跟随属性，只有 auto-start-reverse
+                    // 映射成 0（真机是 3），补一个值视图。
+                    var d = null;
+                    try { d = Object.getOwnPropertyDescriptor(proto, 'orientType'); } catch (e) {}
+                    if (!d || !d.get) { return; }
+                    var orig = d.get;
+                    try {
+                        Object.defineProperty(proto, 'orientType', {
+                            get: __maskNative(function () {
+                                var v = orig.call(this);
+                                var a = null;
+                                try { a = this.getAttribute('orient'); } catch (e) {}
+                                if (a === 'auto-start-reverse' && v && v.baseVal !== 3) {
+                                    return new Proxy(v, {
+                                        get: function (t, k) {
+                                            if (k === 'baseVal' || k === 'animVal') { return 3; }
+                                            var r = t[k];
+                                            return (typeof r === 'function') ? r.bind(t) : r;
+                                        },
+                                    });
+                                }
+                                return v;
+                            }, 'get orientType'),
+                            enumerable: d.enumerable, configurable: true,
+                        });
+                    } catch (e) {}
+                })();
+                // SVGFEGaussianBlurElement.edgeMode：只读，返回 SameObject 的
+                // SVGAnimatedEnumeration。Blink 没有这个成员，也没有任何元素
+                // 能借出实例，故用 Proxy 包一个以 SVGAnimatedEnumeration.prototype
+                // 为原型的空对象——自有属性仍是 []，instanceof / 原型链 / tag 全对。
+                (function () {
+                    var C = window.SVGFEGaussianBlurElement;
+                    if (!C || !C.prototype || ('edgeMode' in C.prototype)) { return; }
+                    var proto = C.prototype;
+                    var AE = window.SVGAnimatedEnumeration;
+                    if (!AE || !AE.prototype) { return; }
+                    var MAP = { duplicate: 1, wrap: 2, none: 3 };
+                    var INV = { 1: 'duplicate', 2: 'wrap', 3: 'none' };
+                    var cache = new WeakMap();
+                    var read = function (el) {
+                        var v = '';
+                        try { v = __f226Str(el.getAttribute('edgeMode') || ''); } catch (e) {}
+                        v = v.toLowerCase();
+                        return (MAP[v] !== undefined) ? MAP[v] : 3;
+                    };
+                    Object.defineProperty(proto, 'edgeMode', {
+                        get: __maskNative(function () {
+                            if (!__slotHas(proto, this)) {
+                                throw __wkBrandErr('SVGFEGaussianBlurElement',
+                                                   'edgeMode', 'getter');
+                            }
+                            var o = cache.get(this);
+                            if (o) { return o; }
+                            var el = this;
+                            o = new Proxy(Object.create(AE.prototype), {
+                                get: function (t, k) {
+                                    if (k === 'baseVal' || k === 'animVal') {
+                                        return read(el);
+                                    }
+                                    var r = t[k];
+                                    return (typeof r === 'function') ? r.bind(t) : r;
+                                },
+                                set: function (t, k, v) {
+                                    if (k === 'baseVal') {
+                                        var n = __f226Long(v);
+                                        if (INV[n]) {
+                                            try { el.setAttribute('edgeMode', INV[n]); } catch (e) {}
+                                        }
+                                        return true;
+                                    }
+                                    t[k] = v;
+                                    return true;
+                                },
+                            });
+                            cache.set(el, o);
+                            return o;
+                        }, 'get edgeMode'),
+                        enumerable: true, configurable: true,
+                    });
+                })();
+                // WebKitMediaKeyError.code / systemCode：6 个常量之外的两个
+                // 只读成员，外加原型上的 toStringTag（真机
+                // `[object WebKitMediaKeyError]`）。
+                (function () {
+                    var C = window.WebKitMediaKeyError;
+                    if (!C || !C.prototype) { return; }
+                    var proto = C.prototype;
+                    ['code', 'systemCode'].forEach(function (n) {
+                        if (n in proto) { return; }
+                        try {
+                            Object.defineProperty(proto, n, {
+                                get: __maskNative(function () {
+                                    if (!__slotHas(proto, this)) {
+                                        throw __wkBrandErr('WebKitMediaKeyError',
+                                                           n, 'getter');
+                                    }
+                                    var s = __wkSt(this);
+                                    return (n in s) ? s[n] : 0;
+                                }, 'get ' + n),
+                                enumerable: true, configurable: true,
+                            });
+                        } catch (e) {}
+                    });
+                    try {
+                        Object.defineProperty(proto, Symbol.toStringTag, {
+                            value: 'WebKitMediaKeyError', writable: false,
+                            enumerable: false, configurable: true,
+                        });
+                    } catch (e) {}
+                })();
                 var __addIfaceObj = function (name, spec) {
                     var existing = (typeof window[name] !== 'undefined')
                         ? window[name] : null;
@@ -17718,6 +20080,11 @@ __SVG_SRC__
                                 if (mode === 'args' && args.length < len) {
                                     throw new TypeError('Not enough arguments');
                                 }
+                                // 四个 codec 的 init 字典按 WebKit 口径先过一遍
+                                // （F-202）；非 codec 名字直接返回，不影响别的
+                                // repair 条目。过了才交给原生，原生报错仍走
+                                // 下面 __wkNormMsg 兜底。
+                                __wcInitCheck(name, args);
                                 var o;
                                 try {
                                     o = Reflect.construct(base, args, t);
@@ -17847,15 +20214,28 @@ __SVG_SRC__
                     ((spec && spec.members) || []).forEach(function (m) {
                         var kind = 'ro';
                         var member = m;
+                        var mlen = 0;
                         if (m.charAt(0) === '!') {
                             kind = 'method'; member = m.slice(1);
                         } else if (m.charAt(0) === '=') {
                             kind = 'rw'; member = m.slice(1);
                         }
+                        // `name:arity` 是成员表给方法传 length 的写法，Worker 侧
+                        // 一直在解析（见 __wkMethodW），页面侧此前没有：整串被当
+                        // 成字面成员名装到原型上，于是 iOS 档多出
+                        // configure:1 / decode:1 / encode:1 / setHeaderValue:1
+                        // 这四个 WebKit 没有的键。实测对照：Android 档不跑 iOS
+                        // 规格，getOwnPropertyNames 里一个都没有——键是我们自己
+                        // 造的，不是 Blink 原生的重载别名。
+                        var ci = member.indexOf(':');
+                        if (ci !== -1) {
+                            mlen = parseInt(member.slice(ci + 1), 10) || 0;
+                            member = member.slice(0, ci);
+                        }
                         try {
                             if (existing && (member in proto)) { return; }
                             if (kind === 'method') {
-                                __wkMethod(proto, name, member, memberOk);
+                                __wkMethod(proto, name, member, memberOk, mlen);
                             } else {
                                 __wkProp(proto, name, member, kind === 'rw', init,
                                          memberOk);
@@ -18363,6 +20743,162 @@ __SVG_SRC__
                                 }, 'set ' + r.name),
                                 enumerable: true, configurable: true,
                             });
+                        } else if (r.kind === 'enum') {
+                            // F-226：WebIDL 枚举属性。真机口径（/tmp/ord216/r41、
+                            // r40 实测，KeyframeEffect.iterationComposite /
+                            // VTTCue.lineAlign / positionAlign）：
+                            //   * getter/setter 都校验接收者；
+                            //   * 赋值先 ToString，再查枚举表；`alias` 里的
+                            //     start/end 归一化成 "auto"（VTTCue.positionAlign
+                            //     的 WebIDL 里 start/end 是同位别名）；
+                            //   * 表外的值**静默丢弃**——当前值不变、实例也不
+                            //     多出自有属性（实测 'bogus'/5/null/undefined
+                            //     四种赋值读回都是旧值）。
+                            // 状态按实例存 __wkSt：真机实例自有属性为 []。
+                            var __evDef = r.value;
+                            var __evSet = Object.create(null);
+                            (r.values || []).forEach(function (s) { __evSet[s] = s; });
+                            var __evAlias = r.alias || null;
+                            if (__evAlias) {
+                                for (var __evA in __evAlias) {
+                                    if (Object.prototype.hasOwnProperty.call(__evAlias, __evA)) {
+                                        __evSet[__evA] = __evAlias[__evA];
+                                    }
+                                }
+                            }
+                            var __evKey = '__wk_' + r.name;
+                            var __evRead = function (self) {
+                                var st = __wkSt(self);
+                                return st[__evKey] === undefined
+                                    ? __evDef : st[__evKey];
+                            };
+                            Object.defineProperty(C.prototype, r.name, {
+                                get: __maskNative(function () {
+                                    if (!__slotHas(C.prototype, this)) {
+                                        throw __brandErr(C.prototype, r.name, 'getter');
+                                    }
+                                    return __evRead(this);
+                                }, 'get ' + r.name),
+                                set: __maskNative(function (v) {
+                                    if (!__slotHas(C.prototype, this)) {
+                                        throw __brandErr(C.prototype, r.name, 'setter');
+                                    }
+                                    var s;
+                                    try { s = String(v); } catch (e) { return; }
+                                    var hit = __evSet[s];
+                                    if (hit !== undefined) { __wkSt(this)[__evKey] = hit; }
+                                }, 'set ' + r.name),
+                                enumerable: true, configurable: true,
+                            });
+                        } else if (r.kind === 'mirror') {
+                            // F-226：只读镜像成员——真机把它实现成对另一个 IDL
+                            // 属性的转交（SecurityPolicyViolationEvent.lineno →
+                            // lineNumber、colno → columnNumber，r39/r40 实测：
+                            // g:true s:false e:true c:true，值随构造选项变化，
+                            // 品牌文案按**自己的**名字报）。
+                            var __mrOf = r.of || r.name;
+                            Object.defineProperty(C.prototype, r.name, {
+                                get: __maskNative(function () {
+                                    if (!__slotHas(C.prototype, this)) {
+                                        throw __brandErr(C.prototype, r.name, 'getter');
+                                    }
+                                    return this[__mrOf];
+                                }, 'get ' + r.name),
+                                enumerable: true, configurable: true,
+                            });
+                        } else if (r.kind === 'attr') {
+                            // F-221：反向缺口——真机有、Blink 无的**属性反射**
+                            // 成员（cue/cuebackground/accessKeyLabel/
+                            // webkitdropzone/autocorrect/headingOffset/
+                            // headingReset）。不能用 rw：它把值存进
+                            // `this['__wk_' + name]`，每个元素因此多一个自有
+                            // 属性，反过来就是判据。这里只读写同名小写属性。
+                            // 取值口径逐项实测于 /tmp/f276（WebKit 26.5）：
+                            //   bool  → 属性在即 true（值是 "false"/"" 也算）；
+                            //   onoff → 值大小写不敏感等于 "off" 才 false
+                            //           （HTMLAttribute::shouldAutocorrect）；
+                            //   ulong → WTF::parseUInt：跳过前导空白、可带
+                            //           '+'、只吃十进制数字（尾随垃圾允许，
+                            //           "5px"→5），超过 2147483647 归零；
+                            //   string→ 属性缺席返回 ""（webkitdropzone 无
+                            //           LegacyNullToEmptyString，赋 null 得
+                            //           "null"）；
+                            //   accessKeyLabel → Cocoa 的 "^⌥"+accessKey
+                            //           （HTMLElement.cpp:753）。
+                            var __atAttr = String(r.attr || r.name).toLowerCase();
+                            var __atKind = r.type || 'string';
+                            var __atGet = function (el) {
+                                var v = el.getAttribute(__atAttr);
+                                if (__atKind === 'bool') { return v !== null; }
+                                if (__atKind === 'onoff') {
+                                    return !(v !== null
+                                             && v.toLowerCase() === 'off');
+                                }
+                                if (__atKind === 'ulong') {
+                                    if (v === null) { return 0; }
+                                    var s = String(v);
+                                    var q = 0;
+                                    while (q < s.length && ' \t\n\f\r'.indexOf(s.charAt(q)) >= 0) {
+                                        q++;
+                                    }
+                                    if (q < s.length && s.charAt(q) === '+') { q++; }
+                                    var acc = 0, any = false;
+                                    for (; q < s.length; q++) {
+                                        var dg = s.charCodeAt(q) - 48;
+                                        if (dg < 0 || dg > 9) { break; }
+                                        any = true;
+                                        acc = acc * 10 + dg;
+                                        if (acc > 2147483647) { return 0; }
+                                    }
+                                    return any ? acc : 0;
+                                }
+                                if (__atKind === 'accessKeyLabel') {
+                                    var ak = el.getAttribute('accesskey');
+                                    return ak ? '\u2303\u2325' + ak : '';
+                                }
+                                return v === null ? '' : v;
+                            };
+                            var __atSet = function (el, v) {
+                                if (__atKind === 'bool') {
+                                    if (v) { el.setAttribute(__atAttr, ''); }
+                                    else { el.removeAttribute(__atAttr); }
+                                    return;
+                                }
+                                if (__atKind === 'onoff') {
+                                    el.setAttribute(__atAttr, v ? 'on' : 'off');
+                                    return;
+                                }
+                                if (__atKind === 'ulong') {
+                                    // IDL unsigned long：先 ToUint32 再落属性，
+                                    // 越过 INT_MAX 的落 "0"（/tmp/f276：
+                                    // 2147483648→"0"、5000000000→"705032704"）。
+                                    var u = v >>> 0;
+                                    el.setAttribute(__atAttr,
+                                        u > 2147483647 ? '0' : String(u));
+                                    return;
+                                }
+                                el.setAttribute(__atAttr, String(v));
+                            };
+                            var __atDesc = {
+                                get: __maskNative(function () {
+                                    if (!__slotHas(C.prototype, this)) {
+                                        throw __wkBrandErr(C.name || r.ctor,
+                                                           r.name, 'getter');
+                                    }
+                                    return __atGet(this);
+                                }, 'get ' + r.name),
+                                enumerable: true, configurable: true,
+                            };
+                            if (__atKind !== 'accessKeyLabel') {
+                                __atDesc.set = __maskNative(function (v) {
+                                    if (!__slotHas(C.prototype, this)) {
+                                        throw __wkBrandErr(C.name || r.ctor,
+                                                           r.name, 'setter');
+                                    }
+                                    __atSet(this, v);
+                                }, 'set ' + r.name);
+                            }
+                            Object.defineProperty(C.prototype, r.name, __atDesc);
                         } else {
                             var __gv = r.value;
                             Object.defineProperty(C.prototype, r.name, {
@@ -18409,6 +20945,9 @@ __SVG_SRC__
                 // 访问器（实测 fp-chromium 148：init 脚本里改完立即生效，但 DCL
                 // 一到又回到 enumerable:true），因此安装函数要能重入，并在 DCL
                 // 与 load 时各补一次。
+                // 152 复核：该「装回」现象未复现——init 脚本里把 ontouchstart 改成
+                // enumerable:false 后，DCL 与 load 两个时点都保持 false。重入安装
+                // 因此从「必须」降级为防御性保留（对 148 及后续可能复现的内核仍有效）。
                 __installHandlers = function () {
                     (__add.handlers || []).forEach(function (h) {
                         var host = (h.ctor === 'window') ? window
@@ -18433,7 +20972,11 @@ __SVG_SRC__
                                     }
                                     Object.defineProperty(host, h.name, nd);
                                 }
-                                return;
+                                // F-226：继承来的名字不能靠 `in` 判定就收工——
+                                // 真机某些宿主是**自有**访问器（例：HTMLBodyElement
+                                // 的 webkitmouseforce* 在 WebKit 自己声明），而 Blink
+                                // 只从父类继承。force 行在没有自有描述符时继续往下建。
+                                if (ex || !h.force) { return; }
                             }
                             var key = '__wkH_' + h.name;
                             var evName = h.name.replace(/^on/, '');
@@ -18458,7 +21001,25 @@ __SVG_SRC__
                 __installHandlers();
                 try {
                     if (document.readyState === 'loading') {
+                        // HTMLBodyElement/HTMLFrameSetElement may not yet be
+                        // exposed when a document-start script runs.  A page
+                        // can query these prototypes from a DOMContentLoaded
+                        // callback, so waiting only for DCL leaves a small
+                        // race where the WebKit pageswap/pagereveal surface is
+                        // still absent.  readystatechange fires at the
+                        // interactive transition before DCL and is cheap to
+                        // repeat (the installer is idempotent).
+                        document.addEventListener('readystatechange', __installHandlers);
                         document.addEventListener('DOMContentLoaded', __installHandlers);
+                    }
+                    // If the constructor table is populated after the first
+                    // parser checkpoint, retry once in the task queue as well.
+                    // This covers about:blank → real-document swaps without
+                    // leaving a visible sentinel on document/window.
+                    if (typeof queueMicrotask === 'function') {
+                        queueMicrotask(__installHandlers);
+                    } else {
+                        setTimeout(__installHandlers, 0);
                     }
                     window.addEventListener('load', __installHandlers);
                 } catch (e) {}
@@ -20007,11 +22568,21 @@ __SVG_SRC__
             } catch (e) {}
         }
 
+        // F-222：WebTransport 族整体接管（见模块级 _WT_SRC）。放在删除段
+        // 之前：低版本 profile 上 removeGlobals 仍能把这 8 个名字抹掉。
+__WT_SRC__
+
         // ---- 接口原型成员差集（F-26 / F-27）----
         // 放在所有补丁之后：先让其他补丁建立自己的成员，再统一执行删除，
         // 避免「先删后补」的顺序依赖。configurable:false 的成员删不掉时，
         // 以 undefined getter 兜底（与 removeProp 同语义）。
         var __dropMembers = D.dropMembers || {};
+        // F-226：抽成函数，CSP 段之后要再跑一次——_CSP_SRC 按 _CSP_P_NAMES
+        // 重建 CSSStyleProperties.prototype，任何命中 dropMembers 的名字都会
+        // 被重新装回去（当前 dropMembers 里已无 CSSStyleProperties 条目：
+        // -webkit-touch-callout / -webkit-overflow-scrolling 在 iOS 上是有的，
+        // PlatformEnableCocoa.h:1075-1080 按 PLATFORM(IOS_FAMILY) 置 1）。
+        var __applyDrops = function () {
         for (var __ctorName in __dropMembers) {
             if (!Object.prototype.hasOwnProperty.call(__dropMembers, __ctorName)) { continue; }
             var __ctor = null;
@@ -20024,11 +22595,19 @@ __SVG_SRC__
             for (var __mi = 0; __mi < __mems.length; __mi++) {
                 var __mn = __mems[__mi];
                 try { delete __owner[__mn]; } catch (e) {}
-                if (__mn in __owner) {
+                // F-226：判据必须是**自有**成员。`in` 会把父原型上的同名成员
+                // 也算进来（MouseEvent.pageX 在 UIEvent.prototype、RTCEncoded*
+                // 的 toString 在 Object.prototype），于是删成功后又被装上一个
+                // 恒 undefined 的自有 getter，既遮蔽了本该继承的原生实现，也让
+                // 名字重新出现在 getOwnPropertyNames 里——正是要删的那一项。
+                // 只有删不掉的（configurable:false）才需要兜底。
+                if (Object.prototype.hasOwnProperty.call(__owner, __mn)) {
                     defineGet(__owner, __mn, undefined);
                 }
             }
         }
+        };
+        __applyDrops();
 
         // F-224：处理器安装器在补成员段里已经跑过一轮，但那时 onbeforecopy/
         // cut/paste 还能从 Element.prototype 继承到，`in` 判定为真，只纠正
@@ -20075,6 +22654,8 @@ __SVG_SRC__
         // protoOrder 重排之后——CSSStyleDeclaration 的 cssRules/getPropertyCSSValue
         // 由 protos 段补入，D 原型裁剪重排必须先看到它们才能落成 WebKit 11 名序。
 __CSP_SRC__
+        // F-226：CSP 段会重建一批原型，dropMembers 需再应用一次。
+        __applyDrops();
 
         // ---- FontFace：裁掉宿主本地字体（F-163）----
         // 放在最后：包装器复用原生原型对象，前面的成员差集/顺序重排都作用在
@@ -20142,6 +22723,8 @@ def build_mobile_patch(spec: Dict[str, Any]) -> str:
         "protoOrder": dict(spec.get("protoOrder") or {}),
         # F-89：CSS.supports 白名单的版本门控（低于 profile 版本的属性 false）
         "cssGate": list(spec.get("cssGate") or []),
+        # F-222：WebTransport 族整体接管（iOS 26.4+）
+        "wt": bool(spec.get("wt")),
         "permissions": dict(spec.get("permissions") or {}),
         # F-94：getSupportedConstraints 的键集白名单（iOS 逐项回填）
         "supportedConstraints": list(spec.get("supportedConstraints") or []),
@@ -20175,6 +22758,7 @@ def build_mobile_patch(spec: Dict[str, Any]) -> str:
             .replace("__MC_SRC__", _MC_SRC)
             .replace("__FF_SRC__", _FONT_FACE_SRC)
             .replace("__SVG_SRC__", _SVG_SRC)
+            .replace("__WT_SRC__", _WT_SRC)
             .replace("__CSP_SRC__", _CSP_SRC)
             .replace("__SPEC__", json.dumps(payload, ensure_ascii=False)))
 
@@ -21053,11 +23637,6 @@ __MC_SRC__
                     }
                     return numeric(v, label, idx);
                 };
-                var fnReq = function (dict, iface, member, type) {
-                    if (typeof dict[member] === 'function') { return; }
-                    throw new TypeError('Member ' + iface + '.' + member
-                                        + ' is required and must be an instance of ' + type);
-                };
                 if (name === 'CSSUnitValue') {
                     var val = Number(need(0));
                     var unit = String(need(1)).toLowerCase();
@@ -21212,15 +23791,9 @@ __MC_SRC__
                     out.readable = new ReadableStream();
                 } else if (name === 'AudioDecoder' || name === 'AudioEncoder'
                            || name === 'VideoDecoder' || name === 'VideoEncoder') {
-                    if (!__wkIsObj(need(0))) { throw new TypeError('Type error'); }
-                    var di = args[0];
-                    var initName = 'WebCodecs' + name + 'Init';
-                    fnReq(di, initName, 'error', 'WebCodecsErrorCallback');
-                    fnReq(di, initName, 'output', (name === 'AudioDecoder')
-                            ? 'WebCodecsAudioDataOutputCallback'
-                            : (name === 'VideoDecoder') ? 'WebCodecsVideoFrameOutputCallback'
-                            : (name === 'AudioEncoder') ? 'WebCodecsEncodedAudioChunkOutputCallback'
-                            : 'WebCodecsEncodedVideoChunkOutputCallback');
+                    // 合成构造器也报同一套文案：表在 __WC_MEMBER 的 outCb 上，
+                    // 与原生委托的三个站点共用 __wcInitCheck（F-202）。
+                    __wcInitCheck(name, args);
                 } else if (name === 'VideoTrackGenerator') {
                     out.muted = false;
                 }
@@ -21287,6 +23860,18 @@ __MC_SRC__
                             if (mode === 'illegal') { throw new TypeError('Illegal constructor'); }
                             if (mode === 'args' && args.length < len) {
                                 throw new TypeError('Not enough arguments');
+                            }
+                            // native：把构造交回原生构造器。WebCodecs 这类接口
+                            // 的每个访问器都带 C++ 品牌校验，Object.create(原型)
+                            // 出来的合成对象读 `.state` 直接抛 Illegal invocation，
+                            // 而原生实例的形态本就与真机逐轴相同（152 与
+                            // WebKit 26.5 实测：length / 父构造器 / toStringTag /
+                            // 静态 / 原型成员 / 全局描述符全等），只有 TypeError
+                            // 文案是 Blink 措辞。所以只换文案、不换实例。
+                            if (spec.native) {
+                                __wcInitCheck(name, args);
+                                try { return Reflect.construct(existing, args, existing); }
+                                catch (e) { throw __wkNormErrW(e); }
                             }
                             var base = Object.create(t.prototype);
                             __wkStateW.set(base, Object.create(null));
@@ -21779,6 +24364,20 @@ __MC_SRC__
             // Blink 的 Worker 异常同样带 'Failed to execute …' 前缀。
             var __wkNormMsgW = function (msg) {
                 var s = String(msg);
+                // 构造器文案：Blink 带 Failed to construct 'X': 前缀，真机是裸
+                // 文案（与页面 __wkNormMsg 同口径；Worker 侧此前漏了这一支，
+                // spec.native 交回原生构造器后必须靠它兜住）。
+                var c = /^Failed to construct '[^']*': (.*)$/.exec(s);
+                if (c) {
+                    var crest = c[1];
+                    if (/^Please use the 'new' operator/.test(crest)) {
+                        return "Constructor requires 'new' operator";
+                    }
+                    if (/arguments? required, but only .* present/.test(crest)) {
+                        return 'Not enough arguments';
+                    }
+                    return crest;
+                }
                 var p = /^Failed to (?:execute '[^']*' on|set the '[^']*' property on) '[^']*': (.*)$/.exec(s);
                 if (!p) { return s; }
                 var body = p[1];
@@ -22159,6 +24758,11 @@ __MC_SRC__
                                     __wcIcsImpl(name, __wcIcsKind(name)), 1);
                     } catch (e) {}
                 });
+            // 原型成员文案（F-132 延伸）。这四个接口在 Worker 里要到「首脚本
+            // 开始」才装上全局（F-133/F-150 同一时序坑），本层多数时候拿到
+            // 的是 undefined，真正的接管在 _WORKER_LATE_TEMPLATE。
+            try { __wcPatchMembers(); } catch (e) {}
+            try { __wcPatchDataCtors(); } catch (e) {}
             // mediaCapabilities 原型方法（F-135）：MediaCapabilities 在
             // `Exposed=(Window,DedicatedWorker)` 里，WorkerNavigator 也有该属性。
             try {
@@ -22477,6 +25081,9 @@ __MC_SRC__
                 });
             } catch (e) {}
         })();
+        // F-222：WebTransport 族整体接管（与页面同一份实现）
+__WT_SRC__
+
         // ---- 接口原型成员差集（F-102）----
         // 与页面 dropMembers 同一张表；放在接口补建之后，删除才不会被随后的
         // repair 重新装回。Worker 全局没有的构造器直接跳过。
@@ -22491,8 +25098,9 @@ __MC_SRC__
                 var mems = dm[cn] || [];
                 for (var mi = 0; mi < mems.length; mi++) {
                     try { delete P[mems[mi]]; } catch (e) {}
+                    // F-226：同页面侧，判据是自有成员，`in` 会命中父原型。
                     try {
-                        if (mems[mi] in P) {
+                        if (Object.prototype.hasOwnProperty.call(P, mems[mi])) {
                             Object.defineProperty(P, mems[mi], {
                                 get: __maskNative(function () { return undefined; },
                                                   'get ' + mems[mi]),
@@ -22884,6 +25492,8 @@ def build_worker_patch(spec: Dict[str, Any]) -> str:
         "connectionType": str(spec.get("connectionType") or ""),
         "downlinkMax": spec.get("downlinkMax"),
         "ios": bool(spec.get("ios")),
+        # F-222：WebTransport 族整体接管（Worker 全局同样有这 8 个名字）
+        "wt": bool(spec.get("wt")),
         "webgpu": spec.get("webgpu"),
         "webgl": spec.get("webgl"),
         "webglProfile": spec.get("webglProfile"),
@@ -22901,6 +25511,7 @@ def build_worker_patch(spec: Dict[str, Any]) -> str:
             .replace("__WC_SRC__", _WEBCODECS_ICS_SRC)
             .replace("__MC_SRC__", _MC_SRC)
             .replace("__FF_SRC__", _FONT_FACE_SRC)
+            .replace("__WT_SRC__", _WT_SRC)
             .replace("__SPEC__", json.dumps(payload, ensure_ascii=False)))
 
 
@@ -23049,6 +25660,8 @@ _WORKER_LATE_TEMPLATE = r"""
     })();
 __WC_SRC__
 __MC_SRC__
+    // F-222：WebTransport 族（调用点在本模板末尾，此处只声明实现）
+__WT_SRC__
     var __staticW = function (Ctor, name, impl, len) {
         try {
             var fn = function () { return impl(this, arguments); };
@@ -23068,6 +25681,101 @@ __MC_SRC__
                           __wcIcsImpl(name, __wcIcsKind(name)), 1);
             } catch (e) {}
         });
+    // 原型成员文案（F-132 延伸）：与静态面同一时机——这四个接口在本层
+    // 断点窗口里才刚被内核装上全局，主补丁那一层看不到它们。
+    try { __wcPatchMembers(); } catch (e) {}
+    try { __wcPatchDataCtors(); } catch (e) {}
+    // ---- 构造器文案的本层接管（F-133 延伸）----
+    // WebCodecs 四个与 NavigationPreloadManager 是内核在「Worker 首脚本开始」
+    // 时才装到全局上的：暂停态 Runtime.evaluate 里 `typeof self.AudioDecoder`
+    // 恒为 undefined（见 build_worker_late_patch），所以主补丁的 repair 分支
+    // 对它们永远走不到——那一层只会补出一个合成构造器，随后又被内核的原生
+    // 安装覆盖。实测直播 Worker：`new AudioDecoder()` 报 Blink 的
+    // "Failed to construct 'AudioDecoder': 1 argument required, but only 0
+    // present."，真机（WebKit 26.5）是裸文案 "Not enough arguments"。
+    // 本层与静态 isConfigSupported 同一时机。只换文案、不换实例：守卫过参数
+    // 个数之后把构造交回当前全局的构造器，原生实例的品牌校验、原型链、
+    // toStringTag 全部保持内核形态。
+    // 幂等：先无参调用一次探当前文案，只有 Blink 的 Failed to construct 措辞
+    // 才接管；已被主补丁接管的（短文案）跳过，不套第二层 Proxy。SW 的
+    // defer 安装器会反复重跑本层，靠的就是这个判定。
+    (function () {
+        var list = D.ctorMsg || {};
+        var __normCtorErr = function (e) {
+            try {
+                if (!(e instanceof TypeError)) { return e; }
+                var m = /^Failed to construct '[^']*': (.*)$/.exec(e.message || '');
+                if (!m) { return e; }
+                var rest = m[1];
+                if (/^Please use the 'new' operator/.test(rest)) {
+                    return new TypeError("Constructor requires 'new' operator");
+                }
+                if (/arguments? required, but only .* present/.test(rest)) {
+                    return new TypeError('Not enough arguments');
+                }
+                return new TypeError(rest);
+            } catch (e2) { return e; }
+        };
+        // 每个接口自己一层作用域：var 在 for…in 里是函数级的，直接循环会让
+        // 所有 Proxy 的 trap 共用最后一次迭代的 mode/len/C（实测六个构造器
+        // 全部按最后一个的语义抛 Illegal constructor，并把构造交错了对象）。
+        var wrap = function (name, spec) {
+            var mode = spec.mode || 'illegal';
+            if (mode === 'ok') { return; }
+            var len = spec.len || 0;
+            var C = self[name];
+            if (typeof C !== 'function' || !C.prototype) { return; }
+            // 探当前文案：优先无参构造。Blink 的 illegal 构造器 [[Call]] 抛裸
+            // "Illegal constructor"、[[Construct]] 才抛长句
+            // "Failed to construct 'X': Illegal constructor"（NavigationPreloadManager
+            // 实测），只看 [[Call]] 会把这类接口整个漏掉；反过来 WebKit 两个方向
+            // 都是短文案，所以「长句」就是需要接管的那一个。
+            var probe = '';
+            try { new C(); } catch (pe) { probe = String((pe && pe.message) || pe); }
+            if (probe.indexOf('Failed to construct') !== 0) {
+                probe = '';
+                try { C(); } catch (pe2) { probe = String((pe2 && pe2.message) || pe2); }
+            }
+            if (probe.indexOf('Failed to construct') !== 0) { return; }
+            var applyMsg = (mode === 'illegal') ? 'Illegal constructor'
+                                                : "Constructor requires 'new' operator";
+            var out = new Proxy(C, {
+                apply: function () { throw new TypeError(applyMsg); },
+                construct: function (t, args) {
+                    if (mode === 'illegal') {
+                        throw new TypeError('Illegal constructor');
+                    }
+                    if (mode === 'args' && args.length < len) {
+                        throw new TypeError('Not enough arguments');
+                    }
+                    __wcInitCheck(name, args);
+                    try { return Reflect.construct(C, args, C); }
+                    catch (e) { throw __normCtorErr(e); }
+                },
+            });
+            try {
+                Object.defineProperty(out, 'length',
+                    { value: len, configurable: true });
+            } catch (e) {}
+            __maskNative(out, name, null, true);
+            // 原型上的 constructor 跟着换成对外的 Proxy，否则
+            // `x.constructor !== X` 自相矛盾（x 为原生实例）。
+            try {
+                Object.defineProperty(C.prototype, 'constructor', {
+                    value: out, writable: true, enumerable: false,
+                    configurable: true,
+                });
+            } catch (e) {}
+            Object.defineProperty(self, name, {
+                value: out, writable: true, enumerable: false,
+                configurable: true,
+            });
+        };
+        for (var name in list) {
+            if (!Object.prototype.hasOwnProperty.call(list, name)) { continue; }
+            try { wrap(name, list[name] || {}); } catch (e) {}
+        }
+    })();
     // ---- WebGPU：Worker 内 GPUAdapterInfo 与主文档同口径 ----
     // GPUAdapterInfo 与 WebCodecs 同理，是内核在 Worker 首脚本开始时才安装
     // 的接口对象——暂停态 Runtime.evaluate 里 `typeof GPUAdapterInfo` 恒为
@@ -23196,6 +25904,10 @@ __MC_SRC__
             });
         } catch (e) {}
     }
+    // F-222：WebTransport 族整体接管。Worker 的 WebTransport 等接口由内核在
+    // 首脚本执行时才安装，暂停态补丁读不到——只能在这一层（beforeScriptExecution
+    // 断点，脚本首行未执行）装一次（/tmp/f411 实测）。
+    if (D.wt) { __wtInstall(); }
 })();
 """
 
@@ -23206,7 +25918,17 @@ def build_worker_late_patch(spec: Dict[str, Any]) -> str:
     WebCodecs 的四个接口由内核在 Worker 首脚本开始时才安装，暂停态
     `Runtime.evaluate` 读不到，所以静态 `isConfigSupported` 的包装只能
     放在「首行执行前」的断点窗口里（与全局差集补删同一时机）。
+
+    同一时机也用来接管构造器文案：workerAdd 里标了 `repair` 的接口在本层
+    才第一次「看得见原生」，按 {name: {mode, len}} 下发给 `D.ctorMsg`。
     """
+    ctor_msg: Dict[str, Dict[str, Any]] = {}
+    for name, entry in ((spec.get("workerAdd") or {})
+                        .get("interfaces") or {}).items():
+        if not isinstance(entry, dict) or not entry.get("repair"):
+            continue
+        ctor_msg[name] = {"mode": entry.get("construct") or "illegal",
+                          "len": int(entry.get("length") or 0)}
     payload = {
         "ios": bool(spec.get("ios")),
         "av1": bool(spec.get("av1")),
@@ -23215,11 +25937,27 @@ def build_worker_late_patch(spec: Dict[str, Any]) -> str:
         "canvasAvif": bool(spec.get("canvasAvif")),
         "blankAvif8x8": _BLANK_AVIF_8X8_B64
         if spec.get("canvasAvif") else "",
+        "ctorMsg": ctor_msg,
+        # F-222：WebTransport 族整体接管（Worker 全局同样有这 8 个名字）
+        "wt": bool(spec.get("wt")),
     }
     return (_WORKER_LATE_TEMPLATE
             .replace("__WC_SRC__", _WEBCODECS_ICS_SRC)
             .replace("__MC_SRC__", _MC_SRC)
+            .replace("__WT_SRC__", _WT_SRC)
             .replace("__SPEC__", json.dumps(payload, ensure_ascii=False)))
+
+
+from enum import Enum
+
+
+class _SensorState(Enum):
+    """Android CDP 虚拟传感器的内部状态机。"""
+    NOT_ENABLED = 0      # 未启用（非 Android 或未触发）
+    INITIALIZING = 1     # 正在初始化（enable + 首次推送）
+    RUNNING = 2          # 正常运行
+    FAILED = 3           # 连续失败已停止
+    SKIPPED = 4          # 明确跳过（非 Android）
 
 
 class MobileEmulationSession:
@@ -23300,6 +26038,8 @@ class MobileEmulationSession:
                              "ogg": (_preset_ver is not None
                                      and _preset_ver >= (18, 4))},
                 "webm": (_preset_ver is not None and _preset_ver >= (17, 4)),
+                "wt": bool(target_os == "ios" and _preset_ver is not None
+                           and _preset_ver >= (26, 4)),
                 "ogg": (_preset_ver is not None and _preset_ver >= (18, 4)),
                 "webglProfile": _webgl_profile(target_os),
                 "ios": target_os == "ios", "android": target_os == "android",
@@ -23366,8 +26106,9 @@ class MobileEmulationSession:
         self._ua_guard_busy: set[str] = set()
         self._ua_guard_total = 0
         # 传感器仿真（Android）：虚拟传感器是浏览器进程级全局对象，全会话
-        # 一条读数循环即可（详见 _setup_sensors）；supported=None 表示未探测
-        self._sensor_supported: Optional[bool] = None
+        # 一条读数循环即可（详见 _setup_sensors）。状态机避免把
+        # "未尝试"、"不支持" 与 "连续失败" 混成一个布尔值。
+        self._sensor_state: _SensorState = _SensorState.NOT_ENABLED
         self._sensor_task: Optional[asyncio.Task] = None
         self._sensor_session: Optional[str] = None
         # 已装虚拟平台认证器的 target（session）集合：每个 target 各装一份，
@@ -23423,7 +26164,7 @@ class MobileEmulationSession:
         self._wire_sessions.clear()
         self._worker_drop_waiters.clear()
         self._safe_sessions.clear()
-        self._sensor_supported = None
+        self._sensor_state = _SensorState.NOT_ENABLED
         self._sensor_session = None
         # 重连 = 新 CDP 连接：session 标识全部失效，认证器须按 target 重装。
         self._virtual_auth_targets.clear()
@@ -24144,7 +26885,9 @@ class MobileEmulationSession:
                         "media": "screen",
                         "features": [{"name": "color-gamut", "value": self.display_gamut}],
                     }, session_id=session_id)
-            # 不启用 Emulation.setEmitTouchEventsForMouse：实测（fp-chromium 148）
+            # 不启用 Emulation.setEmitTouchEventsForMouse：实测（fp-chromium 148，
+            # 152 复核一致：启用后 mousePressed 命令 6s 内无应答，而
+            # dispatchTouchEvent 应答正常）
             # 该转换会吞掉 mousePressed/Released 的 CDP 应答 → Playwright 点击
             # 永久挂起，且产出序列缺兼容鼠标事件与 click。移动端自动化应改用
             # Input.dispatchTouchEvent 派发（见 docs/移动端大厂检测对抗优化方案.md
@@ -24731,7 +27474,7 @@ class MobileEmulationSession:
         #     使用 Display P3，Android 仅 Pixel 8 系列（或显式面板字段）使用
         #     P3，其余保守使用 sRGB。宿主桌面显示器的实际色域不能泄漏到目标
         #     profile，CDP 的 setEmulatedMedia 可原生注入该特性，无需 JS 改写。
-        #     实测（fp-chromium 148）：立即生效、同一页面内导航后保持、同进程
+        #     实测（fp-chromium 148，152 复核一致）：立即生效、同一页面内导航后保持、同进程
         #     iframe 继承，但**不跨页面**（新 page 目标回到 sRGB）——故页面路径
         #     与 OOPIF 路径各自下发，且每次页面级仿真都重发。
         if self.display_gamut in ("srgb", "p3", "rec2020"):
@@ -24744,9 +27487,10 @@ class MobileEmulationSession:
         # 2.6 安全区（P2-5 后半）：真机 iOS 在 viewport-fit=cover 页面把
         #     刘海/灵动岛/Home Indicator 换算成 env(safe-area-inset-*) 计算值。
         #     CDP 覆盖不受 viewport-fit 约束、且跨导航保持（实测 fp-chromium
-        #     148），因此挂载与每次主文档提交都先清零，由 _sync_safe_area
-        #     按该文档 <meta viewport> 静态判定（WebKit 只在解析 meta 时
-        #     决定是否避让，页面载入后改写 meta 不会重新生效）。
+        #     148，152 复核一致：下发 59/34 后同页导航仍为 59px/34px，
+        #     新的 page 目标回到 0）。因此挂载与每次主文档提交都先清零，由
+        #     _sync_safe_area 按该文档 <meta viewport> 静态判定（WebKit 只在
+        #     解析 meta 时决定是否避让，页面载入后改写 meta 不会重新生效）。
         if self.ios and self.safe_area:
             self._safe_sessions.add(sid)
             await self._clear_safe_area(sid)
@@ -24839,8 +27583,8 @@ class MobileEmulationSession:
         # 本层的 CDPError。安全区只是视觉校准，连接已关闭时直接结束任务，不能
         # 把一个正常的浏览器停止动作变成 ``Task exception was never retrieved``。
         with contextlib.suppress(Exception):
-            # 空 insets：未给出的边按 0 计算（实测 fp-chromium 148 下
-            # env() 均返回 0px，与真机非 cover 页面的计算值一致）
+            # 空 insets：未给出的边按 0 计算（实测 fp-chromium 148，152 复核
+            # 一致：env() 均返回 0px，与真机非 cover 页面的计算值一致）
             await self._send("Emulation.setSafeAreaInsetsOverride",
                              {"insets": {}}, session_id=sid, timeout=5.0)
 
@@ -24903,7 +27647,10 @@ class MobileEmulationSession:
         accelerometer/gyroscope 特性，默认 allowlist=self；未声明 allow 的
         跨域子帧真机同样拿不到事件，内核行为与真机一致，无需额外处理）。
         """
-        if self.target_os != "android" or self._sensor_supported is not None:
+        if self.target_os != "android":
+            self._sensor_state = _SensorState.SKIPPED
+            return
+        if self._sensor_state is not _SensorState.NOT_ENABLED:
             return
         try:
             await self._send("Emulation.setSensorOverrideEnabled",
@@ -24911,9 +27658,9 @@ class MobileEmulationSession:
                              session_id=sid, timeout=5.0)
         except CDPError as e:
             log.debug("内核不支持 CDP 虚拟传感器，跳过传感器仿真: %s", e)
-            self._sensor_supported = False
+            self._sensor_state = _SensorState.FAILED
             return
-        self._sensor_supported = True
+        self._sensor_state = _SensorState.INITIALIZING
         self._sensor_session = sid
         for sensor_type in _SENSOR_TYPES[1:]:
             with contextlib.suppress(CDPError):
@@ -24926,6 +27673,7 @@ class MobileEmulationSession:
         if self._sensor_task is not None:
             self._sensor_task.cancel()
         self._sensor_task = asyncio.create_task(self._sensor_loop(simulator))
+        self._sensor_state = _SensorState.RUNNING
 
     async def _push_sensor_readings(self, sid: str,
                                     readings: Dict[str, Dict[str, float]]) -> None:
@@ -24983,6 +27731,7 @@ class MobileEmulationSession:
                             failures = 0
                             continue
                         log.debug("传感器读数推送连续失败，停止仿真: %s", e)
+                        self._sensor_state = _SensorState.FAILED
                         return
         except asyncio.CancelledError:
             raise
