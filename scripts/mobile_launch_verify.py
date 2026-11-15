@@ -63,8 +63,17 @@ from app.mobile_cdp_injector import (
 )
 from app.mobile_fingerprints import (
     _add_members, _ios_av1_capable, _IOS_PROTO_ORDER, _IOS_PROTO_ORDER_IPAD,
-    _IOS_WORKER_NAV_PROTO,
+    _IOS_WORKER_NAV_PROTO, _worker_proto_order,
 )
+
+
+def _worker_probe_names() -> str:
+    """F-227：Worker 原型序探针要回的构造器名单（JSON 字面量）。
+
+    名单来自顺序表本身，所以「表里加一个构造器、探针忘了带」这类漏配不会
+    发生；`self[name]` 取不到时探针回 null，与版本门控删掉全局的期望一致。
+    """
+    return json.dumps(sorted(_worker_proto_order()), ensure_ascii=False)
 
 # F-225：原型成员序批量探针。只回传顺序表里那些构造器的自有成员名——全量
 # 无排序扫描约 390 KB，没必要。构造器取不到（版本门控删掉了全局）或
@@ -4469,6 +4478,18 @@ try {
     + ' return {pending: true}; })()'
     + ' , mediaW: (function () { var ns = ["WebKitPlaybackTargetAvailabilityEvent","WebKitMediaKeys","WebKitMediaKeySession","WebKitMediaKeyMessageEvent","WebKitMediaKeyNeededEvent","WebKitMediaKeyError","HTMLMediaElement","HTMLVideoElement"];'
     + ' var o = {}; for (var i = 0; i < ns.length; i++) { try { o[ns[i]] = typeof self[ns[i]]; } catch (e) { o[ns[i]] = "ERR"; } } return o; })()'
+    // F-227：Worker 原型成员序。名单由 page 侧传入（与门禁同一真源），
+    // 只回传这些构造器的自有成员名——全量扫描约 300 个原型没必要。
+    + ' , protoNames: (function (names) {'
+    + ' var o = {};'
+    + ' for (var i = 0; i < names.length; i++) {'
+    + ' var n = names[i], v = null, p = null;'
+    + ' try { v = self[n]; } catch (e) { o[n] = null; continue; }'
+    + ' try { p = v && v.prototype; } catch (e) { o[n] = null; continue; }'
+    + ' if (!p) { o[n] = null; continue; }'
+    + ' try { o[n] = Object.getOwnPropertyNames(p); } catch (e) { o[n] = null; }'
+    + ' }'
+    + ' return o; })(__PROTO_NAMES__)'
     + '}); Promise.all([self.__wcP, self.__wcIcsP, self.__wcFlushP'
     + ' || Promise.resolve({})]).then(function (v) {'
     + ' postMessage({wcCodecs: v[0], wcIcs: v[1], wcFlush: v[2]}); }, function () {'
@@ -5512,7 +5533,9 @@ async def main() -> int:
     ensure_dirs()
     db.init_db()
 
-    fp = create_fingerprint(target_os, mode, browser=browser)
+    # VERIFY_DEVICE 可固定机型：随机抽机会漏掉 iPad 这类分支路径。
+    fp = create_fingerprint(target_os, mode, browser=browser,
+                            device_model=os.environ.get("VERIFY_DEVICE") or None)
     fpd = fp["fingerprint"]
     nav = fpd["navigator"]
     screen = fpd["screen"]
@@ -5602,7 +5625,8 @@ async def main() -> int:
                 if lk.startswith("sec-ch") or lk == "user-agent":
                     seen_headers[lk] = v
             await route.fulfill(status=200, content_type="text/html",
-                                body=PROBE_HTML)
+                                body=PROBE_HTML.replace(
+                                    "__PROTO_NAMES__", _worker_probe_names()))
 
         await page.route("https://probe.test/**", on_route)
         await page.goto("https://probe.test/", wait_until="domcontentloaded")
@@ -5664,7 +5688,8 @@ async def main() -> int:
                 extra_headers: dict = {}
                 if self.path.startswith("/oopif-probe"):
                     _time.sleep(0.25)
-                    body = OOPIF_PROBE_HTML
+                    body = OOPIF_PROBE_HTML.replace(
+                        "__PROTO_NAMES__", _worker_probe_names())
                 elif self.path.startswith("/accept-ch-second"):
                     oopif_state.setdefault("accept_ch", {})["second"] = {
                         k.lower(): v for k, v in self.headers.items()}
@@ -5887,6 +5912,37 @@ async def main() -> int:
             drop = set(drops.get(ctor) or []) | gated.get(ctor, set()) | {
                 m for (c, m) in absent if c == ctor}
             if ctor == "Navigator":
+                drop |= nav_props
+            if got != [n for n in str(want).split(",") if n not in drop]:
+                return False
+        return True
+
+    def _worker_proto_order_ok() -> bool:
+        """F-227：Worker 作用域的顺序表逐构造器核对。
+
+        与页面侧同一套期望：表行按 dropMembers / removeProps / 版本门控
+        剔掉「实现上刻意不定义」的成员。Worker 侧没有补建表，版本门控只
+        来自 removeProps 与 removeGlobals（构造器整个缺席时探针回 null）。
+        """
+        table = runtime_spec.get("workerProtoOrder") or {}
+        if not table:
+            return True
+        seen = worker_state.get("protoNames") or {}
+        drops = runtime_spec.get("dropMembers") or {}
+        gone = set(runtime_spec.get("removeGlobals") or [])
+        nav_props = set(runtime_spec.get("removeProps") or [])
+        for ctor, want in table.items():
+            if ctor in gone:
+                if seen.get(ctor) is not None:
+                    return False
+                continue
+            got = seen.get(ctor)
+            # 探针没回该名字：注入侧跳过了这一行（成员集合守卫），保持
+            # Blink 序——不判假，但下面逐成员的断言会把差异暴露出来。
+            if not isinstance(got, list):
+                continue
+            drop = set(drops.get(ctor) or [])
+            if ctor in ("WorkerNavigator", "Navigator"):
                 drop |= nav_props
             if got != [n for n in str(want).split(",") if n not in drop]:
                 return False
@@ -7927,6 +7983,10 @@ async def main() -> int:
             # 这里显形。
             "补成员：原型成员序为 WebKit 序（F-225，%d 个构造器）"
             % len(runtime_spec.get("protoOrder") or {}): _proto_order_ok(),
+            # F-227：Worker 是独立全局，页面那套顺序表跑不到，另有一份。
+            "补成员：Worker 原型成员序为 WebKit 序（F-227，%d 个构造器）"
+            % len(runtime_spec.get("workerProtoOrder") or {}):
+                _worker_proto_order_ok(),
             "补成员：媒体面 fastSeek / audioTracks / getStartDate / 播放质量": (
                 (state.get("addMembers") or {}).get("media", {}).get("fastSeek") is True
                 and (state.get("addMembers") or {}).get("media", {}).get("audioTracks")

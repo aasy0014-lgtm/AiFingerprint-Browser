@@ -2825,6 +2825,33 @@ _IOS_PROTO_ORDER: Dict[str, str] = {
 # 有、仿真没有，一行 `'requestFullscreen' in document.documentElement` 判假）。
 _IOS_PROTO_ORDER_IPAD: Dict[str, str] = {
     **_IOS_PROTO_ORDER,
+    # F-226：iPad 的 Document / ShadowRoot 也带全屏族。iPhone 上这两个接口整块
+    # 没有全屏成员（DisabledByQuirk=shouldDisableElementFullscreen），所以基线
+    # 行不含，只在 iPad 变体里补。Document 是**整族 15 名**（不是只有
+    # fullscreenElement）：BCD 记的是 Element.requestFullscreen / Document.
+    # fullscreenEnabled 整组「Only available on iPad」；WebKit 源码里
+    # Document+Fullscreen.idl 的 partial 与 DocumentOrShadowRoot+Fullscreen.idl
+    # 共用同一个 quirk 门控，真机 iPad 上要么整块在、要么整块不在。
+    # 插入位按桌面 WebKit 实测（/tmp/wkord/wk_desk_fs.json）：11 名在
+    # scrollingElement 之后、3 个方法在 caretPositionFromPoint 之后、
+    # fullscreenElement 在 adoptedStyleSheets 之后（与 ShadowRoot 同一处）。
+    # 注意顺序表同时是成员白名单——上一版只写 fullscreenElement，其余 14 名
+    # 被整块删掉，iPad 上 `document.exitFullscreen` 变 undefined（门禁判假）。
+    "Document": _IOS_PROTO_ORDER["Document"]
+        .replace("scrollingElement,domain",
+                 "scrollingElement,"
+                 "fullscreenEnabled,fullscreen,onfullscreenchange,onfullscreenerror,"
+                 "webkitFullscreenEnabled,webkitFullscreenElement,"
+                 "onwebkitfullscreenchange,onwebkitfullscreenerror,"
+                 "webkitIsFullScreen,webkitFullScreenKeyboardInputAllowed,"
+                 "webkitCurrentFullScreenElement,domain")
+        .replace("adoptedStyleSheets,onabort",
+                 "adoptedStyleSheets,fullscreenElement,onabort")
+        .replace("caretPositionFromPoint,getElementsByName",
+                 "caretPositionFromPoint,exitFullscreen,webkitExitFullscreen,"
+                 "webkitCancelFullScreen,getElementsByName"),
+    "ShadowRoot": _IOS_PROTO_ORDER["ShadowRoot"].replace(
+        "adoptedStyleSheets,innerHTML", "adoptedStyleSheets,fullscreenElement,innerHTML"),
     "Element": _IOS_PROTO_ORDER["Element"]
         .replace("currentCSSZoom,outerHTML,innerHTML",
                  "currentCSSZoom,outerHTML,"
@@ -2834,6 +2861,119 @@ _IOS_PROTO_ORDER_IPAD: Dict[str, str] = {
                  "insertAdjacentHTML,requestFullscreen,webkitRequestFullScreen,"
                  "webkitRequestFullscreen,setPointerCapture"),
 }
+
+# --------------------------------------------------------------------------
+# Worker 作用域的接口原型成员序（F-227）
+# --------------------------------------------------------------------------
+# 页面侧 _IOS_PROTO_ORDER 覆盖不到 Worker：Worker 是独立全局，
+# _PATCH_TEMPLATE 的 __protoOrder 段在 self 上跑不到；而 Worker 全局里
+# 有自己的一批构造器（OffscreenCanvasRenderingContext2D / IDB* / GPU* /
+# FileReaderSync / WorkerLocation …），它们的原型序同样是 Blink 字典序。
+# 实测（oracle = Playwright-WebKit 里的真 Worker，sim = fp-chromium 的
+# Worker）：274 个共有原型里 185 个顺序不同、26 个集合不同。
+#
+# 落地方式是「复用页面表 + 覆盖 + 运行时守卫」，不另抄一份 178 行：
+#   1. 名字在 _IOS_WORKER_PROTO_ORDER_ONLY 里的，直接取页面表那一行——
+#      这 153 行的值在 Worker 里与页面**逐字节相同**（WebKit 的 IDL 声明
+#      序与作用域无关），且成员集合两边也相同。
+#   2. 剩下 25 个构造器在 Worker 与页面上的序不同（GPU* 一族 Worker 侧
+#      成员更全、Performance 没有 eventCounts/timing、DOMMatrix 没有
+#      setMatrixValue、WorkerLocation 是 Worker 独有……），值写在
+#      _IOS_WORKER_PROTO_ORDER_EXTRA 里覆盖。
+#   3. 注入器应用前逐行核对「行的成员集合 == 原型自有成员集合」，不等就
+#      整行跳过。顺序表同时是白名单（删光可配置成员再按序重建），行里多
+#      一个名字不会出问题，少一个就会把该成员永久删掉——守卫把这类风险
+#      挡在应用之前（实测 16 个构造器因集合差被跳过，全部是页面独有成员：
+#      Request.textStream、Blob.textStream、ServiceWorkerRegistration 的
+#      pushManager 族……）。
+
+# Worker 里直接复用页面表那一行的构造器（153 个）。
+# 不在这个集合里的页面行**不会**应用到 Worker——其中 30 个（CSS* 一族、
+# TextMetrics、ServiceWorker 等）在 Worker 侧本来就已是 WebKit 序，
+# 套用页面行是无操作，列进来只会增加守卫的无效面。
+_IOS_WORKER_PROTO_ORDER_ONLY = frozenset((
+    "AbortController", "AbortSignal", "AggregateError", "Array", "ArrayBuffer",
+    "AudioData", "AudioDecoder", "AudioEncoder", "BigInt", "BigInt64Array",
+    "BigUint64Array", "Boolean", "BroadcastChannel",
+    "ByteLengthQueuingStrategy", "Cache", "CacheStorage", "CanvasGradient",
+    "CanvasPattern", "CloseEvent", "CompressionStream", "CountQueuingStrategy",
+    "Crypto", "CryptoKey", "CustomEvent", "DOMPoint", "DOMPointReadOnly",
+    "DOMQuad", "DOMRect", "DOMRectReadOnly", "DOMStringList", "DataView",
+    "Date", "DecompressionStream", "EncodedAudioChunk", "EncodedVideoChunk",
+    "Error", "ErrorEvent", "EvalError", "EventTarget", "File", "FileList",
+    "FileSystemDirectoryHandle", "FinalizationRegistry", "Float16Array",
+    "Float32Array", "Float64Array", "FontFace", "FontFaceSet", "FormData",
+    "GPUCompilationInfo", "GPUCompilationMessage", "GPUExternalTexture",
+    "GPURenderBundle", "GPUTextureView", "GPUUncapturedErrorEvent", "Headers",
+    "IDBCursor", "IDBCursorWithValue", "IDBDatabase", "IDBFactory", "IDBIndex",
+    "IDBKeyRange", "IDBObjectStore", "IDBOpenDBRequest", "IDBRecord",
+    "IDBRequest", "IDBTransaction", "IDBVersionChangeEvent", "ImageBitmap",
+    "ImageBitmapRenderingContext", "ImageData", "Int16Array", "Int32Array",
+    "Int8Array", "Iterator", "Lock", "LockManager", "Map", "MediaCapabilities",
+    "MessageChannel", "MessageEvent", "MessagePort",
+    "NavigationPreloadManager", "Number", "Object", "OffscreenCanvas",
+    "OffscreenCanvasRenderingContext2D", "Origin", "Path2D",
+    "PerformanceEntry", "PerformanceMark", "PerformanceMeasure",
+    "PerformanceObserver", "PerformanceObserverEntryList",
+    "PerformanceServerTiming", "PermissionStatus", "Permissions",
+    "ProgressEvent", "Promise", "PromiseRejectionEvent",
+    "RTCEncodedAudioFrame", "RTCEncodedVideoFrame", "RangeError",
+    "ReadableByteStreamController", "ReadableStream",
+    "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest",
+    "ReadableStreamDefaultController", "ReadableStreamDefaultReader",
+    "ReferenceError", "RegExp", "ReportBody", "ReportingObserver", "Set",
+    "String", "SubtleCrypto", "Symbol", "SyntaxError", "TextDecoder",
+    "TextDecoderStream", "TextEncoder", "TextEncoderStream", "TransformStream",
+    "TransformStreamDefaultController", "TrustedHTML", "TrustedScript",
+    "TrustedScriptURL", "TrustedTypePolicy", "TrustedTypePolicyFactory",
+    "TypeError", "URIError", "URL", "URLPattern", "URLSearchParams",
+    "Uint16Array", "Uint32Array", "Uint8Array", "Uint8ClampedArray",
+    "VideoColorSpace", "VideoDecoder", "VideoEncoder", "VideoFrame",
+    "WGSLLanguageFeatures", "WeakMap", "WeakRef", "WeakSet", "WebGLActiveInfo",
+    "WebGLContextEvent", "WebGLShaderPrecisionFormat", "WritableStream",
+    "WritableStreamDefaultController", "WritableStreamDefaultWriter",
+    "XMLHttpRequestEventTarget",
+))
+
+# Worker 与页面序不同的 25 个构造器（GPU* 一族、Performance、
+# DOMMatrix 两代、StorageManager、WorkerLocation、FileReaderSync、
+# RTCTransformEvent）。值取自 WebKit Worker 实测序。
+_IOS_WORKER_PROTO_ORDER_EXTRA: Dict[str, str] = {
+    "DOMMatrix": "constructor,a,b,c,d,e,f,m11,m12,m13,m14,m21,m22,m23,m24,m31,m32,m33,m34,m41,m42,m43,m44,multiplySelf,preMultiplySelf,translateSelf,scaleSelf,scale3dSelf,rotateSelf,rotateFromVectorSelf,rotateAxisAngleSelf,skewXSelf,skewYSelf,invertSelf",
+    "DOMMatrixReadOnly": "constructor,a,b,c,d,e,f,m11,m12,m13,m14,m21,m22,m23,m24,m31,m32,m33,m34,m41,m42,m43,m44,is2D,isIdentity,translate,scale,scale3d,scaleNonUniform,rotate,rotateFromVector,rotateAxisAngle,skewX,skewY,multiply,flipX,flipY,inverse,transformPoint,toFloat32Array,toFloat64Array,toJSON",
+    "FileReaderSync": "constructor,readAsArrayBuffer,readAsBinaryString,readAsText,readAsDataURL",
+    "GPU": "constructor,wgslLanguageFeatures,requestAdapter,getPreferredCanvasFormat",
+    "GPUAdapterInfo": "constructor,vendor,architecture,device,description,isFallbackAdapter,subgroupMinSize,subgroupMaxSize",
+    "GPUBindGroup": "constructor,label",
+    "GPUBindGroupLayout": "constructor,label",
+    "GPUBuffer": "constructor,size,usage,mapState,label,mapAsync,getMappedRange,unmap,destroy",
+    "GPUCanvasContext": "constructor,canvas,configure,unconfigure,getConfiguration,getCurrentTexture",
+    "GPUCommandBuffer": "constructor,label",
+    "GPUCommandEncoder": "constructor,label,beginRenderPass,beginComputePass,copyBufferToBuffer,copyBufferToTexture,copyTextureToBuffer,copyTextureToTexture,clearBuffer,resolveQuerySet,finish,pushDebugGroup,popDebugGroup,insertDebugMarker",
+    "GPUComputePipeline": "constructor,label,getBindGroupLayout",
+    "GPUDevice": "constructor,features,limits,adapterInfo,queue,onuncapturederror,lost,label,destroy,createBuffer,createTexture,createSampler,importExternalTexture,createBindGroupLayout,createPipelineLayout,createBindGroup,createShaderModule,createComputePipeline,createRenderPipeline,createComputePipelineAsync,createRenderPipelineAsync,createCommandEncoder,createRenderBundleEncoder,createQuerySet,pushErrorScope,popErrorScope",
+    "GPUDeviceLostInfo": "constructor,reason,message",
+    "GPUPipelineLayout": "constructor,label",
+    "GPUQuerySet": "constructor,type,count,label,destroy",
+    "GPUQueue": "constructor,label,submit,onSubmittedWorkDone,writeBuffer,writeTexture,copyExternalImageToTexture",
+    "GPURenderPipeline": "constructor,label,getBindGroupLayout",
+    "GPUSampler": "constructor,label",
+    "GPUShaderModule": "constructor,label,getCompilationInfo",
+    "GPUSupportedFeatures": "constructor,size,has,entries,keys,values,forEach",
+    "Performance": "constructor,timeOrigin,onresourcetimingbufferfull,now,toJSON,getEntries,getEntriesByType,getEntriesByName,clearResourceTimings,setResourceTimingBufferSize,mark,clearMarks,measure,clearMeasures",
+    "RTCTransformEvent": "constructor,transformer",
+    "StorageManager": "constructor,persisted,estimate,getDirectory",
+    "WorkerLocation": "constructor,href,protocol,host,hostname,port,pathname,search,hash,origin,toString",
+}
+
+
+def _worker_proto_order() -> Dict[str, str]:
+    """Worker 作用域要应用的原型顺序表（F-227）。"""
+    out = {k: _IOS_PROTO_ORDER[k] for k in _IOS_WORKER_PROTO_ORDER_ONLY
+           if k in _IOS_PROTO_ORDER}
+    out.update(_IOS_WORKER_PROTO_ORDER_EXTRA)
+    return out
+
 
 
 def _drop_proto_members(target_os: str,

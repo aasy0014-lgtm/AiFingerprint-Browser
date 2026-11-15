@@ -77,6 +77,7 @@ from .mobile_fingerprints import (
     _codec_capability,
     _add_members,
     _drop_proto_members,
+    _worker_proto_order,
     _generate_mobile_font_subset,
     _ios_font_visible,
     _IOS_PROTO_ORDER,
@@ -1433,6 +1434,11 @@ def derive_spec(fingerprint: dict, target_os: str,
         "protoOrder": (
             (_IOS_PROTO_ORDER_IPAD if _device_type == "tablet" else _IOS_PROTO_ORDER)
             if target_os == "ios" else {}),
+        # F-227：Worker 作用域是独立全局，页面 __protoOrder 段跑不到，顺序
+        # 表要单独下发。值是「页面行（同名同值那 153 行）+ Worker 覆盖」，
+        # 注入器应用前按成员集合核对，不匹配的整行跳过。
+        "workerProtoOrder": (_worker_proto_order()
+                             if target_os == "ios" else {}),
         # F-20：permissions.query 的真机口径表
         "permissions": _ios_permissions(target_os),
         # F-94：getSupportedConstraints 的键集白名单（iOS 逐项回填，
@@ -11935,6 +11941,22 @@ __SVG_SRC__
                 if (typeof ShadowRoot !== 'undefined') {
                     __fsKill(ShadowRoot.prototype, ['fullscreenElement']);
                 }
+            } else if (typeof Document !== 'undefined'
+                    && !('webkitFullScreenKeyboardInputAllowed' in Document.prototype)) {
+                // iPad 保留 Blink 原生全屏面，但 Blink 少了这一条 legacy 成员。
+                // 真机 iPad 上它在 Document+Fullscreen.idl 的同一个 partial 里
+                // （与其余 14 名同一 quirk 门控，无平台守卫），所以 iPad 必须有。
+                // 取值 DocumentFullscreen::isFullscreenKeyboardInputAllowed =
+                // fullscreenElement() && m_areKeysEnabledInFullscreen，非全屏态恒
+                // false。
+                try {
+                    Object.defineProperty(Document.prototype,
+                        'webkitFullScreenKeyboardInputAllowed', {
+                            get: __maskNative(function () { return false; },
+                                              'get webkitFullScreenKeyboardInputAllowed'),
+                            enumerable: true, configurable: true,
+                        });
+                } catch (e) {}
             }
 
             // 9) <video> 的 webkit 全屏家族：iPhone/iPad 全有
@@ -25113,6 +25135,9 @@ __WT_SRC__
         })();
         __wkPruneNav();
 
+        // ---- 接口原型成员枚举顺序（F-227）----
+        __PO_SRC__
+
         var N = null;
         try { N = (typeof WorkerNavigator !== 'undefined') ? WorkerNavigator.prototype : null; } catch (e) {}
         if (!N && typeof navigator !== 'undefined') {
@@ -25471,6 +25496,54 @@ __WT_SRC__
 """
 
 
+_WORKER_PROTO_ORDER_SRC = r"""
+        // ---- 接口原型成员枚举顺序（F-227）----
+        // 与页面 __protoOrder 同一实现：删光可配置成员 → 按目标序重建。
+        // 放在 dropMembers 之后，被删掉的成员才不会在重建时被装回去。
+        //
+        // 顺序表同时是**成员集合**的白名单，行里少一个名字就等于永久删除该
+        // 成员。Worker 表复用页面行，而两边同名构造器的成员集合并不总相同
+        // （页面独有的 Request.textStream、ServiceWorkerRegistration 的
+        // pushManager 族……），所以应用前先核对「行的成员集合 == 原型自有
+        // 成员集合」，不等就整行跳过——宁可保持 Blink 序，也不删错成员。
+        (function () {
+            var po = __PO__ || {};
+            for (var name in po) {
+                if (!Object.prototype.hasOwnProperty.call(po, name)) { continue; }
+                var C = null;
+                try { C = self[name]; } catch (e) {}
+                if (typeof C !== 'function' || !C.prototype) { continue; }
+                var P = C.prototype;
+                var want = String(po[name]).split(',');
+                try {
+                    var own = Object.getOwnPropertyNames(P);
+                    var seen = Object.create(null);
+                    for (var oi = 0; oi < own.length; oi++) { seen[own[oi]] = 1; }
+                    var rowSet = Object.create(null);
+                    var covered = 0;
+                    for (var ri = 0; ri < want.length; ri++) {
+                        rowSet[want[ri]] = 1;
+                        if (seen[want[ri]]) { covered++; }
+                    }
+                    if (covered !== own.length) { continue; }
+                    // 无原型缓存：重排 Object.prototype 时 __proto__ 是自有键。
+                    var descs = Object.create(null);
+                    for (var di = 0; di < own.length; di++) {
+                        var pd = Object.getOwnPropertyDescriptor(P, own[di]);
+                        if (!pd || !pd.configurable) { continue; }
+                        descs[own[di]] = pd;
+                        delete P[own[di]];
+                    }
+                    for (var wi = 0; wi < want.length; wi++) {
+                        var d = descs[want[wi]];
+                        if (d) { Object.defineProperty(P, want[wi], d); }
+                    }
+                } catch (e) {}
+            }
+        })();
+"""
+
+
 def build_worker_patch(spec: Dict[str, Any]) -> str:
     """Worker 目标补丁：WorkerNavigator 与主文档同源（platform/UA-CH/属性抹除）。"""
     payload = {
@@ -25485,6 +25558,9 @@ def build_worker_patch(spec: Dict[str, Any]) -> str:
         "baseGlobals": list(spec.get("baseGlobals") or []),
         "removeWorkerGlobals": list(spec.get("removeWorkerGlobals") or []),
         "workerAdd": spec.get("workerAdd") or {},
+        # F-227：Worker 作用域的原型成员序。Worker 是独立全局，页面那套
+        # __protoOrder 段跑不到；表已在 derive_spec 里算好（页面行 + 覆盖）。
+        "protoOrder": dict(spec.get("workerProtoOrder") or {}),
         # F-102：原型成员差集。页面侧由 _PATCH_TEMPLATE 的 dropMembers 收口，
         # Worker 是独立全局、拿不到那一步；这里原样下发，脚本内按
         # 「Worker 全局里确实有该构造器」过滤，避免页面独有接口的项空转。
@@ -25512,10 +25588,19 @@ def build_worker_patch(spec: Dict[str, Any]) -> str:
             .replace("__MC_SRC__", _MC_SRC)
             .replace("__FF_SRC__", _FONT_FACE_SRC)
             .replace("__WT_SRC__", _WT_SRC)
+            .replace("__PO_SRC__", _render_worker_proto_order(payload))
             .replace("__SPEC__", json.dumps(payload, ensure_ascii=False)))
 
 
-def build_worker_drop_patch(drops: List[str]) -> str:
+def _render_worker_proto_order(payload: Dict[str, Any]) -> str:
+    """渲染 Worker 原型顺序段（表里只有 Worker 真有的构造器名）。"""
+    return _WORKER_PROTO_ORDER_SRC.replace(
+        "__PO__", json.dumps(payload.get("protoOrder") or {},
+                             ensure_ascii=False))
+
+
+def build_worker_drop_patch(drops: List[str],
+                            proto_order: Dict[str, str] | None = None) -> str:
     """Worker 全局差集的补删脚本（在「首脚本执行前」的插桩断点处执行）。
 
     实测（探针 worker_global_probe.py）：Worker 全局对象上的接口对象
@@ -25524,8 +25609,12 @@ def build_worker_drop_patch(drops: List[str]) -> str:
     —— 它们是在 Worker 首脚本开始执行时才安装的，此刻删除会落空、随后被
     装回。因此：暂停态注入后挂 beforeScriptExecution 插桩断点，断点命中时
     用本脚本补删（此刻接口已安装、脚本首行未执行），再放行。
+
+    F-227：同一时机也补跑原型顺序段。GPU* / Cache / Lock / WebCodecs 这批
+    接口对象与全局差集那几个一样是首脚本才安装的，暂停态补丁里 `self[name]`
+    还是 undefined，重排会整批落空——实测有 27 个构造器卡在这里。
     """
-    return (
+    body = (
         "(function () {\n"
         "    var names = " + json.dumps(list(drops), ensure_ascii=False) + ";\n"
         "    var wsP = null;\n"
@@ -25553,6 +25642,9 @@ def build_worker_drop_patch(drops: List[str]) -> str:
         "    }\n"
         "})();\n"
     )
+    if proto_order:
+        body += _render_worker_proto_order({"protoOrder": proto_order})
+    return body
 
 
 def build_worker_merged_patch(spec: Dict[str, Any], drops: List[str],
@@ -25571,7 +25663,8 @@ def build_worker_merged_patch(spec: Dict[str, Any], drops: List[str],
     """
     parts = [build_worker_patch(spec)]
     if drops:
-        parts.append(build_worker_drop_patch(drops))
+        parts.append(build_worker_drop_patch(
+            drops, dict(spec.get("workerProtoOrder") or {})))
     late = build_worker_late_patch(spec)
     if late:
         parts.append(late)
@@ -26053,6 +26146,9 @@ class MobileEmulationSession:
                 "dynamicRangeHigh": False,
                 "displayGamut": "p3" if target_os == "ios" else "srgb",
                 "naturalLandscape": target_os != "ios",
+                # F-227：与 derive_spec 同口径
+                "workerProtoOrder": (_worker_proto_order()
+                                     if target_os == "ios" else {}),
                 # F-163：旧调用方式没有指纹，按平台给完整字体表（与
                 # _generate_mobile_font_subset(full=True) 同口径）
                 "fonts": _generate_mobile_font_subset(target_os, full=True),
@@ -27020,16 +27116,19 @@ class MobileEmulationSession:
         # （typeof self.VideoDecoder === 'undefined'）——必须走插桩断点那条
         # 「首行执行前」的窗口。因此即便没有要删的全局，也要挂断点。
         late = build_worker_late_patch(self.spec)
+        # F-227：顺序段也走这条窗口——GPU* / Cache / Lock / WebCodecs 这批
+        # 接口在暂停态还不存在，只有首脚本执行前那一刻才读得到。
+        po = dict(self.spec.get("workerProtoOrder") or {})
         # 断点不能以「暂停态补丁成功」为前提：暂停态 Runtime 命令可能整条
         # 无应答（首条命令被吞）。断点是 target 级命令，暂停态立即可用。
-        if drops or late:
+        if drops or late or po:
             try:
                 await self._send("Debugger.enable", {},
                                  session_id=session_id, timeout=3.0)
                 await self._send("Debugger.setInstrumentationBreakpoint",
                                  {"instrumentation": "beforeScriptExecution"},
                                  session_id=session_id, timeout=3.0)
-                self._worker_drop_waiters[session_id] = (drops, late)
+                self._worker_drop_waiters[session_id] = (drops, late, po)
             except (CDPError, asyncio.TimeoutError):
                 # 断点链路不可用（老内核）：退回暂停态补删（见下方补丁）。
                 with contextlib.suppress(CDPError, asyncio.TimeoutError):
@@ -27045,10 +27144,10 @@ class MobileEmulationSession:
 
     async def _worker_drop_apply(self, session_id: str, pending: tuple) -> None:
         """插桩断点命中（Worker 首脚本执行前）时补删全局差集、补装静态面，然后放行。"""
-        drops, late = pending
+        drops, late, po = pending
         with contextlib.suppress(CDPError, asyncio.TimeoutError):
             await self._send("Runtime.evaluate",
-                             {"expression": build_worker_drop_patch(drops)},
+                             {"expression": build_worker_drop_patch(drops, po)},
                              session_id=session_id, timeout=3.0)
         if late:
             with contextlib.suppress(CDPError, asyncio.TimeoutError):
