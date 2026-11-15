@@ -1655,6 +1655,57 @@ _IOS_WORKER_GLOBAL_DROPS = [
     "webkitResolveLocalFileSystemURL", "webkitResolveLocalFileSystemSyncURL",
 ]
 
+# Service Worker 全局独有的反向差集（F-228）。**只对 SW 生效**——这张表里
+# 的成员在专用 Worker 里大多是真机确实有的（`AudioDecoder` 等的 IDL 是
+# `Exposed=(Window,DedicatedWorker)`），删进 _IOS_WORKER_GLOBAL_DROPS 会把
+# 专用 Worker 一并弄错。SW 走 build_worker_merged_patch 这条独立通道，故单列。
+#
+# 口径来自 WebKit 源码逐条核对（`Exposed` 属性 + `EnabledBySetting` 的默认值），
+# 不是从 macOS Playwright 的 WebKit 实测反推——那个构建里
+# `PushAPIEnabled` / `WebGPUEnabled` 是 embedder 默认关，导致它缺
+# PushEvent/GPUError 这类 iOS 上确实存在的接口。6 个保留项：
+#   PushEvent / PushMessageData / PushSubscriptionChangeEvent / onpush /
+#   onpushsubscriptionchange —— `PushAPIEnabled` 是 embedder 默认 false，
+#     Safari 用私有偏好 `_pushAPIEnabled`（ios(16.0) 起）打开，iOS 16.4 起
+#     随 Web Push 上线；
+#   GPUError —— `EnabledBySetting=WebGPUEnabled`，`ENABLE_WEBGPU_BY_DEFAULT`
+#     在 PLATFORM(IOS) 为 1。
+# 其余 34 个分三类：
+#   1. WebKit 根本没有实现：AbortPaymentEvent / CanMakePaymentEvent /
+#      CreateMonitor / PaymentRequestEvent / PeriodicSyncEvent / SyncEvent /
+#      StorageBucket / StorageBucketManager（WebKit 的 Payment Request 只有
+#      Apple Pay 通路，无 PaymentManager / SyncManager / Storage Buckets）。
+#   2. `Exposed` 不含 ServiceWorker：GPUPipelineError(Window)、
+#      Audio/Video{De,En}coder、MediaStreamTrack、MediaStreamTrackProcessor、
+#      VideoTrackGenerator、BufferedChangeEvent、MediaCapabilities、
+#      PermissionStatus。
+#   3. SW 可见但门控恒关：BackgroundFetch 三件 + 五个 onbackgroundfetch*、
+#      BarcodeDetector(ShapeDetection)、CookieStoreManager /
+#      ExtendableCookieChangeEvent / oncookiechange、onpaymentrequest /
+#      onperiodicsync / onsync（对应管理器本身不存在）、onabortpayment /
+#      oncanmakepayment。
+#
+# 注：`navigator.permissions` / `navigator.mediaCapabilities` 仍然存在（WebKit
+# 的 WorkerNavigator partial 只门控 PermissionsAPIEnabled / MediaCapabilitiesEnabled，
+# Cocoa 都是开），这里只删全局的接口对象，别把它们一起删了。
+_IOS_SW_GLOBAL_DROPS = [
+    "AbortPaymentEvent", "AudioDecoder", "AudioEncoder",
+    "BackgroundFetchEvent", "BackgroundFetchUpdateUIEvent",
+    "BarcodeDetector", "BufferedChangeEvent", "CanMakePaymentEvent",
+    "CookieStoreManager", "CreateMonitor", "ExtendableCookieChangeEvent",
+    "GPUPipelineError", "MediaCapabilities", "MediaStreamTrack",
+    "MediaStreamTrackProcessor", "PaymentRequestEvent", "PeriodicSyncEvent",
+    "PermissionStatus", "StorageBucket", "StorageBucketManager", "SyncEvent",
+    "VideoDecoder", "VideoEncoder", "VideoTrackGenerator",
+    # 对应的 on* 处理属性：Blink 把它们挂在 SW 全局对象**自身**上（实测 40
+    # 个名字全部是 self 的自有属性，不在 ServiceWorkerGlobalScope.prototype
+    # 链上），删自有属性后 `'onpush' in self` 即为 false。
+    "onabortpayment", "onbackgroundfetchabort", "onbackgroundfetchclick",
+    "onbackgroundfetchfail", "onbackgroundfetchsuccess", "oncanmakepayment",
+    "oncookiechange", "onpaymentrequest", "onperiodicsync", "onsync",
+]
+
+
 # Worker 里真机 WebKit 的 WorkerNavigator 原型面（WebKit 27.2 Worker 内实测）：
 # 只有这 16 个成员（全部 enumerable getter），Chromium 的 WorkerNavigator 多
 # deviceMemory / userAgentData / connection 等。删除后 Worker 内
@@ -2933,6 +2984,15 @@ _IOS_WORKER_PROTO_ORDER_ONLY = frozenset((
     "WebGLContextEvent", "WebGLShaderPrecisionFormat", "WritableStream",
     "WritableStreamDefaultController", "WritableStreamDefaultWriter",
     "XMLHttpRequestEventTarget",
+    # F-228：这 5 个页面行与 Service Worker 实测序逐字节相同，此前没进本集合
+    # 是因为 F-227 的筛选口径按**专用 Worker** 测：那边 sim 侧多出页面独有
+    # 成员（ServiceWorkerRegistration 的 pushManager/sync/periodicSync/
+    # backgroundFetch/paymentManager、FileSystemWritableFileStream 的 mode、
+    # GPURenderBundleEncoder 的 setImmediates），守卫整行跳过，于是被判成
+    # 「Worker 侧本来就对」。SW 全局里这些多成员不存在，集合相等，行可直接
+    # 应用。加进来对专用 Worker 无副作用——那边守卫照样跳过。
+    "FileSystemWritableFileStream", "Function", "GPURenderBundleEncoder",
+    "ServiceWorker", "ServiceWorkerRegistration",
 ))
 
 # Worker 与页面序不同的 25 个构造器（GPU* 一族、Performance、
@@ -2964,6 +3024,18 @@ _IOS_WORKER_PROTO_ORDER_EXTRA: Dict[str, str] = {
     "RTCTransformEvent": "constructor,transformer",
     "StorageManager": "constructor,persisted,estimate,getDirectory",
     "WorkerLocation": "constructor,href,protocol,host,hostname,port,pathname,search,hash,origin,toString",
+    # F-228：Service Worker 全局独有的 5 个构造器（页面/专用 Worker 里不存在，
+    # 所以页面表收不到，F-227 也没带）。值取自真机 SW 实测序。
+    "Client": "constructor,url,frameType,type,id,postMessage",
+    "Clients": "constructor,get,matchAll,openWindow,claim",
+    "ExtendableEvent": "constructor,waitUntil",
+    "ExtendableMessageEvent": "constructor,data,origin,lastEventId,source,ports",
+    "InstallEvent": "constructor,addRoutes",
+    # F-228：这两个的 SW 序与页面序不同（CookieStore 在 SW 里没有 onchange；
+    # GPUAdapter 的页面行本来就没收录），且两作用域成员集合都相等，所以单独
+    # 写一行。专用 Worker 侧同值（已核）。
+    "CookieStore": "constructor,get,getAll,set,delete",
+    "GPUAdapter": "constructor,features,limits,info,isFallbackAdapter,requestDevice",
 }
 
 
@@ -3826,6 +3898,10 @@ def _worker_add_members(target_os: str) -> Dict[str, Any]:
     return {
         "interfaces": {k: dict(v) for k, v in _IOS_WORKER_ADD_INTERFACES.items()},
         "globalDrops": list(_IOS_WORKER_GLOBAL_DROPS),
+        # F-228：SW 全局独有的反向差集。与 globalDrops 分开，因为这张表里的
+        # 名字在专用 Worker 里大多是**真机也有**的（`Exposed=(Window,DedicatedWorker)`），
+        # 合进去会把专用 Worker 弄错。只有 SW 合并补丁那条通道消费它。
+        "swGlobalDrops": list(_IOS_SW_GLOBAL_DROPS),
         "navProto": list(_IOS_WORKER_NAV_PROTO),
         # Worker 独有的全局项：真机 WebKit Worker 的 ServiceWorkerContainer
         # 是规范内接口（Chromium 的 Worker 全局没有它，见 navProto 的

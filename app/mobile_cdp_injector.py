@@ -25665,6 +25665,12 @@ def build_worker_merged_patch(spec: Dict[str, Any], drops: List[str],
     if drops:
         parts.append(build_worker_drop_patch(
             drops, dict(spec.get("workerProtoOrder") or {})))
+    # F-228：SW 全局独有的反向差集。只在这条通道应用——表里的名字在专用
+    # Worker 里多数是真机确实有的接口（`Exposed=(Window,DedicatedWorker)`），
+    # 混进 removeWorkerGlobals 会把专用 Worker 一并弄错。
+    sw_drops = list((spec.get("workerAdd") or {}).get("swGlobalDrops") or [])
+    if sw_drops:
+        parts.append(build_worker_drop_patch(sw_drops))
     late = build_worker_late_patch(spec)
     if late:
         parts.append(late)
@@ -25676,7 +25682,10 @@ def build_worker_merged_patch(spec: Dict[str, Any], drops: List[str],
         "    var tries = 0;\n"
         "    var install = function () {\n"
         + body + "\n"
-        "        return !!(self.StorageManager && self.VideoDecoder);\n"
+        # 就位判据不能选差集里的名字：VideoDecoder 会被上面删掉，用它做
+        # 判据会让安装器空转到 200 次上限。StorageManager / CacheStorage
+        # 不在任何差集表里，且与其余 IDL 接口同一时刻安装。
+        "        return !!(self.StorageManager && self.CacheStorage);\n"
         "    };\n"
         "    var tick = function () {\n"
         "        if (install() || tries++ > 200) { return; }\n"

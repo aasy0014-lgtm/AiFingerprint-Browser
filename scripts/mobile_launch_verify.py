@@ -63,7 +63,7 @@ from app.mobile_cdp_injector import (
 )
 from app.mobile_fingerprints import (
     _add_members, _ios_av1_capable, _IOS_PROTO_ORDER, _IOS_PROTO_ORDER_IPAD,
-    _IOS_WORKER_NAV_PROTO, _worker_proto_order,
+    _IOS_SW_GLOBAL_DROPS, _IOS_WORKER_NAV_PROTO, _worker_proto_order,
 )
 
 
@@ -74,6 +74,15 @@ def _worker_probe_names() -> str:
     发生；`self[name]` 取不到时探针回 null，与版本门控删掉全局的期望一致。
     """
     return json.dumps(sorted(_worker_proto_order()), ensure_ascii=False)
+
+
+def _sw_probe_globals() -> str:
+    """F-228：SW 探针要核对存在性/缺席的全局名（JSON 字面量）。
+
+    只带 SW 独占差集表里的名字。表里的名字在专用 Worker 里多数是真机本来
+    就有的接口，所以「在 SW 缺席」是这一条通道才成立的期望。
+    """
+    return json.dumps(sorted(_IOS_SW_GLOBAL_DROPS), ensure_ascii=False)
 
 # F-225：原型成员序批量探针。只回传顺序表里那些构造器的自有成员名——全量
 # 无排序扫描约 390 KB，没必要。构造器取不到（版本门控删掉了全局）或
@@ -4522,6 +4531,55 @@ setTimeout(function () {
 }, 1300);
 </script></head><body>probe</body></html>"""
 
+# F-228：Service Worker 作用域的探针。SW 是第三个全局（页面 / 专用 Worker /
+# 服务 Worker），前两者的补丁路径在 F-227 已核；SW 走 build_worker_merged_patch
+# 的 defer 安装器（暂停态只能发一条命令），原型顺序段是同一条通道带过去的。
+# 页面侧注册后由 SW 在 activate 里把结果 postMessage 回所有 client。
+SW_PROBE_HTML = """<!doctype html><html><head><script>
+window.__swGot = null; window.__swErr = null;
+try {
+  navigator.serviceWorker.addEventListener('message', function (e) {
+    window.__swGot = e.data;
+  });
+  navigator.serviceWorker.register('/sw-probe.js', {scope: '/'}).catch(function (e) {
+    window.__swErr = String(e);
+  });
+} catch (e) { window.__swErr = String(e); }
+</script></head><body>sw probe</body></html>"""
+
+# SW 内部脚本：等首个 activate 后扫原型序。__PROTO_NAMES__ 与专用 Worker
+# 探针同一真源（_worker_probe_names），表里加构造器时两边同步。
+# F-228 另外回传全局面：SW 独占的差集表（workerAdd.swGlobalDrops）只在这条
+# 通道应用，专用 Worker 的探针看不到，必须在这里核对。
+SW_PROBE_JS = """self.addEventListener('install', function (e) { self.skipWaiting(); });
+self.addEventListener('activate', function (e) {
+  e.waitUntil((async function () {
+    var names = __PROTO_NAMES__, o = {};
+    for (var i = 0; i < names.length; i++) {
+      var n = names[i], v = null, p = null;
+      try { v = self[n]; } catch (err) { o[n] = null; continue; }
+      try { p = v && v.prototype; } catch (err) { o[n] = null; continue; }
+      if (!p) { o[n] = null; continue; }
+      try { o[n] = Object.getOwnPropertyNames(p); } catch (err) { o[n] = null; }
+    }
+    var swNames = __SW_NAMES__, sg = {};
+    for (var j = 0; j < swNames.length; j++) {
+      try { sg[swNames[j]] = (swNames[j] in self); } catch (err) { sg[swNames[j]] = null; }
+    }
+    var navDropped = {};
+    try {
+      var N = self.navigator;
+      navDropped.permissions = ('permissions' in N);
+      navDropped.mediaCapabilities = ('mediaCapabilities' in N);
+    } catch (err) {}
+    var cs = await self.clients.matchAll({includeUncontrolled: true, type: 'all'});
+    for (var k = 0; k < cs.length; k++) {
+      try { cs[k].postMessage({protoNames: o, swGlobals: sg,
+                               swNav: navDropped}); } catch (err) {}
+    }
+  })());
+});"""
+
 # 二次客户端（Playwright 自身会话）读取跨域 frame 的即时值：
 # 验证 OOPIF 补丁对任意客户端口径均一致
 FRAME_LIVE_JS = """(async () => ({
@@ -5592,6 +5650,11 @@ async def main() -> int:
 
     frame_state: dict = {}
     worker_state: dict = {}
+    # F-228：Service Worker 全局的探针结果（原型序 + 全局差集）。注册/回传
+    # 失败时保持空，断言按「拿不到就不判假」处理。
+    sw_protos: dict = {}
+    sw_globals: dict = {}
+    sw_nav: dict = {}
     accept_ch_state: dict = {}
     webgpu_state: dict = {}
     media_state: dict = {}
@@ -5686,7 +5749,24 @@ async def main() -> int:
         class _OopifHandler(BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
                 extra_headers: dict = {}
-                if self.path.startswith("/oopif-probe"):
+                if self.path.startswith("/sw-probe.js"):
+                    body = SW_PROBE_JS.replace(
+                        "__PROTO_NAMES__", _worker_probe_names()).replace(
+                        # 这张表只对 iOS 下发（Android 的 workerAdd 是空表），
+                        # 所以探针名单也按平台收敛。
+                        "__SW_NAMES__",
+                        _sw_probe_globals() if target_os == "ios" else "[]")
+                    data = body.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/javascript")
+                    self.send_header("Service-Worker-Allowed", "/")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                if self.path.startswith("/sw-probe"):
+                    body = SW_PROBE_HTML
+                elif self.path.startswith("/oopif-probe"):
                     _time.sleep(0.25)
                     body = OOPIF_PROBE_HTML.replace(
                         "__PROTO_NAMES__", _worker_probe_names())
@@ -5781,6 +5861,40 @@ async def main() -> int:
             print(json.dumps(frame_state.get("worker") or {}, ensure_ascii=False))
             print("\n== 页面 Worker（文档起点）==")
             print(json.dumps(worker_state, ensure_ascii=False))
+
+            # ---- F-228：Service Worker 作用域的原型成员序 ----
+            # SW 走 build_worker_merged_patch 的 defer 安装器（暂停态只能发
+            # 一条命令），顺序段与专用 Worker 同一张表。这里注册一个最小 SW，
+            # 由它在 activate 里回传结果；注册失败或没等到消息都记进状态，
+            # 断言按「拿不到就不判假」处理（与 Worker 探针同一口径）。
+            sw_state: dict = {}
+            try:
+                await page.goto(
+                    f"http://127.0.0.1:{oopif_state['port']}/sw-probe",
+                    wait_until="domcontentloaded")
+                for _ in range(60):
+                    sw_state = await page.evaluate(
+                        "() => ({got: window.__swGot || null,"
+                        " err: window.__swErr || null})")
+                    if sw_state.get("got"):
+                        break
+                    await asyncio.sleep(0.25)
+            except Exception as exc:  # noqa: BLE001
+                sw_state = {"err": str(exc)[:120]}
+            sw_protos = ((sw_state.get("got") or {}).get("protoNames") or {})
+            sw_globals = ((sw_state.get("got") or {}).get("swGlobals") or {})
+            sw_nav = ((sw_state.get("got") or {}).get("swNav") or {})
+            print("\n== Service Worker（原型成员序 + 全局差集）==")
+            print(json.dumps({"err": sw_state.get("err"),
+                              "ctors": len(sw_protos),
+                              "hit": sum(1 for v in sw_protos.values()
+                                         if isinstance(v, list)),
+                              "absent": sorted(k for k, v in sw_protos.items()
+                                               if v is None)[:60],
+                              "globals": len(sw_globals),
+                              "stillPresent": sorted(
+                                  k for k, v in sw_globals.items() if v is True),
+                              "nav": sw_nav}, ensure_ascii=False))
 
             # ---- Accept-CH 高熵头回送：声明后同源请求应带高熵头（真机行为）----
             await page.goto(f"http://127.0.0.1:{oopif_state['port']}/accept-ch",
@@ -5939,6 +6053,42 @@ async def main() -> int:
             got = seen.get(ctor)
             # 探针没回该名字：注入侧跳过了这一行（成员集合守卫），保持
             # Blink 序——不判假，但下面逐成员的断言会把差异暴露出来。
+            if not isinstance(got, list):
+                continue
+            drop = set(drops.get(ctor) or [])
+            if ctor in ("WorkerNavigator", "Navigator"):
+                drop |= nav_props
+            if got != [n for n in str(want).split(",") if n not in drop]:
+                return False
+        return True
+
+    def _sw_proto_order_ok() -> bool:
+        """F-228：Service Worker 作用域的顺序表逐构造器核对。
+
+        SW 是第三个全局（页面 / 专用 Worker / 服务 Worker），走
+        build_worker_merged_patch 的 defer 安装器，顺序段与专用 Worker
+        同一张表（runtime_spec["workerProtoOrder"]），所以期望推导与
+        _worker_proto_order_ok 完全一致。
+
+        拿不到探针结果（SW 注册失败、浏览器不支持、未等到 activate 回传）
+        时整条跳过：宁可漏判也不判假——这与 Worker 探针同一口径。
+        """
+        table = runtime_spec.get("workerProtoOrder") or {}
+        if not table:
+            return True
+        seen = sw_protos or {}
+        if not seen:
+            return True
+        drops = runtime_spec.get("dropMembers") or {}
+        gone = set(runtime_spec.get("removeGlobals") or [])
+        nav_props = set(runtime_spec.get("removeProps") or [])
+        for ctor, want in table.items():
+            if ctor in gone:
+                if seen.get(ctor) is not None:
+                    return False
+                continue
+            got = seen.get(ctor)
+            # SW 全局里没有该构造器（页面/专用 Worker 独有）：探针回 null。
             if not isinstance(got, list):
                 continue
             drop = set(drops.get(ctor) or [])
@@ -7987,6 +8137,24 @@ async def main() -> int:
             "补成员：Worker 原型成员序为 WebKit 序（F-227，%d 个构造器）"
             % len(runtime_spec.get("workerProtoOrder") or {}):
                 _worker_proto_order_ok(),
+            # F-228：SW 是第三个全局，走 defer 安装器（暂停态只能发一条
+            # 命令），顺序段与专用 Worker 同一张表。探针没拿到结果时跳过。
+            "补成员：Service Worker 原型成员序为 WebKit 序（F-228，%d 个构造器）"
+            % len(sw_protos or {}): _sw_proto_order_ok(),
+            # F-228：SW 独占的反向差集（34 名）。这张表只在 SW 合并补丁那
+            # 条通道应用——名字在专用 Worker 里多数是真机本来就有的接口，
+            # 不能混进 removeWorkerGlobals。探针没回结果时跳过。
+            "补成员：Service Worker 全局差集已抹除（F-228，%d 名）"
+            % len(sw_globals or {}): (
+                (not sw_globals)
+                or all(v is False for v in sw_globals.values())),
+            # navigator 上的 partial 成员不在这张表里：WebKit 的 WorkerNavigator
+            # `+Permissions` / `+MediaCapabilities` 只门控 PermissionsAPIEnabled /
+            # MediaCapabilitiesEnabled（Cocoa 都开），删掉接口对象不等于删成员。
+            "补成员：Service Worker 的 navigator 仍保留 permissions/mediaCapabilities（F-228）": (
+                (not sw_nav)
+                or (sw_nav.get("permissions") is True
+                    and sw_nav.get("mediaCapabilities") is True)),
             "补成员：媒体面 fastSeek / audioTracks / getStartDate / 播放质量": (
                 (state.get("addMembers") or {}).get("media", {}).get("fastSeek") is True
                 and (state.get("addMembers") or {}).get("media", {}).get("audioTracks")
