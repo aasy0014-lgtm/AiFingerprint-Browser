@@ -3776,17 +3776,23 @@ var __wcDataSnap = function (args, spec) {
     if (out.timestamp === undefined) { out.timestamp = spec.tsFix; }
     return [out];
 };
-var __wcDataTaken = function (name, C) {
+var __wcDataTaken = function (C) {
     // 幂等：SW 的 defer 安装器会反复重跑整层，第二次再把 Proxy 套在 Proxy 上
-    // 虽然结果相同，但会把接管次数留在栈里。接过的构造器报 WebKit 的句子，
-    // 没接过的报内核的句子——用 {}/空参这一次构造的报错来分辨（四个类在这一
-    // 句上两侧都抛，且抛在转换层，没有任何副作用）。
+    // 虽然结果相同，但会把接管次数留在栈里。
+    //
+    // 判据走 [[Call]]，不走 [[Construct]]。接管的 Proxy 在 apply 陷阱第一行
+    // 就无条件抛裸句 `Constructor requires 'new' operator`（见 __wcPatchDataCtors
+    // 的 apply），与参数完全无关；未接管的 Blink 报长句
+    // `Failed to construct 'X': Please use the 'new' operator, …`。
+    //
+    // 早先的判据是 `new C({})` 再读报错句，那是错的：它踩在被测对象上——
+    // `new VideoFrame({})` 在 WebKit 是 `Type error`、在 Blink 是「第一个参数
+    // 类型不对」，而这句恰好是 F-208 要改的东西，那轮改动就把幂等判断翻转了。
+    // [[Call]] 这条路在四个类上都是同一句，且不构造实例、无副作用。
     try {
-        new C({});
+        C();
     } catch (e) {
-        var msg = String((e && e.message) || '');
-        if (name === 'VideoFrame') { return msg === 'Type error'; }
-        return msg.indexOf(' is required and must be an instance of ') >= 0;
+        return String((e && e.message) || '') === "Constructor requires 'new' operator";
     }
     return false;
 };
@@ -3869,7 +3875,7 @@ var __wcPatchDataCtors = function () {
         try {
             var C = self[name];
             if (typeof C !== 'function' || !C.prototype) { return; }
-            if (__wcDataTaken(name, C)) { return; }
+            if (__wcDataTaken(C)) { return; }
             var spec = __WC_DATA[name];
             var out = new Proxy(C, {
                 apply: function () {
