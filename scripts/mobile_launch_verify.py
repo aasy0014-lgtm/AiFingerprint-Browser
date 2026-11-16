@@ -2676,6 +2676,137 @@ STATE_JS = """async () => {
                     t('Vi', 'rectPrim', () => vi({visibleRect: 5}));
                     t('Vi', 'alphaBad', () => vi({alpha: 'x'}));
                 }
+                // F-208：图像形 VideoFrameInit 的两个数值成员。WebKit 不带
+                // [EnforceRange]（'x'/Infinity→0、-1 回绕、1e20 模 2^64），Blink
+                // 按安全整数校；且 WebKit 存进去的 timestamp 是 MediaTime 往返
+                // 后的值（33231590→33231589），这个往返不幂等，只能回读。
+                // 整组 19 行在 WebKit 26.5 上实测，逐字进表。
+                out.Vn = {};
+                if (typeof V !== 'function') {
+                    out.Vn = 'absent';
+                } else {
+                    const vrd = (f) => {
+                        const r = 'ts=' + f.timestamp + ' dur=' + f.duration;
+                        f.close();
+                        return r;
+                    };
+                    const vb = (o) => new V(u8n(96), Object.assign(
+                        {format: 'I420', codedWidth: 8, codedHeight: 8,
+                         timestamp: 0}, o));
+                    // vi 是上面 Vi 块里的 const（块作用域），这里要自己再拿一份。
+                    const ncv = new OffscreenCanvas(8, 8);
+                    ncv.getContext('2d').fillRect(0, 0, 8, 8);
+                    const vi = (o) => new V(ncv,
+                        Object.assign({timestamp: 0}, o));
+                    t('Vn', 'tsStr', () => vrd(vi({timestamp: 'x'})));
+                    t('Vn', 'tsNeg1', () => vrd(vi({timestamp: -1})));
+                    t('Vn', 'tsInf', () => vrd(vi({timestamp: Infinity})));
+                    t('Vn', 'ts1e20', () => vrd(vi({timestamp: 1e20})));
+                    t('Vn', 'ts2p53', () => vrd(vi({timestamp: 9007199254740992})));
+                    t('Vn', 'duNeg1', () => vrd(vi({duration: -1})));
+                    t('Vn', 'duInf', () => vrd(vi({duration: Infinity})));
+                    t('Vn', 'du1e20', () => vrd(vi({duration: 1e20})));
+                    t('Vn', 'du0', () => vrd(vi({duration: 0})));
+                    t('Vn', 'duMiss', () => vrd(vi({})));
+                    // duration:0 是 has_value，会盖掉来源的 5——不是「假值不覆盖」。
+                    t('Vn', 'duSrc0', () => {
+                        const f = vi({timestamp: -1, duration: 5});
+                        const c = new V(f, {duration: 0});
+                        const r = vrd(c); f.close(); return r; });
+                    // 派生/克隆：PT 从来源的 double 重新往返一次，链上稳定。
+                    t('Vn', 'derRT', () => {
+                        const f = vb({timestamp: 33231590});
+                        const c = new V(f); const r = vrd(c);
+                        c.close(); f.close(); return r; });
+                    t('Vn', 'derInh', () => {
+                        const f = vb({timestamp: -2990270, duration: 7});
+                        const c = new V(f); const r = vrd(c);
+                        c.close(); f.close(); return r; });
+                    t('Vn', 'derTs0', () => {
+                        const f = vb({timestamp: -2990270, duration: 7});
+                        const c = new V(f, {timestamp: 0}); const r = vrd(c);
+                        c.close(); f.close(); return r; });
+                    t('Vn', 'cloneB', () => {
+                        const f = vb({timestamp: -2990270, duration: 7});
+                        const c = f.clone(); const r = vrd(c);
+                        c.close(); f.close(); return r; });
+                    // buffer 形带 [EnforceRange]，-1 两侧都拒，且这句是 WebKit
+                    // 自己的区间句（不是 Blink 的不带值那句）。
+                    t('Vn', 'bufNeg', () => vrd(vb({timestamp: -1, duration: -1})));
+                    t('Vn', 'bigInt', () => vrd(vi({timestamp: 0n})));
+                    t('Vn', 'bigObj', () => vrd(vi(
+                        {timestamp: {valueOf() { return 1n; }}})));
+                    t('Vn', 'closeRd', () => {
+                        const f = vi({timestamp: 3, duration: -1});
+                        f.close();
+                        return 'ts=' + f.timestamp + ' dur=' + f.duration; });
+                }
+                // F-207：`AudioDataCopyToOptions`。两类差：WebKit 的
+                // allocationSize 可省 options（planeIndex 有 IDL 默认值 0），
+                // Blink 必填；以及四类异常的措辞（planeIndex 按平面/交错分
+                // 两句、frameOffset/frameCount 各一句、detach 那句、缓冲区
+                // 不足那句）。24 行逐字来自 WebKit 26.5 实测。
+                out.At = {};
+                if (typeof self.AudioData !== 'function') {
+                    out.At = 'absent';
+                } else {
+                    const amk = (fmt, nc, nf) => new AudioData({data: u8n(65536),
+                        format: fmt,
+                        numberOfChannels: nc === undefined ? 2 : nc,
+                        numberOfFrames: nf === undefined ? 8 : nf,
+                        sampleRate: 48000, timestamp: 0});
+                    const as16 = amk('s16'), afpl = amk('f32-planar');
+                    t('At', 'asNone', () => as16.allocationSize());
+                    t('At', 'asEmpty', () => as16.allocationSize({}));
+                    t('At', 'asNull', () => as16.allocationSize(null));
+                    t('At', 'asUndef', () => as16.allocationSize(undefined));
+                    t('At', 'asArr', () => as16.allocationSize([]));
+                    t('At', 'asFn', () => as16.allocationSize(function () {}));
+                    t('At', 'asSym', () => as16.allocationSize(Symbol('q')));
+                    t('At', 'asPrim', () => as16.allocationSize(5));
+                    t('At', 'asPi1Inter', () =>
+                        as16.allocationSize({planeIndex: 1}));
+                    t('At', 'asPi2Planar', () =>
+                        afpl.allocationSize({planeIndex: 2}));
+                    t('At', 'asFo8', () =>
+                        as16.allocationSize({planeIndex: 0, frameOffset: 8}));
+                    t('At', 'asFc9', () =>
+                        as16.allocationSize({planeIndex: 0, frameCount: 9}));
+                    t('At', 'asFmtBogus', () =>
+                        as16.allocationSize({format: 'bogus'}));
+                    t('At', 'asClosed', () => {
+                        const x = amk('s16'); x.close();
+                        return x.allocationSize({planeIndex: 0}); });
+                    // 字典转换在 detach 判定之前：关闭态配坏 format 报的是
+                    // Type error 而不是 detached。
+                    t('At', 'asClosedFmt', () => {
+                        const x = amk('s16'); x.close();
+                        return x.allocationSize({planeIndex: 0, format: 'bogus'}); });
+                    t('At', 'ctNone', () => { amk('s16').copyTo(); });
+                    t('At', 'ctDestOnly', () => { amk('s16').copyTo(u8n(64)); });
+                    // copyTo(buf, undefined) 在 WebKit 是成功的（undefined 转成
+                    // 空字典），只有真缺参才报 Not enough arguments。
+                    t('At', 'ctDestUndef', () => {
+                        amk('s16').copyTo(u8n(64), undefined); });
+                    t('At', 'ctSmall', () => {
+                        amk('s16').copyTo(u8n(4), {planeIndex: 0}); });
+                    t('At', 'ctPi1Inter', () => {
+                        amk('s16').copyTo(u8n(64), {planeIndex: 1}); });
+                    t('At', 'ctClosed', () => {
+                        const x = amk('s16'); x.close();
+                        x.copyTo(u8n(64), {planeIndex: 0}); });
+                    t('At', 'ctDest5', () => {
+                        amk('s16').copyTo(5, {planeIndex: 0}); });
+                    t('At', 'ctSym', () => {
+                        amk('s16').copyTo(u8n(64), Symbol('q')); });
+                    // WebKit 的 allocationSize 声明为可省，arity 是 0；Blink 原生 1。
+                    const aad = Object.getOwnPropertyDescriptor(
+                        AudioData.prototype, 'allocationSize');
+                    const acd = Object.getOwnPropertyDescriptor(
+                        AudioData.prototype, 'copyTo');
+                    t('At', 'arity', () => [aad.value.length,
+                                            acd.value.length].join(','));
+                }
                 return out;
             })();
             const c2d = document.createElement('canvas').getContext('2d');
@@ -3896,6 +4027,116 @@ try {
     + ' t("Vi", "rectPrim", function () { vi({visibleRect: 5}); });'
     + ' t("Vi", "alphaBad", function () { vi({alpha: "x"}); });'
     + ' }'
+    + ' out.Vn = {};'
+    + ' if (typeof V !== "function") { out.Vn = "absent"; }'
+    + ' else {'
+    + ' var vrd = function (f) {'
+    + ' var r = "ts=" + f.timestamp + " dur=" + f.duration; f.close();'
+    + ' return r; };'
+    + ' var vb = function (o) { return new V(u8n(96),'
+    + ' asg({format: "I420", codedWidth: 8, codedHeight: 8, timestamp: 0},'
+    + ' o)); };'
+    + ' t("Vn", "tsStr", function () { return vrd(vi({timestamp: "x"})); });'
+    + ' t("Vn", "tsNeg1", function () { return vrd(vi({timestamp: -1})); });'
+    + ' t("Vn", "tsInf", function () {'
+    + ' return vrd(vi({timestamp: Infinity})); });'
+    + ' t("Vn", "ts1e20", function () { return vrd(vi({timestamp: 1e20})); });'
+    + ' t("Vn", "ts2p53", function () {'
+    + ' return vrd(vi({timestamp: 9007199254740992})); });'
+    + ' t("Vn", "duNeg1", function () { return vrd(vi({duration: -1})); });'
+    + ' t("Vn", "duInf", function () {'
+    + ' return vrd(vi({duration: Infinity})); });'
+    + ' t("Vn", "du1e20", function () { return vrd(vi({duration: 1e20})); });'
+    + ' t("Vn", "du0", function () { return vrd(vi({duration: 0})); });'
+    + ' t("Vn", "duMiss", function () { return vrd(vi({})); });'
+    + ' t("Vn", "duSrc0", function () {'
+    + ' var f = vi({timestamp: -1, duration: 5});'
+    + ' var c = new V(f, {duration: 0});'
+    + ' var r = vrd(c); f.close(); return r; });'
+    + ' t("Vn", "derRT", function () {'
+    + ' var f = vb({timestamp: 33231590});'
+    + ' var c = new V(f); var r = vrd(c);'
+    + ' c.close(); f.close(); return r; });'
+    + ' t("Vn", "derInh", function () {'
+    + ' var f = vb({timestamp: -2990270, duration: 7});'
+    + ' var c = new V(f); var r = vrd(c);'
+    + ' c.close(); f.close(); return r; });'
+    + ' t("Vn", "derTs0", function () {'
+    + ' var f = vb({timestamp: -2990270, duration: 7});'
+    + ' var c = new V(f, {timestamp: 0}); var r = vrd(c);'
+    + ' c.close(); f.close(); return r; });'
+    + ' t("Vn", "cloneB", function () {'
+    + ' var f = vb({timestamp: -2990270, duration: 7});'
+    + ' var c = f.clone(); var r = vrd(c);'
+    + ' c.close(); f.close(); return r; });'
+    + ' t("Vn", "bufNeg", function () {'
+    + ' return vrd(vb({timestamp: -1, duration: -1})); });'
+    + ' t("Vn", "bigInt", function () { return vrd(vi({timestamp: 0n})); });'
+    + ' t("Vn", "bigObj", function () {'
+    + ' return vrd(vi({timestamp: {valueOf: function () { return 1n; }}})); });'
+    + ' t("Vn", "closeRd", function () {'
+    + ' var f = vi({timestamp: 3, duration: -1}); f.close();'
+    + ' return "ts=" + f.timestamp + " dur=" + f.duration; });'
+    + ' }'
+    + ' out.At = {};'
+    + ' if (typeof self.AudioData !== "function") { out.At = "absent"; }'
+    + ' else {'
+    + ' var amk = function (fmt, nc, nf) { return new AudioData({'
+    + ' data: u8n(65536), format: fmt,'
+    + ' numberOfChannels: nc === undefined ? 2 : nc,'
+    + ' numberOfFrames: nf === undefined ? 8 : nf,'
+    + ' sampleRate: 48000, timestamp: 0}); };'
+    + ' var as16 = amk("s16"), afpl = amk("f32-planar");'
+    + ' t("At", "asNone", function () { return as16.allocationSize(); });'
+    + ' t("At", "asEmpty", function () { return as16.allocationSize({}); });'
+    + ' t("At", "asNull", function () { return as16.allocationSize(null); });'
+    + ' t("At", "asUndef", function () {'
+    + ' return as16.allocationSize(undefined); });'
+    + ' t("At", "asArr", function () { return as16.allocationSize([]); });'
+    + ' t("At", "asFn", function () {'
+    + ' return as16.allocationSize(function () {}); });'
+    + ' t("At", "asSym", function () {'
+    + ' return as16.allocationSize(Symbol("q")); });'
+    + ' t("At", "asPrim", function () { return as16.allocationSize(5); });'
+    + ' t("At", "asPi1Inter", function () {'
+    + ' return as16.allocationSize({planeIndex: 1}); });'
+    + ' t("At", "asPi2Planar", function () {'
+    + ' return afpl.allocationSize({planeIndex: 2}); });'
+    + ' t("At", "asFo8", function () {'
+    + ' return as16.allocationSize({planeIndex: 0, frameOffset: 8}); });'
+    + ' t("At", "asFc9", function () {'
+    + ' return as16.allocationSize({planeIndex: 0, frameCount: 9}); });'
+    + ' t("At", "asFmtBogus", function () {'
+    + ' return as16.allocationSize({format: "bogus"}); });'
+    + ' t("At", "asClosed", function () {'
+    + ' var x = amk("s16"); x.close();'
+    + ' return x.allocationSize({planeIndex: 0}); });'
+    + ' t("At", "asClosedFmt", function () {'
+    + ' var x = amk("s16"); x.close();'
+    + ' return x.allocationSize({planeIndex: 0, format: "bogus"}); });'
+    + ' t("At", "ctNone", function () { amk("s16").copyTo(); });'
+    + ' t("At", "ctDestOnly", function () {'
+    + ' amk("s16").copyTo(u8n(64)); });'
+    + ' t("At", "ctDestUndef", function () {'
+    + ' amk("s16").copyTo(u8n(64), undefined); });'
+    + ' t("At", "ctSmall", function () {'
+    + ' amk("s16").copyTo(u8n(4), {planeIndex: 0}); });'
+    + ' t("At", "ctPi1Inter", function () {'
+    + ' amk("s16").copyTo(u8n(64), {planeIndex: 1}); });'
+    + ' t("At", "ctClosed", function () {'
+    + ' var x = amk("s16"); x.close();'
+    + ' x.copyTo(u8n(64), {planeIndex: 0}); });'
+    + ' t("At", "ctDest5", function () {'
+    + ' amk("s16").copyTo(5, {planeIndex: 0}); });'
+    + ' t("At", "ctSym", function () {'
+    + ' amk("s16").copyTo(u8n(64), Symbol("q")); });'
+    + ' t("At", "arity", function () {'
+    + ' var aad = Object.getOwnPropertyDescriptor('
+    + ' AudioData.prototype, "allocationSize");'
+    + ' var acd = Object.getOwnPropertyDescriptor('
+    + ' AudioData.prototype, "copyTo");'
+    + ' return [aad.value.length, acd.value.length].join(","); });'
+    + ' }'
     + ' return out; })()'
     // flush 的拒绝值（F-203）：本采集器同步，这一族挂到 self.__wcFlushP 上，
     // 由末尾的 Promise.all 与 __wcIcsP 同一通道回传。
@@ -4462,6 +4703,116 @@ try {
     + ' vi({visibleRect: R(0, 0, "skip", 4)}); });'
     + ' t("Vi", "rectPrim", function () { vi({visibleRect: 5}); });'
     + ' t("Vi", "alphaBad", function () { vi({alpha: "x"}); });'
+    + ' }'
+    + ' out.Vn = {};'
+    + ' if (typeof V !== "function") { out.Vn = "absent"; }'
+    + ' else {'
+    + ' var vrd = function (f) {'
+    + ' var r = "ts=" + f.timestamp + " dur=" + f.duration; f.close();'
+    + ' return r; };'
+    + ' var vb = function (o) { return new V(u8n(96),'
+    + ' asg({format: "I420", codedWidth: 8, codedHeight: 8, timestamp: 0},'
+    + ' o)); };'
+    + ' t("Vn", "tsStr", function () { return vrd(vi({timestamp: "x"})); });'
+    + ' t("Vn", "tsNeg1", function () { return vrd(vi({timestamp: -1})); });'
+    + ' t("Vn", "tsInf", function () {'
+    + ' return vrd(vi({timestamp: Infinity})); });'
+    + ' t("Vn", "ts1e20", function () { return vrd(vi({timestamp: 1e20})); });'
+    + ' t("Vn", "ts2p53", function () {'
+    + ' return vrd(vi({timestamp: 9007199254740992})); });'
+    + ' t("Vn", "duNeg1", function () { return vrd(vi({duration: -1})); });'
+    + ' t("Vn", "duInf", function () {'
+    + ' return vrd(vi({duration: Infinity})); });'
+    + ' t("Vn", "du1e20", function () { return vrd(vi({duration: 1e20})); });'
+    + ' t("Vn", "du0", function () { return vrd(vi({duration: 0})); });'
+    + ' t("Vn", "duMiss", function () { return vrd(vi({})); });'
+    + ' t("Vn", "duSrc0", function () {'
+    + ' var f = vi({timestamp: -1, duration: 5});'
+    + ' var c = new V(f, {duration: 0});'
+    + ' var r = vrd(c); f.close(); return r; });'
+    + ' t("Vn", "derRT", function () {'
+    + ' var f = vb({timestamp: 33231590});'
+    + ' var c = new V(f); var r = vrd(c);'
+    + ' c.close(); f.close(); return r; });'
+    + ' t("Vn", "derInh", function () {'
+    + ' var f = vb({timestamp: -2990270, duration: 7});'
+    + ' var c = new V(f); var r = vrd(c);'
+    + ' c.close(); f.close(); return r; });'
+    + ' t("Vn", "derTs0", function () {'
+    + ' var f = vb({timestamp: -2990270, duration: 7});'
+    + ' var c = new V(f, {timestamp: 0}); var r = vrd(c);'
+    + ' c.close(); f.close(); return r; });'
+    + ' t("Vn", "cloneB", function () {'
+    + ' var f = vb({timestamp: -2990270, duration: 7});'
+    + ' var c = f.clone(); var r = vrd(c);'
+    + ' c.close(); f.close(); return r; });'
+    + ' t("Vn", "bufNeg", function () {'
+    + ' return vrd(vb({timestamp: -1, duration: -1})); });'
+    + ' t("Vn", "bigInt", function () { return vrd(vi({timestamp: 0n})); });'
+    + ' t("Vn", "bigObj", function () {'
+    + ' return vrd(vi({timestamp: {valueOf: function () { return 1n; }}})); });'
+    + ' t("Vn", "closeRd", function () {'
+    + ' var f = vi({timestamp: 3, duration: -1}); f.close();'
+    + ' return "ts=" + f.timestamp + " dur=" + f.duration; });'
+    + ' }'
+    + ' out.At = {};'
+    + ' if (typeof self.AudioData !== "function") { out.At = "absent"; }'
+    + ' else {'
+    + ' var amk = function (fmt, nc, nf) { return new AudioData({'
+    + ' data: u8n(65536), format: fmt,'
+    + ' numberOfChannels: nc === undefined ? 2 : nc,'
+    + ' numberOfFrames: nf === undefined ? 8 : nf,'
+    + ' sampleRate: 48000, timestamp: 0}); };'
+    + ' var as16 = amk("s16"), afpl = amk("f32-planar");'
+    + ' t("At", "asNone", function () { return as16.allocationSize(); });'
+    + ' t("At", "asEmpty", function () { return as16.allocationSize({}); });'
+    + ' t("At", "asNull", function () { return as16.allocationSize(null); });'
+    + ' t("At", "asUndef", function () {'
+    + ' return as16.allocationSize(undefined); });'
+    + ' t("At", "asArr", function () { return as16.allocationSize([]); });'
+    + ' t("At", "asFn", function () {'
+    + ' return as16.allocationSize(function () {}); });'
+    + ' t("At", "asSym", function () {'
+    + ' return as16.allocationSize(Symbol("q")); });'
+    + ' t("At", "asPrim", function () { return as16.allocationSize(5); });'
+    + ' t("At", "asPi1Inter", function () {'
+    + ' return as16.allocationSize({planeIndex: 1}); });'
+    + ' t("At", "asPi2Planar", function () {'
+    + ' return afpl.allocationSize({planeIndex: 2}); });'
+    + ' t("At", "asFo8", function () {'
+    + ' return as16.allocationSize({planeIndex: 0, frameOffset: 8}); });'
+    + ' t("At", "asFc9", function () {'
+    + ' return as16.allocationSize({planeIndex: 0, frameCount: 9}); });'
+    + ' t("At", "asFmtBogus", function () {'
+    + ' return as16.allocationSize({format: "bogus"}); });'
+    + ' t("At", "asClosed", function () {'
+    + ' var x = amk("s16"); x.close();'
+    + ' return x.allocationSize({planeIndex: 0}); });'
+    + ' t("At", "asClosedFmt", function () {'
+    + ' var x = amk("s16"); x.close();'
+    + ' return x.allocationSize({planeIndex: 0, format: "bogus"}); });'
+    + ' t("At", "ctNone", function () { amk("s16").copyTo(); });'
+    + ' t("At", "ctDestOnly", function () {'
+    + ' amk("s16").copyTo(u8n(64)); });'
+    + ' t("At", "ctDestUndef", function () {'
+    + ' amk("s16").copyTo(u8n(64), undefined); });'
+    + ' t("At", "ctSmall", function () {'
+    + ' amk("s16").copyTo(u8n(4), {planeIndex: 0}); });'
+    + ' t("At", "ctPi1Inter", function () {'
+    + ' amk("s16").copyTo(u8n(64), {planeIndex: 1}); });'
+    + ' t("At", "ctClosed", function () {'
+    + ' var x = amk("s16"); x.close();'
+    + ' x.copyTo(u8n(64), {planeIndex: 0}); });'
+    + ' t("At", "ctDest5", function () {'
+    + ' amk("s16").copyTo(5, {planeIndex: 0}); });'
+    + ' t("At", "ctSym", function () {'
+    + ' amk("s16").copyTo(u8n(64), Symbol("q")); });'
+    + ' t("At", "arity", function () {'
+    + ' var aad = Object.getOwnPropertyDescriptor('
+    + ' AudioData.prototype, "allocationSize");'
+    + ' var acd = Object.getOwnPropertyDescriptor('
+    + ' AudioData.prototype, "copyTo");'
+    + ' return [aad.value.length, acd.value.length].join(","); });'
     + ' }'
     + ' return out; })()'
     // flush 的拒绝值（F-203）：本采集器同步，这一族挂到 self.__wcFlushP 上，
@@ -7200,8 +7551,78 @@ async def main() -> int:
                 "rectPrim": "TypeError|Type error",
                 "rectZeroH": "TypeError|VideoFrameInit is not valid",
             },
+            # 第八十二轮（F-208）：图像形 VideoFrameInit 的两个数值成员。WebKit
+            # 不带 [EnforceRange]，且存进去的 timestamp 是 MediaTime 往返回读值。
+            # 19 行逐字来自 WebKit 26.5 实测（cmp_sim 的 js_gate_vf.js）。
+            "Vn": {
+                # 'x' / Infinity 走 ToNumber 的 ±Inf→0；-1 按 int64 回绕。
+                "tsStr": "ok:ts=0 dur=null",
+                "tsNeg1": "ok:ts=-1 dur=null",
+                "tsInf": "ok:ts=0 dur=null",
+                "ts1e20": "ok:ts=7766279631452242000 dur=null",
+                "ts2p53": "ok:ts=9007199254740992 dur=null",
+                # duration 是 ToUint64：-1 回绕成 2^64，1e20 取模。
+                "duNeg1": "ok:ts=0 dur=18446744073709552000",
+                "duInf": "ok:ts=0 dur=0",
+                "du1e20": "ok:ts=0 dur=7766279631452242000",
+                "du0": "ok:ts=0 dur=0",
+                "duMiss": "ok:ts=0 dur=null",
+                # duration:0 是 has_value（std::optional 判的是有没有，不是真假），
+                # 会盖掉来源的 5。
+                "duSrc0": "ok:ts=-1 dur=0",
+                # 派生：PT 从来源 double 重新往返一次（33231590 → 33231589），
+                # 且这一步不幂等——再喂一遍会变成 33231588。
+                "derRT": "ok:ts=33231589 dur=null",
+                "derInh": "ok:ts=-2990270 dur=7",
+                "derTs0": "ok:ts=0 dur=7",
+                # clone 是整份 m_data 复制，不重新往返。
+                "cloneB": "ok:ts=-2990270 dur=7",
+                # buffer 形带 [EnforceRange]，-1 两侧都拒，且 WebKit 的句子带值。
+                "bufNeg": "TypeError|Value -1 is outside the range [0, 9007199254740991]",
+                "bigInt": "TypeError|Conversion from 'BigInt' to 'number' is not allowed.",
+                "bigObj": "TypeError|Conversion from 'BigInt' to 'number' is not allowed.",
+                # close 之后仍可读（WebKit 清 m_data 但 getter 照样返回）。
+                "closeRd": "ok:ts=3 dur=18446744073709552000",
+            },
+            # 第八十二轮（F-207）：`AudioDataCopyToOptions`。两组差——WebKit 的
+            # allocationSize 可省 options（planeIndex 有 IDL 默认值 0，arity 0），
+            # Blink 必填（arity 1）；以及若干异常措辞。24 行逐字来自 WebKit 26.5
+            # 实测（cmp_sim 的 js_gate_at.js）。
+            "At": {
+                # 省略 / null / undefined / 数组 / 函数对象都按空字典（planeIndex 0）。
+                "asNone": "ok:32",
+                "asEmpty": "ok:32",
+                "asNull": "ok:32",
+                "asUndef": "ok:32",
+                "asArr": "ok:32",
+                "asFn": "ok:32",
+                # Symbol 与原始值不是字典，绑定层直接裸 Type error。
+                "asSym": "TypeError|Type error",
+                "asPrim": "TypeError|Type error",
+                # planeIndex 越界时 WebKit 按目标格式分两句（Blink 只有一句）。
+                "asPi1Inter": "RangeError|Invalid planeIndex for interleaved format",
+                "asPi2Planar": "RangeError|Invalid planeIndex for planar format",
+                "asFo8": "RangeError|frameOffset is too large",
+                "asFc9": "RangeError|frameCount is too large",
+                # format 枚举不认识在字典转换层就拒，早于 detach。
+                "asFmtBogus": "TypeError|Type error",
+                "asClosed": "InvalidStateError|AudioData is detached",
+                "asClosedFmt": "TypeError|Type error",
+                # copyTo 只看实参个数：给了 undefined 也算给了。
+                "ctNone": "TypeError|Not enough arguments",
+                "ctDestOnly": "TypeError|Not enough arguments",
+                "ctDestUndef": "ok",
+                "ctSmall": "RangeError|Buffer is too small",
+                "ctPi1Inter": "RangeError|Invalid planeIndex for interleaved format",
+                "ctClosed": "InvalidStateError|AudioData is detached",
+                "ctDest5": "TypeError|Type error",
+                "ctSym": "TypeError|Type error",
+                # WebKit 的 allocationSize 声明为可省 ⇒ arity 0；copyTo 是 2。
+                "arity": "ok:0,2",
+            },
         }
-        _WC_VAL_GATE26 = ("Ad",)
+        # Ad / At 都挂在 AudioData 上，iOS 26 之前整个接口不存在。
+        _WC_VAL_GATE26 = ("Ad", "At")
 
         def _wc_val_rows_ok(rows):
             """rows：某作用域采集到的 {Ad|Vb|Vi: {...}|"absent"}，见 wcVal/wkVal。
@@ -7513,6 +7934,24 @@ async def main() -> int:
                 _wc_val_rows_ok((state.get("addMembers") or {}).get("wcVal"))),
             "Worker：数据类构造器有效性层文案 == WebKit（F-205）": (
                 _wc_val_rows_ok(wk_main.get("wkVal"))),
+            # 第八十二轮：图像形 VideoFrame 的两个数值成员（接受域 + MediaTime
+            # 往返回读 + 沿袭 + clone）。Vn 组随 Vb/Vi 一起过，见 _WC_VAL_ROWS。
+            "页面：图像形 VideoFrame 数值成员 == WebKit（F-208）": (
+                isinstance((state.get("addMembers") or {}).get("wcVal"), dict)
+                and (state.get("addMembers") or {})["wcVal"].get("Vn")
+                == _WC_VAL_ROWS["Vn"]),
+            "Worker：图像形 VideoFrame 数值成员 == WebKit（F-208）": (
+                isinstance(wk_main.get("wkVal"), dict)
+                and wk_main["wkVal"].get("Vn") == _WC_VAL_ROWS["Vn"]),
+            # 第八十二轮：`AudioDataCopyToOptions`（allocationSize 可省 +
+            # 四类异常措辞 + arity）。At 组同样随 Vb/Vi 一起过，见 _WC_VAL_ROWS。
+            "页面：AudioDataCopyToOptions == WebKit（F-207）": (
+                isinstance((state.get("addMembers") or {}).get("wcVal"), dict)
+                and (state.get("addMembers") or {})["wcVal"].get("At")
+                == _WC_VAL_ROWS["At"]),
+            "Worker：AudioDataCopyToOptions == WebKit（F-207）": (
+                isinstance(wk_main.get("wkVal"), dict)
+                and wk_main["wkVal"].get("At") == _WC_VAL_ROWS["At"]),
             # 成员表里 `name:arity` 是「方法的 length」，不是成员名。页面补建
             # 过去没解析这段后缀，把 configure:1 / decode:1 / encode:1 /
             # setHeaderValue:1 当成字面键装上了原型——WebKit 44 个原型普查 0
