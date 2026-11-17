@@ -2736,6 +2736,86 @@ STATE_JS = """async () => {
                     t('Vi', 'rectPrim', () => vi({visibleRect: 5}));
                     t('Vi', 'alphaBad', () => vi({alpha: 'x'}));
                 }
+                // F-229：buffer 形 coded 尺寸 = trunc(visibleRect)、无偶对齐
+                // （Blink 对 4:2:0/4:2:2 系向上取偶）；codedRect/visibleRect 的
+                // 实例 identity（clone 共享、派生新造）；派生形 visibleRect 的
+                // 上界用截断尺寸判；allocationSize 的 rect 校验塌成 WebKit 的
+                // 两句 + 关闭态那句。
+                out.Vc = {};
+                if (typeof V !== 'function') {
+                    out.Vc = 'absent';
+                } else {
+                    const cmk = (o) => new V(u8n(1 << 20), Object.assign(
+                        {format: 'I420', codedWidth: 8, codedHeight: 8,
+                         timestamp: 0}, o));
+                    const D = (v) => v.codedWidth + 'x' + v.codedHeight
+                        + ' cr=' + v.codedRect.width + 'x' + v.codedRect.height
+                        + ' vr=' + v.visibleRect.width + 'x'
+                        + v.visibleRect.height;
+                    t('Vc', 'cd_c9x7', () => { const v = cmk({codedWidth: 9,
+                        codedHeight: 7}); const r = D(v); v.close(); return r; });
+                    t('Vc', 'cd_vr53', () => { const v = cmk({codedWidth: 9,
+                        codedHeight: 7, visibleRect: {x: 0, y: 0,
+                        width: 5, height: 3}});
+                        const r = D(v); v.close(); return r; });
+                    t('Vc', 'cd_vr_frac', () => { const v = cmk({codedWidth: 9,
+                        codedHeight: 7, visibleRect: {x: 0, y: 0,
+                        width: 5.9, height: 3.9}});
+                        const r = D(v); v.close(); return r; });
+                    t('Vc', 'cd_rgba9x7', () => { const v = cmk({format: 'RGBA',
+                        codedWidth: 9, codedHeight: 7});
+                        const r = D(v); v.close(); return r; });
+                    t('Vc', 'cd_deriv', () => { const s = cmk({codedWidth: 9,
+                        codedHeight: 7}); const v = new V(s, {});
+                        const r = D(v); v.close(); s.close(); return r; });
+                    t('Vc', 'cd_clone', () => { const s = cmk({codedWidth: 9,
+                        codedHeight: 7}); const v = s.clone();
+                        const r = D(v); v.close(); s.close(); return r; });
+                    t('Vc', 'id_clone_cr', () => { const s = cmk({codedWidth: 9,
+                        codedHeight: 7}); const c = s.clone();
+                        const r = (c.codedRect === s.codedRect) ? 'same' : 'diff';
+                        c.close(); s.close(); return r; });
+                    t('Vc', 'id_clone_vr', () => { const s = cmk({codedWidth: 9,
+                        codedHeight: 7}); const c = s.clone();
+                        const r = (c.visibleRect === s.visibleRect) ? 'same' : 'diff';
+                        c.close(); s.close(); return r; });
+                    t('Vc', 'id_deriv_cr', () => { const s = cmk({codedWidth: 9,
+                        codedHeight: 7}); const v = new V(s, {});
+                        const r = (v.codedRect === s.codedRect) ? 'same' : 'diff';
+                        v.close(); s.close(); return r; });
+                    t('Vc', 'db_w95', () => { const s = cmk({codedWidth: 9,
+                        codedHeight: 7});
+                        const v = new V(s, {visibleRect: {x: 0, y: 0,
+                            width: 9.5, height: 7}});
+                        const r = D(v); v.close(); s.close(); return r; });
+                    t('Vc', 'db_cv_w95', () => {
+                        const c = new OffscreenCanvas(9, 7);
+                        c.getContext('2d').fillRect(0, 0, 9, 7);
+                        const v = new V(c, {timestamp: 0,
+                            visibleRect: {x: 0, y: 0, width: 9.5, height: 7}});
+                        const r = D(v); v.close(); return r; });
+                    const A = (rect) => { const v = cmk({codedWidth: 9,
+                        codedHeight: 7});
+                        const r = v.allocationSize({planeIndex: 0, rect: rect});
+                        v.close(); return r; };
+                    t('Vc', 'as_w10', () => A({x: 0, y: 0, width: 10, height: 7}));
+                    t('Vc', 'as_x1w8', () => A({x: 1, y: 0, width: 8, height: 7}));
+                    t('Vc', 'as_w0', () => A({x: 0, y: 0, width: 0, height: 7}));
+                    t('Vc', 'as_xneg', () => A({x: -1, y: 0, width: 9, height: 7}));
+                    t('Vc', 'as_wnan', () => A({x: 0, y: 0, width: NaN,
+                                                height: 7}));
+                    t('Vc', 'as_null', () => { const v = cmk({codedWidth: 9,
+                        codedHeight: 7});
+                        const r = v.allocationSize({planeIndex: 0, rect: null});
+                        v.close(); return r; });
+                    t('Vc', 'as_def', () => { const v = cmk({codedWidth: 9,
+                        codedHeight: 7});
+                        const r = v.allocationSize({planeIndex: 0});
+                        v.close(); return r; });
+                    t('Vc', 'as_closed', () => { const v = cmk({codedWidth: 9,
+                        codedHeight: 7}); v.close();
+                        return v.allocationSize({planeIndex: 0}); });
+                }
                 // F-208：图像形 VideoFrameInit 的两个数值成员。WebKit 不带
                 // [EnforceRange]（'x'/Infinity→0、-1 回绕、1e20 模 2^64），Blink
                 // 按安全整数校；且 WebKit 存进去的 timestamp 是 MediaTime 往返
@@ -4122,6 +4202,74 @@ try {
     + ' t("Vi", "rectPrim", function () { vi({visibleRect: 5}); });'
     + ' t("Vi", "alphaBad", function () { vi({alpha: "x"}); });'
     + ' }'
+    + ' out.Vc = {};'
+    + ' if (typeof V !== "function") { out.Vc = "absent"; }'
+    + ' else {'
+    + ' var cmk = function (o) { return new V(u8n(1 << 20),'
+    + ' asg({format: "I420", codedWidth: 8, codedHeight: 8, timestamp: 0},'
+    + ' o)); };'
+    + ' var D = function (v) { return v.codedWidth + "x" + v.codedHeight'
+    + ' + " cr=" + v.codedRect.width + "x" + v.codedRect.height'
+    + ' + " vr=" + v.visibleRect.width + "x" + v.visibleRect.height; };'
+    + ' t("Vc", "cd_c9x7", function () {'
+    + ' var v = cmk({codedWidth: 9, codedHeight: 7});'
+    + ' var r = D(v); v.close(); return r; });'
+    + ' t("Vc", "cd_vr53", function () {'
+    + ' var v = cmk({codedWidth: 9, codedHeight: 7,'
+    + ' visibleRect: R(0, 0, 5, 3)}); var r = D(v); v.close(); return r; });'
+    + ' t("Vc", "cd_vr_frac", function () {'
+    + ' var v = cmk({codedWidth: 9, codedHeight: 7,'
+    + ' visibleRect: R(0, 0, 5.9, 3.9)}); var r = D(v); v.close(); return r; });'
+    + ' t("Vc", "cd_rgba9x7", function () {'
+    + ' var v = cmk({format: "RGBA", codedWidth: 9, codedHeight: 7});'
+    + ' var r = D(v); v.close(); return r; });'
+    + ' t("Vc", "cd_deriv", function () {'
+    + ' var s = cmk({codedWidth: 9, codedHeight: 7}); var v = new V(s, {});'
+    + ' var r = D(v); v.close(); s.close(); return r; });'
+    + ' t("Vc", "cd_clone", function () {'
+    + ' var s = cmk({codedWidth: 9, codedHeight: 7}); var v = s.clone();'
+    + ' var r = D(v); v.close(); s.close(); return r; });'
+    + ' t("Vc", "id_clone_cr", function () {'
+    + ' var s = cmk({codedWidth: 9, codedHeight: 7}); var c = s.clone();'
+    + ' var r = (c.codedRect === s.codedRect) ? "same" : "diff";'
+    + ' c.close(); s.close(); return r; });'
+    + ' t("Vc", "id_clone_vr", function () {'
+    + ' var s = cmk({codedWidth: 9, codedHeight: 7}); var c = s.clone();'
+    + ' var r = (c.visibleRect === s.visibleRect) ? "same" : "diff";'
+    + ' c.close(); s.close(); return r; });'
+    + ' t("Vc", "id_deriv_cr", function () {'
+    + ' var s = cmk({codedWidth: 9, codedHeight: 7}); var v = new V(s, {});'
+    + ' var r = (v.codedRect === s.codedRect) ? "same" : "diff";'
+    + ' v.close(); s.close(); return r; });'
+    + ' t("Vc", "db_w95", function () {'
+    + ' var s = cmk({codedWidth: 9, codedHeight: 7});'
+    + ' var v = new V(s, {visibleRect: R(0, 0, 9.5, 7)});'
+    + ' var r = D(v); v.close(); s.close(); return r; });'
+    + ' t("Vc", "db_cv_w95", function () {'
+    + ' var c = new OffscreenCanvas(9, 7);'
+    + ' c.getContext("2d").fillRect(0, 0, 9, 7);'
+    + ' var v = new V(c, {timestamp: 0, visibleRect: R(0, 0, 9.5, 7)});'
+    + ' var r = D(v); v.close(); return r; });'
+    + ' var A = function (rect) {'
+    + ' var v = cmk({codedWidth: 9, codedHeight: 7});'
+    + ' var r = v.allocationSize({planeIndex: 0, rect: rect});'
+    + ' v.close(); return r; };'
+    + ' t("Vc", "as_w10", function () { return A(R(0, 0, 10, 7)); });'
+    + ' t("Vc", "as_x1w8", function () { return A(R(1, 0, 8, 7)); });'
+    + ' t("Vc", "as_w0", function () { return A(R(0, 0, 0, 7)); });'
+    + ' t("Vc", "as_xneg", function () { return A(R(-1, 0, 9, 7)); });'
+    + ' t("Vc", "as_wnan", function () { return A(R(0, 0, NaN, 7)); });'
+    + ' t("Vc", "as_null", function () {'
+    + ' var v = cmk({codedWidth: 9, codedHeight: 7});'
+    + ' var r = v.allocationSize({planeIndex: 0, rect: null});'
+    + ' v.close(); return r; });'
+    + ' t("Vc", "as_def", function () {'
+    + ' var v = cmk({codedWidth: 9, codedHeight: 7});'
+    + ' var r = v.allocationSize({planeIndex: 0}); v.close(); return r; });'
+    + ' t("Vc", "as_closed", function () {'
+    + ' var v = cmk({codedWidth: 9, codedHeight: 7}); v.close();'
+    + ' return v.allocationSize({planeIndex: 0}); });'
+    + ' }'
     + ' out.Vn = {};'
     + ' if (typeof V !== "function") { out.Vn = "absent"; }'
     + ' else {'
@@ -4833,6 +4981,74 @@ try {
     + ' vi({visibleRect: R(0, 0, "skip", 4)}); });'
     + ' t("Vi", "rectPrim", function () { vi({visibleRect: 5}); });'
     + ' t("Vi", "alphaBad", function () { vi({alpha: "x"}); });'
+    + ' }'
+    + ' out.Vc = {};'
+    + ' if (typeof V !== "function") { out.Vc = "absent"; }'
+    + ' else {'
+    + ' var cmk = function (o) { return new V(u8n(1 << 20),'
+    + ' asg({format: "I420", codedWidth: 8, codedHeight: 8, timestamp: 0},'
+    + ' o)); };'
+    + ' var D = function (v) { return v.codedWidth + "x" + v.codedHeight'
+    + ' + " cr=" + v.codedRect.width + "x" + v.codedRect.height'
+    + ' + " vr=" + v.visibleRect.width + "x" + v.visibleRect.height; };'
+    + ' t("Vc", "cd_c9x7", function () {'
+    + ' var v = cmk({codedWidth: 9, codedHeight: 7});'
+    + ' var r = D(v); v.close(); return r; });'
+    + ' t("Vc", "cd_vr53", function () {'
+    + ' var v = cmk({codedWidth: 9, codedHeight: 7,'
+    + ' visibleRect: R(0, 0, 5, 3)}); var r = D(v); v.close(); return r; });'
+    + ' t("Vc", "cd_vr_frac", function () {'
+    + ' var v = cmk({codedWidth: 9, codedHeight: 7,'
+    + ' visibleRect: R(0, 0, 5.9, 3.9)}); var r = D(v); v.close(); return r; });'
+    + ' t("Vc", "cd_rgba9x7", function () {'
+    + ' var v = cmk({format: "RGBA", codedWidth: 9, codedHeight: 7});'
+    + ' var r = D(v); v.close(); return r; });'
+    + ' t("Vc", "cd_deriv", function () {'
+    + ' var s = cmk({codedWidth: 9, codedHeight: 7}); var v = new V(s, {});'
+    + ' var r = D(v); v.close(); s.close(); return r; });'
+    + ' t("Vc", "cd_clone", function () {'
+    + ' var s = cmk({codedWidth: 9, codedHeight: 7}); var v = s.clone();'
+    + ' var r = D(v); v.close(); s.close(); return r; });'
+    + ' t("Vc", "id_clone_cr", function () {'
+    + ' var s = cmk({codedWidth: 9, codedHeight: 7}); var c = s.clone();'
+    + ' var r = (c.codedRect === s.codedRect) ? "same" : "diff";'
+    + ' c.close(); s.close(); return r; });'
+    + ' t("Vc", "id_clone_vr", function () {'
+    + ' var s = cmk({codedWidth: 9, codedHeight: 7}); var c = s.clone();'
+    + ' var r = (c.visibleRect === s.visibleRect) ? "same" : "diff";'
+    + ' c.close(); s.close(); return r; });'
+    + ' t("Vc", "id_deriv_cr", function () {'
+    + ' var s = cmk({codedWidth: 9, codedHeight: 7}); var v = new V(s, {});'
+    + ' var r = (v.codedRect === s.codedRect) ? "same" : "diff";'
+    + ' v.close(); s.close(); return r; });'
+    + ' t("Vc", "db_w95", function () {'
+    + ' var s = cmk({codedWidth: 9, codedHeight: 7});'
+    + ' var v = new V(s, {visibleRect: R(0, 0, 9.5, 7)});'
+    + ' var r = D(v); v.close(); s.close(); return r; });'
+    + ' t("Vc", "db_cv_w95", function () {'
+    + ' var c = new OffscreenCanvas(9, 7);'
+    + ' c.getContext("2d").fillRect(0, 0, 9, 7);'
+    + ' var v = new V(c, {timestamp: 0, visibleRect: R(0, 0, 9.5, 7)});'
+    + ' var r = D(v); v.close(); return r; });'
+    + ' var A = function (rect) {'
+    + ' var v = cmk({codedWidth: 9, codedHeight: 7});'
+    + ' var r = v.allocationSize({planeIndex: 0, rect: rect});'
+    + ' v.close(); return r; };'
+    + ' t("Vc", "as_w10", function () { return A(R(0, 0, 10, 7)); });'
+    + ' t("Vc", "as_x1w8", function () { return A(R(1, 0, 8, 7)); });'
+    + ' t("Vc", "as_w0", function () { return A(R(0, 0, 0, 7)); });'
+    + ' t("Vc", "as_xneg", function () { return A(R(-1, 0, 9, 7)); });'
+    + ' t("Vc", "as_wnan", function () { return A(R(0, 0, NaN, 7)); });'
+    + ' t("Vc", "as_null", function () {'
+    + ' var v = cmk({codedWidth: 9, codedHeight: 7});'
+    + ' var r = v.allocationSize({planeIndex: 0, rect: null});'
+    + ' v.close(); return r; });'
+    + ' t("Vc", "as_def", function () {'
+    + ' var v = cmk({codedWidth: 9, codedHeight: 7});'
+    + ' var r = v.allocationSize({planeIndex: 0}); v.close(); return r; });'
+    + ' t("Vc", "as_closed", function () {'
+    + ' var v = cmk({codedWidth: 9, codedHeight: 7}); v.close();'
+    + ' return v.allocationSize({planeIndex: 0}); });'
     + ' }'
     + ' out.Vn = {};'
     + ' if (typeof V !== "function") { out.Vn = "absent"; }'
@@ -7703,6 +7919,30 @@ async def main() -> int:
                 "rectZero": "TypeError|overrideRect is not valid",
                 "rectZeroH": "TypeError|overrideRect is not valid",
             },
+            # 第八十七轮（F-229）：buffer 形 coded 尺寸 = trunc(visibleRect)、
+            # 无偶对齐；rect 实例 identity；派生形上界；allocationSize 的 rect
+            # 校验与关闭态文案。19 行逐字来自 WebKit 26.5 实测（js_gate_cd.js）。
+            "Vc": {
+                "cd_c9x7": "ok:9x7 cr=9x7 vr=9x7",
+                "cd_vr53": "ok:5x3 cr=5x3 vr=5x3",
+                "cd_vr_frac": "ok:5x3 cr=5x3 vr=5x3",
+                "cd_rgba9x7": "ok:9x7 cr=9x7 vr=9x7",
+                "cd_deriv": "ok:9x7 cr=9x7 vr=9x7",
+                "cd_clone": "ok:9x7 cr=9x7 vr=9x7",
+                "id_clone_cr": "ok:same",
+                "id_clone_vr": "ok:same",
+                "id_deriv_cr": "ok:diff",
+                "db_w95": "TypeError|VideoFrameInit is not valid",
+                "db_cv_w95": "TypeError|VideoFrameInit is not valid",
+                "as_w10": "TypeError|overrideRect is not valid",
+                "as_x1w8": "TypeError|offset alignment is invalid",
+                "as_w0": "TypeError|overrideRect is not valid",
+                "as_xneg": "TypeError|overrideRect is not valid",
+                "as_wnan": "TypeError|overrideRect is not valid",
+                "as_null": "TypeError|overrideRect is not valid",
+                "as_def": "ok:103",
+                "as_closed": "InvalidStateError|VideoFrame is detached",
+            },
             "Vi": {
                 "alphaBad": "TypeError|Type error",
                 "dhOnly": "TypeError|VideoFrameInit is not valid",
@@ -8108,9 +8348,15 @@ async def main() -> int:
                 isinstance((state.get("addMembers") or {}).get("wcVal"), dict)
                 and (state.get("addMembers") or {})["wcVal"].get("Vn")
                 == _WC_VAL_ROWS["Vn"]),
-            "Worker：图像形 VideoFrame 数值成员 == WebKit（F-208）": (
+            # 第八十七轮（F-229）：buffer 形 coded 尺寸、rect identity、派生形
+            # 上界、allocationSize 的 rect 校验。Vc 组随 Vb/Vi 一起过。
+            "页面：VideoFrame coded 尺寸与 rect 面 == WebKit（F-229）": (
+                isinstance((state.get("addMembers") or {}).get("wcVal"), dict)
+                and (state.get("addMembers") or {})["wcVal"].get("Vc")
+                == _WC_VAL_ROWS["Vc"]),
+            "Worker：VideoFrame coded 尺寸与 rect 面 == WebKit（F-229）": (
                 isinstance(wk_main.get("wkVal"), dict)
-                and wk_main["wkVal"].get("Vn") == _WC_VAL_ROWS["Vn"]),
+                and wk_main["wkVal"].get("Vc") == _WC_VAL_ROWS["Vc"]),
             # 第八十二轮：`AudioDataCopyToOptions`（allocationSize 可省 +
             # 四类异常措辞 + arity）。At 组同样随 Vb/Vi 一起过，见 _WC_VAL_ROWS。
             # AudioData 在 iOS 26 之前整个接口不存在，低版本档必须读到 absent

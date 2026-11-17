@@ -3550,6 +3550,24 @@ var __wcVfImgInit = function (d) {
 // 实例后由 construct 取回来。不能往返回数组里塞第三项：Reflect.construct 只读
 // 前两项，但多出来的位置会让 expandos 看起来像参数。
 var __WC_VF_PEND = new WeakMap();
+// F-229：WebKit 的 buffer 形 coded 尺寸。`WebCodecsVideoFrame.cpp` 的
+// buffer 分支把 `m_data.codedWidth` 设成 `internalFrame->presentationSize()`
+// ——也就是 `parseVisibleRect` 之后的**截断值**，不做偶对齐。Blink 对
+// 4:2:0/4:2:2 系（I420/NV12/I420A/I422）按偶数向上取整，于是 9x7 读回 10x8。
+// 两边的字节门是同一个数（都按 visibleRect 算），所以这里只改回读。
+// 键是交给 Blink 的那份纯字典，值是 `[codedWidth, codedHeight]`。
+var __WC_VF_CW = new WeakMap();
+// WebKit 的 `codedRect` 就是 `codedWidth/Height` 那份矩形（x=y=0），且是
+// **按实例缓存**的同一个对象：同一实例读两次 `same`，clone 之后与源 `same`
+// （`clone()` 连 `m_codedRect` 指针一起复制），派生形则是新对象（`diff`）。
+// Blink 的 codedRect 由它自己的对齐尺寸建，与 codedWidth 不同步。
+// 所以矩形挂在 `__WC_VF_CW` 那份数组的第三格：clone 共享**同一个数组**
+// （天然共享矩形），派生形复制数组（矩形各自新造）。用数组而不是 WeakMap
+// 另存，是因为 clone 可能发生在首次读 `codedRect` 之前。
+var __WC_VF_CR = 2;   // __WC_VF_CW 记录里矩形所在的槽位
+// `visibleRect` 同样是按实例缓存的对象，clone 之后与源 `same`（`clone()` 连
+// `m_visibleRect` 指针一起复制），派生形是新对象。槽位 3 存它。
+var __WC_VF_VR = 3;
 // 交给 Blink 的那份数值。WebKit 这两个成员是普通的 ToUint64 / ToInt64（模
 // 2^64 回绕、Infinity→0），Blink 却按「安全整数」校——超过 2^53-1 一律
 // `Value is outside the ... value range`。我们的 getter 本来就接管了这两个
@@ -3617,7 +3635,32 @@ var __wcVfSnap = function (args) {
         if (k === 'visibleRect') { out[k] = __wcVfRectIn(out[k]); }
     }
     __wcVfFill(out);
+    __wcVfCoded(out);
     return [args[0], out];
+};
+// F-229：把 WebKit 会给的 coded 尺寸记在这份纯字典上。WebKit 的 buffer 形
+// 尺寸 = `trunc(parsedRect)`，parsedRect 就是 visibleRect（缺省则整个 coded
+// 矩形）。`visibleRect` 带小数时按 `parseVisibleRect` 的 ToInt 语义截断，
+// 与 `vr_xy_frac` 那类实测一致。尺寸非正（0 或 NaN）或格式不认识时不记，
+// 让 Blink 自己的值留着——那种输入本来就会在更前面被拒，不必猜。
+var __wcVfCoded = function (o) {
+    var r = o.visibleRect, w, h;
+    if (r !== null && typeof r === 'object') {
+        try { w = Math.trunc(Number(r.width)); h = Math.trunc(Number(r.height)); }
+        catch (e) { return; }
+    } else if (r === undefined || r === null) {
+        try {
+            w = Math.trunc(Number(o.codedWidth));
+            h = Math.trunc(Number(o.codedHeight));
+        } catch (e2) { return; }
+    } else {
+        return;
+    }
+    if (!(w > 0) || !(h > 0)) { return; }
+    // 第 4 格标记来源：buffer 形的 `visibleRect` 要按截断值回读（Blink 只在
+    // codedRect 上对齐，visibleRect 由它自己给，值可能带小数）；图像形/派生形
+    // 的 visibleRect 本来就对，不能盖。
+    try { __WC_VF_CW.set(o, [w, h, 0, 0, 1]); } catch (e3) {}
 };
 // 回读矩形（只在报错路径上）：`visibleRect: null` 在 WebKit 是 DOMRectInit 的
 // 空字典，四个成员全 0，所以落到 overrideRect 那句。
@@ -3677,7 +3720,56 @@ var __wcVfFrac = function (d, buf) {
 // layout → 字节 → 格式 switch。Blink 在这些点上松（高位深/I444/I422 的奇数 y
 // 都收），所以它一旦成功，就得回头按 WebKit 的序补判——判到哪句抛哪句，
 // 抛前把刚造出来的实例关掉，别留一个 WebKit 不会有的对象在页面里。
-var __wcVfPost = function (d) {
+// F-229：派生形的 `visibleRect` 上界。`validateVideoFrameInit` 拿**截断后**的
+// coded 尺寸（`trunc(源 visibleRect)`，见 __wcVfCoded）与**未截断**的矩形边界
+// 比：`visibleRect.x + width > codedWidth` 就拒。Blink 用自己对齐后的尺寸，
+// 8x8 的源给 8.5 宽它照收，WebKit 报 `VideoFrameInit is not valid`。
+// 只在「源是 VideoFrame 实例且我们有记录」时判——canvas 源走同一句，但它没有
+// 截断问题（尺寸来自画布整数），交给原生。
+var __wcVfDerivedRect = function (src, d) {
+    var cw = -1, ch = -1, r, x, y, w, h;
+    try { r = __WC_VF_CW.get(src); } catch (e) { return null; }
+    if (r) { cw = r[0]; ch = r[1]; }
+    if (!d || (typeof d !== 'object' && typeof d !== 'function')) { return null; }
+    var vr;
+    try { vr = d.visibleRect; } catch (e2) { return null; }
+    if (vr === undefined || vr === null) { return null; }
+    if (typeof vr !== 'object' && typeof vr !== 'function') { return null; }
+    try {
+        x = Number(vr.x); y = Number(vr.y);
+        w = Number(vr.width); h = Number(vr.height);
+    } catch (e3) { return null; }
+    if (!isFinite(x) || !isFinite(y) || !isFinite(w) || !isFinite(h)) {
+        return null;
+    }
+    // 没有记录的来源（canvas / ImageBitmap / VideoFrame element）用它的
+    // `videoWidth/videoHeight`——WebKit 对 canvas 源同样按截断尺寸判上界
+    // （9x7 的画布给 9.5 宽也报 VideoFrameInit is not valid）。
+    if (cw < 0) {
+        var vw, vh;
+        try {
+            vw = Number(src.videoWidth);
+            vh = Number(src.videoHeight);
+            // OffscreenCanvas / HTMLCanvasElement 没有 videoWidth（前者也没有
+            // 任何等价的「视频尺寸」成员），WebKit 对它们取画布本身的尺寸。
+            if (!(vw > 0)) { vw = Number(src.width); }
+            if (!(vh > 0)) { vh = Number(src.height); }
+        } catch (e4) { return null; }
+        if (!(vw > 0) || !(vh > 0)) { return null; }
+        cw = Math.trunc(vw); ch = Math.trunc(vh);
+    }
+    if (x + w > cw || y + h > ch) {
+        return new TypeError('VideoFrameInit is not valid');
+    }
+    return null;
+};
+var __wcVfPost = function (d, src) {
+    // 图像形/派生形的字典里没有 `format`（__WC_VF_IMG_ORDER 不收它），格式
+    // 取自来源，所以这条判定必须在格式门之前。
+    if (src && typeof src === 'object' && !__wcIsBufSrc(src)) {
+        var dr = __wcVfDerivedRect(src, d);
+        if (dr) { return dr; }
+    }
     var f = d && d.format;
     if (typeof f !== 'string') { return null; }
     if (__WC_HBD[f]) { return new TypeError('Type error'); }
@@ -4090,6 +4182,15 @@ var __wcVfGetters = function (P) {
         if (__WC_VF_PATCHED.has(P)) { return; }
         __WC_VF_PATCHED.add(P);
     } catch (e0) {}
+    // 包装前先抓住两个原生 getter：wrap 装完之后描述符上就是包装函数了，
+    // 再取一次会取到自己。
+    var nCW = null, nCH = null;
+    try {
+        var dCW = Object.getOwnPropertyDescriptor(P, 'codedWidth');
+        if (dCW && typeof dCW.get === 'function') { nCW = dCW.get; }
+        var dCH = Object.getOwnPropertyDescriptor(P, 'codedHeight');
+        if (dCH && typeof dCH.get === 'function') { nCH = dCH.get; }
+    } catch (e00) {}
     var wrap = function (prop, get) {
         try {
             var d = Object.getOwnPropertyDescriptor(P, prop);
@@ -4118,6 +4219,50 @@ var __wcVfGetters = function (P) {
     wrap('duration', function (o) {
         return __WC_VF_DU.has(o) ? __WC_VF_DU.get(o) : undefined;
     });
+    // F-229：buffer 形的 coded 尺寸按 WebKit 的截断值回读（Blink 对 4:2:0/
+    // 4:2:2 系向上取偶）。关闭态不在这里管——WebKit 的 getter 自己会回 0，
+    // 而 WeakMap 记的是构造时的值，所以要放行 `codedWidth === 0` 的情形。
+    wrap('codedWidth', function (o) {
+        var r;
+        try { r = __WC_VF_CW.get(o); } catch (e) { return undefined; }
+        if (!r || !nCW || !(nCW.call(o) > 0)) { return undefined; }
+        return r[0];
+    });
+    wrap('codedHeight', function (o) {
+        var r;
+        try { r = __WC_VF_CW.get(o); } catch (e) { return undefined; }
+        if (!r || !nCH || !(nCH.call(o) > 0)) { return undefined; }
+        return r[1];
+    });
+    wrap('codedRect', function (o) {
+        var r;
+        try { r = __WC_VF_CW.get(o); } catch (e) { return undefined; }
+        if (!r || !nCW || !(nCW.call(o) > 0)) { return undefined; }
+        if (r[__WC_VF_CR]) { return r[__WC_VF_CR]; }
+        var R = self.DOMRectReadOnly;
+        if (typeof R !== 'function') { return undefined; }
+        try {
+            r[__WC_VF_CR] = new R(0, 0, r[0], r[1]);
+        } catch (e3) { return undefined; }
+        return r[__WC_VF_CR];
+    });
+    // F-229：buffer 形的 `visibleRect` 是 `trunc` 后的尺寸（Blink 的对齐只改
+    // codedRect，不改 visibleRect，所以只有 `visibleRect.width/height` 需要
+    // 在 `visibleRect` 显式给过时按截断值回读——`__WC_VF_CW` 只在 visibleRect
+    // 存在时记 `trunc(rect)`，缺省时记的是 coded，两者数值恰好都等于 WebKit
+    // 的 visibleRect）。identity 语义：同一实例同一个对象、clone 共享。
+    wrap('visibleRect', function (o) {
+        var r;
+        try { r = __WC_VF_CW.get(o); } catch (e) { return undefined; }
+        if (!r || !r[4] || !nCW || !(nCW.call(o) > 0)) { return undefined; }
+        if (r[__WC_VF_VR]) { return r[__WC_VF_VR]; }
+        var R = self.DOMRectReadOnly;
+        if (typeof R !== 'function') { return undefined; }
+        try {
+            r[__WC_VF_VR] = new R(0, 0, r[0], r[1]);
+        } catch (e3) { return undefined; }
+        return r[__WC_VF_VR];
+    });
     try {
         var cd = Object.getOwnPropertyDescriptor(P, 'clone');
         if (cd && typeof cd.value === 'function' && cd.configurable) {
@@ -4132,6 +4277,11 @@ var __wcVfGetters = function (P) {
                         __WC_VF_DU.set(r, __WC_VF_DU.get(this));
                     }
                     if (__WC_VF_TS.has(this)) { __WC_VF_TS.add(r); }
+                    // F-229：clone 复制整份 m_data，coded 尺寸与矩形对象都跟着走
+                    // （共享同一个记录数组，矩形自然共享）。
+                    if (__WC_VF_CW.has(this)) {
+                        __WC_VF_CW.set(r, __WC_VF_CW.get(this));
+                    }
                 } catch (e9) {}
                 return r;
             };
@@ -4145,6 +4295,151 @@ var __wcVfGetters = function (P) {
             });
         }
     } catch (e8) {}
+};
+// F-229：`VideoFrame.allocationSize` / `copyTo` 的 rect 校验。两侧的**接受域**
+// 本来就一致（都是 WebCodecs 的 parseVisibleRect），差的是「报哪一句」：
+//   · WebKit 把「越界 / 零 / 负 / 非有限」四类全塌成 `overrideRect is not valid`；
+//   · Blink 逐字段报（`Invalid rect. width must be nonzero.`、
+//     `Invalid rect. x cannot be negative.`、`Invalid rect. width must be finite.`、
+//     `Invalid rect. x is not sample-aligned in plane 1.`）；
+//   · 对齐那一类 WebKit 有独立的一句 `offset alignment is invalid`；
+//   · 关闭态 WebKit 是 `VideoFrame is detached`（InvalidStateError），Blink 是
+//     `Failed to execute 'allocationSize' on 'VideoFrame': VideoFrame is closed.`。
+// 上界用**截断后**的 coded 尺寸（`parseVideoFrameCopyToOptions` 传的是
+// `frame.codedWidth()`，也就是 WebKit 自己的那份）。矩形转换读的是我们交出去
+// 的字典，所以 x/y/width/height 的 getter 不会被读第二遍。
+var __wcVfRectArgs = function (raw) {
+    if (raw === undefined) { return { rect: undefined }; }
+    if (raw === null || (typeof raw !== 'object' && typeof raw !== 'function')) {
+        return { bad: new TypeError('Type error') };
+    }
+    var out = {}, v;
+    v = raw.rect;
+    if (v !== undefined) {
+        if (v === null) {
+            // 显式 null 是 DOMRectInit 的空字典：四个成员全 0 → overrideRect。
+            out.rect = { x: 0, y: 0, width: 0, height: 0 };
+        } else if (typeof v !== 'object' && typeof v !== 'function') {
+            return { bad: new TypeError('Type error') };
+        } else {
+            var r = {}, k;
+            try {
+                for (k in { x: 1, y: 1, width: 1, height: 1 }) {
+                    r[k] = Number(v[k]);
+                }
+            } catch (e) { return { bad: new TypeError('Type error') }; }
+            out.rect = r;
+        }
+    }
+    return out;
+};
+// 判中返回 WebKit 那一句，否则 null。coded 尺寸取实例自己的（已由
+// __wcVfGetters 盖成 WebKit 的值）。
+var __wcVfCopyPost = function (o, rect, codedW, codedH, fmt) {
+    if (rect === undefined) { return null; }
+    var x = rect.x, y = rect.y, w = rect.width, h = rect.height;
+    if (!isFinite(x) || !isFinite(y) || !isFinite(w) || !isFinite(h)) {
+        return new TypeError('overrideRect is not valid');
+    }
+    if (!(w > 0) || !(h > 0) || x < 0 || y < 0) {
+        return new TypeError('overrideRect is not valid');
+    }
+    if (x + w > codedW || y + h > codedH) {
+        return new TypeError('overrideRect is not valid');
+    }
+    if (!__wcVfAligned(fmt, x, y)) {
+        return new TypeError('offset alignment is invalid');
+    }
+    return null;
+};
+var __wcPatchVfCopy = function () {
+    if (!D || !D.ios) { return; }
+    try {
+        var V = self.VideoFrame;
+        var P = V && V.prototype;
+        if (!P) { return; }
+        var ad = Object.getOwnPropertyDescriptor(P, 'allocationSize');
+        var cd = Object.getOwnPropertyDescriptor(P, 'copyTo');
+        if (!ad || typeof ad.value !== 'function') { return; }
+        var nativeAlloc = ad.value;
+        if (nativeAlloc.__wcVfCopy) { return; }
+        var fmtOf = function (recv) {
+            try { return String(recv.format); } catch (e) { return null; }
+        };
+        var detachErr = function () {
+            return new DOMException('VideoFrame is detached', 'InvalidStateError');
+        };
+        // 关闭态的判据：WebKit 的 codedWidth 在 detach 之后回 0，且不受
+        // __WC_VF_CW 的记录影响（那个 getter 放行 0）。
+        var alive = function (recv) {
+            var n;
+            try { n = recv.codedWidth; } catch (e) { return false; }
+            return typeof n === 'number' && n > 0;
+        };
+        var alloc = function () {
+            if (!alive(this)) { throw detachErr(); }
+            var raw = arguments.length ? arguments[0] : undefined;
+            var opts = __wcVfRectArgs(raw);
+            if (opts.bad) { throw opts.bad; }
+            var g = __wcVfCopyPost(this, opts.rect, this.codedWidth,
+                                   this.codedHeight, fmtOf(this));
+            if (g) { throw g; }
+            var use = opts.rect === undefined ? raw : {};
+            if (opts.rect !== undefined) {
+                use = { rect: opts.rect };
+                if (raw && raw.planeIndex !== undefined) {
+                    use.planeIndex = raw.planeIndex;
+                }
+            }
+            return nativeAlloc.call(this, use);
+        };
+        alloc.__wcVfCopy = 1;
+        try {
+            Object.defineProperty(P, 'allocationSize', {
+                value: __maskNative(alloc, 'allocationSize'),
+                writable: ad.writable,
+                enumerable: ad.enumerable,
+                configurable: ad.configurable,
+            });
+        } catch (e1) {}
+        if (!cd || typeof cd.value !== 'function') { return; }
+        var nativeCopy = cd.value;
+        if (nativeCopy.__wcVfCopy) { return; }
+        var copy = function (dest) {
+            if (!alive(this)) {
+                return Promise.reject(detachErr());
+            }
+            var raw = arguments.length >= 2 ? arguments[1] : undefined;
+            var opts;
+            try { opts = __wcVfRectArgs(raw); } catch (e) { opts = null; }
+            if (!opts || opts.bad) {
+                return Promise.reject(opts && opts.bad ? opts.bad
+                                     : new TypeError('Type error'));
+            }
+            var g = __wcVfCopyPost(this, opts.rect, this.codedWidth,
+                                   this.codedHeight, fmtOf(this));
+            if (g) { return Promise.reject(g); }
+            var use = raw;
+            if (opts.rect !== undefined) {
+                use = { rect: opts.rect };
+                if (raw && raw.planeIndex !== undefined) {
+                    use.planeIndex = raw.planeIndex;
+                }
+            }
+            var args = [dest];
+            if (arguments.length >= 2) { args.push(use); }
+            return nativeCopy.apply(this, args);
+        };
+        copy.__wcVfCopy = 1;
+        try {
+            Object.defineProperty(P, 'copyTo', {
+                value: __maskNative(copy, 'copyTo'),
+                writable: cd.writable,
+                enumerable: cd.enumerable,
+                configurable: cd.configurable,
+            });
+        } catch (e2) {}
+    } catch (e) {}
 };
 var __wcPatchDataCtors = function () {
     if (!D || !D.ios) { return; }
@@ -4197,7 +4492,7 @@ var __wcPatchDataCtors = function () {
                     // 再抛——页面拿不到一个 WebKit 不会给的帧。
                     if (name === 'VideoFrame') {
                         var g = null;
-                        try { g = __wcVfPost(use[1]); } catch (e5) {}
+                        try { g = __wcVfPost(use[1], use[0]); } catch (e5) {}
                         if (g) {
                             try { made.close(); } catch (e6) {}
                             throw g;
@@ -4207,7 +4502,21 @@ var __wcPatchDataCtors = function () {
                         // 回读；buffer 形 WebKit 存的是原值，不由 getter 盖，
                         // 但要给后续派生留下 PT / duration。
                         var pend = __WC_VF_PEND.get(use[1]);
+                        // F-229：buffer 形的 coded 尺寸记录（键是交出去的那份
+                        // 纯字典，见 __wcVfCoded）；派生形从源实例搬过来。
+                        var cwr = __WC_VF_CW.get(use[1]);
+                        if (!cwr && !__wcIsBufSrc(use[0])) {
+                            try {
+                                cwr = __WC_VF_CW.get(use[0]);
+                                // 派生形与源共享尺寸值，但 codedRect / visibleRect
+                                // 是新对象（WebKit 的派生路径新建矩形），所以复制
+                                // 数组而不是共享——矩形槽位不带过去，且派生形的
+                                // visibleRect 由内核自己给，不按 buffer 形回读。
+                                if (cwr) { cwr = [cwr[0], cwr[1], 0, 0, 0]; }
+                            } catch (e8) {}
+                        }
                         try {
+                            if (cwr) { __WC_VF_CW.set(made, cwr); }
                             if (pend) {
                                 __WC_VF_PT.set(made, pend.pt);
                                 __WC_VF_DU.set(made, pend.du);
@@ -18184,6 +18493,7 @@ __SVG_SRC__
                 // WebKit 口径，校验完仍交回原生执行。
                 try { __wcPatchMembers(); } catch (e) {}
                 try { __wcPatchDataCtors(); } catch (e) {}
+                try { __wcPatchVfCopy(); } catch (e) {}
                 try { __wcPatchAudioCopy(); } catch (e) {}
                 // ---- mediaCapabilities 原型方法（F-135）----
                 // 构造器/实例/属性面保持原生（SameObject 与 Illegal constructor
@@ -25722,6 +26032,7 @@ __MC_SRC__
             // 的是 undefined，真正的接管在 _WORKER_LATE_TEMPLATE。
             try { __wcPatchMembers(); } catch (e) {}
             try { __wcPatchDataCtors(); } catch (e) {}
+            try { __wcPatchVfCopy(); } catch (e) {}
             try { __wcPatchAudioCopy(); } catch (e) {}
             // mediaCapabilities 原型方法（F-135）：MediaCapabilities 在
             // `Exposed=(Window,DedicatedWorker)` 里，WorkerNavigator 也有该属性。
@@ -26725,6 +27036,7 @@ __WT_SRC__
     // 断点窗口里才刚被内核装上全局，主补丁那一层看不到它们。
     try { __wcPatchMembers(); } catch (e) {}
     try { __wcPatchDataCtors(); } catch (e) {}
+    try { __wcPatchVfCopy(); } catch (e) {}
     try { __wcPatchAudioCopy(); } catch (e) {}
     // ---- 构造器文案的本层接管（F-133 延伸）----
     // WebCodecs 四个与 NavigationPreloadManager 是内核在「Worker 首脚本开始」
