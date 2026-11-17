@@ -3781,6 +3781,30 @@ var __wcVfPost = function (d, src) {
         return new DOMException('VideoPixelFormat is not supported',
                                 'NotSupportedError');
     }
+    // F-211：`I422A` 在创建路径的格式 switch 里也没有实现（枚举收得下），
+    // 但 WebKit 报的是裸 `Type error` 而不是上面那句 NotSupportedError。
+    if (f === 'I422A') { return new TypeError('Type error'); }
+    // F-211：NV12 的色度平面在 WebKit 是按 2×2 块建的，宽高任一为奇数就
+    // 造不出内部资源——报 `Unable to create internal resource from data`，
+    // 不是 `Data is too small`。Blink 自己取偶后照造。
+    if (f === 'NV12') {
+        var nr = __wcVfRect(d), ncw, nch;
+        // 判据是**截断后的可见区**（有 visibleRect 用它，否则用 coded），
+        // 不是 codedWidth——8x8 的 coded 配 3x5 的 visibleRect 照样拒。
+        // displayWidth/Height 不参与（实测 3x5 的 display 配上 8x8 可见区
+        // 构造成功）。
+        if (nr) { ncw = nr.w; nch = nr.h; }
+        else {
+            try {
+                ncw = Math.floor(Number(d.codedWidth));
+                nch = Math.floor(Number(d.codedHeight));
+            } catch (e) { ncw = -1; nch = -1; }
+        }
+        if (ncw > 0 && nch > 0 && ((ncw % 2) || (nch % 2))) {
+            return new TypeError(
+                'Unable to create internal resource from data');
+        }
+    }
     return null;
 };
 var __wcByteLen = function (x) {
@@ -3873,6 +3897,10 @@ var __wcDataValid = function (name, msg, args) {
             return new DOMException('VideoPixelFormat is not supported',
                                     'NotSupportedError');
         }
+        // F-211：I422A 的格式门也在字节门之**前**（WebKit 的字节门按 4:2:0
+        // 平面表算，而 I422A 不在那张表里，于是直接落到 switch 的 default），
+        // 所以字节多寡都不改变报哪句。实测 8 字节到 1MB 一律 `Type error`。
+        if (fmt === 'I422A') { return new TypeError('Type error'); }
         // 数字要回读**交出去的那份参数**，不再碰页面原始的 getter 第二次；
         // 读不出来就交回原生，宁可留一行差异也不造一个 WebKit 不会报的数。
         if (need > 0 && got >= 0) {

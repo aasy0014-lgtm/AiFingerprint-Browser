@@ -2956,6 +2956,67 @@ STATE_JS = """async () => {
                     t('Ve', 'tag', () => Object.prototype
                         .toString.call(new CS()));
                 }
+                // F-211：NV12 的奇数可见尺寸在 WebKit 造不出内部资源
+                // （宽度或高度为奇数即拒，判据是截断后的 visibleRect），
+                // 以及 I422A 在创建路径里没有实现（裸 Type error，且格式门
+                // 早于字节门）。13 行。
+                out.Vf = {};
+                if (typeof V !== 'function') {
+                    out.Vf = 'absent';
+                } else {
+                    const mk = (o) => new V(new Uint8Array(1 << 20),
+                        Object.assign({format: 'I420', codedWidth: 8,
+                            codedHeight: 8, timestamp: 0}, o));
+                    t('Vf', 'i422a', () => { const v = mk({format: 'I422A'});
+                        v.close(); return 'ok'; });
+                    t('Vf', 'i422a_8B', () => {
+                        const v = new V(new Uint8Array(8), {format: 'I422A',
+                            codedWidth: 8, codedHeight: 8, timestamp: 0});
+                        v.close(); return 'ok'; });
+                    t('Vf', 'nv12_8x8', () => { const v = mk({format: 'NV12'});
+                        const r = v.codedWidth + 'x' + v.codedHeight;
+                        v.close(); return r; });
+                    t('Vf', 'nv12_9x7', () => { const v = mk({format: 'NV12',
+                        codedWidth: 9, codedHeight: 7});
+                        v.close(); return 'ok'; });
+                    t('Vf', 'nv12_8x9', () => { const v = mk({format: 'NV12',
+                        codedWidth: 8, codedHeight: 9});
+                        v.close(); return 'ok'; });
+                    t('Vf', 'nv12_9x8', () => { const v = mk({format: 'NV12',
+                        codedWidth: 9, codedHeight: 8});
+                        v.close(); return 'ok'; });
+                    t('Vf', 'nv12_2x3', () => { const v = mk({format: 'NV12',
+                        codedWidth: 2, codedHeight: 3});
+                        v.close(); return 'ok'; });
+                    t('Vf', 'nv12_3x5_novr', () => {
+                        const v = mk({format: 'NV12', codedWidth: 3,
+                            codedHeight: 5}); v.close(); return 'ok'; });
+                    t('Vf', 'nv12_vr_3x5', () => {
+                        const v = mk({format: 'NV12', visibleRect: {x: 0,
+                            y: 0, width: 3, height: 5}});
+                        v.close(); return 'ok'; });
+                    t('Vf', 'nv12_vr_4x4', () => {
+                        const v = mk({format: 'NV12', visibleRect: {x: 0,
+                            y: 0, width: 4, height: 4}});
+                        const r = v.codedWidth + 'x' + v.codedHeight
+                            + ' vis=' + v.visibleRect.width + 'x'
+                            + v.visibleRect.height;
+                        v.close(); return r; });
+                    t('Vf', 'nv12_vr_frac', () => {
+                        const v = mk({format: 'NV12', visibleRect: {x: 0,
+                            y: 0, width: 3.9, height: 5.9}});
+                        v.close(); return 'ok'; });
+                    t('Vf', 'nv12_disp_3x5', () => {
+                        const v = mk({format: 'NV12', displayWidth: 3,
+                            displayHeight: 5});
+                        const r = v.codedWidth + 'x' + v.codedHeight
+                            + ' vis=' + v.visibleRect.width + 'x'
+                            + v.visibleRect.height;
+                        v.close(); return r; });
+                    t('Vf', 'nv12_c0', () => { const v = mk({format: 'NV12',
+                        codedWidth: 0, codedHeight: 8});
+                        v.close(); return 'ok'; });
+                }
                 // F-208：图像形 VideoFrameInit 的两个数值成员。WebKit 不带
                 // [EnforceRange]（'x'/Infinity→0、-1 回绕、1e20 模 2^64），Blink
                 // 按安全整数校；且 WebKit 存进去的 timestamp 是 MediaTime 往返
@@ -4502,6 +4563,49 @@ try {
     + ' t("Ve", "tag", function () { return Object.prototype'
     + ' .toString.call(new CS()); });'
     + ' }'
+    + ' out.Vf = {};'
+    + ' if (typeof V !== "function") { out.Vf = "absent"; }'
+    + ' else {'
+    + ' var mkv = function (o) { var d = {format: "I420", codedWidth: 8,'
+    + ' codedHeight: 8, timestamp: 0};'
+    + ' for (var k in o) { d[k] = o[k]; }'
+    + ' return new V(new Uint8Array(1 << 20), d); };'
+    + ' t("Vf", "i422a", function () { var v = mkv({format: "I422A"});'
+    + ' v.close(); return "ok"; });'
+    + ' t("Vf", "i422a_8B", function () {'
+    + ' var v = new V(new Uint8Array(8), {format: "I422A", codedWidth: 8,'
+    + ' codedHeight: 8, timestamp: 0}); v.close(); return "ok"; });'
+    + ' t("Vf", "nv12_8x8", function () { var v = mkv({format: "NV12"});'
+    + ' var r = v.codedWidth + "x" + v.codedHeight; v.close(); return r; });'
+    + ' t("Vf", "nv12_9x7", function () { var v = mkv({format: "NV12",'
+    + ' codedWidth: 9, codedHeight: 7}); v.close(); return "ok"; });'
+    + ' t("Vf", "nv12_8x9", function () { var v = mkv({format: "NV12",'
+    + ' codedWidth: 8, codedHeight: 9}); v.close(); return "ok"; });'
+    + ' t("Vf", "nv12_9x8", function () { var v = mkv({format: "NV12",'
+    + ' codedWidth: 9, codedHeight: 8}); v.close(); return "ok"; });'
+    + ' t("Vf", "nv12_2x3", function () { var v = mkv({format: "NV12",'
+    + ' codedWidth: 2, codedHeight: 3}); v.close(); return "ok"; });'
+    + ' t("Vf", "nv12_3x5_novr", function () { var v = mkv({format: "NV12",'
+    + ' codedWidth: 3, codedHeight: 5}); v.close(); return "ok"; });'
+    + ' t("Vf", "nv12_vr_3x5", function () { var v = mkv({format: "NV12",'
+    + ' visibleRect: {x: 0, y: 0, width: 3, height: 5}});'
+    + ' v.close(); return "ok"; });'
+    + ' t("Vf", "nv12_vr_4x4", function () { var v = mkv({format: "NV12",'
+    + ' visibleRect: {x: 0, y: 0, width: 4, height: 4}});'
+    + ' var r = v.codedWidth + "x" + v.codedHeight + " vis="'
+    + ' + v.visibleRect.width + "x" + v.visibleRect.height;'
+    + ' v.close(); return r; });'
+    + ' t("Vf", "nv12_vr_frac", function () { var v = mkv({format: "NV12",'
+    + ' visibleRect: {x: 0, y: 0, width: 3.9, height: 5.9}});'
+    + ' v.close(); return "ok"; });'
+    + ' t("Vf", "nv12_disp_3x5", function () { var v = mkv({format: "NV12",'
+    + ' displayWidth: 3, displayHeight: 5});'
+    + ' var r = v.codedWidth + "x" + v.codedHeight + " vis="'
+    + ' + v.visibleRect.width + "x" + v.visibleRect.height;'
+    + ' v.close(); return r; });'
+    + ' t("Vf", "nv12_c0", function () { var v = mkv({format: "NV12",'
+    + ' codedWidth: 0, codedHeight: 8}); v.close(); return "ok"; });'
+    + ' }'
     + ' out.Vn = {};'
     + ' if (typeof V !== "function") { out.Vn = "absent"; }'
     + ' else {'
@@ -5373,6 +5477,49 @@ try {
     + ' CS.prototype).join(","); });'
     + ' t("Ve", "tag", function () { return Object.prototype'
     + ' .toString.call(new CS()); });'
+    + ' }'
+    + ' out.Vf = {};'
+    + ' if (typeof V !== "function") { out.Vf = "absent"; }'
+    + ' else {'
+    + ' var mkv = function (o) { var d = {format: "I420", codedWidth: 8,'
+    + ' codedHeight: 8, timestamp: 0};'
+    + ' for (var k in o) { d[k] = o[k]; }'
+    + ' return new V(new Uint8Array(1 << 20), d); };'
+    + ' t("Vf", "i422a", function () { var v = mkv({format: "I422A"});'
+    + ' v.close(); return "ok"; });'
+    + ' t("Vf", "i422a_8B", function () {'
+    + ' var v = new V(new Uint8Array(8), {format: "I422A", codedWidth: 8,'
+    + ' codedHeight: 8, timestamp: 0}); v.close(); return "ok"; });'
+    + ' t("Vf", "nv12_8x8", function () { var v = mkv({format: "NV12"});'
+    + ' var r = v.codedWidth + "x" + v.codedHeight; v.close(); return r; });'
+    + ' t("Vf", "nv12_9x7", function () { var v = mkv({format: "NV12",'
+    + ' codedWidth: 9, codedHeight: 7}); v.close(); return "ok"; });'
+    + ' t("Vf", "nv12_8x9", function () { var v = mkv({format: "NV12",'
+    + ' codedWidth: 8, codedHeight: 9}); v.close(); return "ok"; });'
+    + ' t("Vf", "nv12_9x8", function () { var v = mkv({format: "NV12",'
+    + ' codedWidth: 9, codedHeight: 8}); v.close(); return "ok"; });'
+    + ' t("Vf", "nv12_2x3", function () { var v = mkv({format: "NV12",'
+    + ' codedWidth: 2, codedHeight: 3}); v.close(); return "ok"; });'
+    + ' t("Vf", "nv12_3x5_novr", function () { var v = mkv({format: "NV12",'
+    + ' codedWidth: 3, codedHeight: 5}); v.close(); return "ok"; });'
+    + ' t("Vf", "nv12_vr_3x5", function () { var v = mkv({format: "NV12",'
+    + ' visibleRect: {x: 0, y: 0, width: 3, height: 5}});'
+    + ' v.close(); return "ok"; });'
+    + ' t("Vf", "nv12_vr_4x4", function () { var v = mkv({format: "NV12",'
+    + ' visibleRect: {x: 0, y: 0, width: 4, height: 4}});'
+    + ' var r = v.codedWidth + "x" + v.codedHeight + " vis="'
+    + ' + v.visibleRect.width + "x" + v.visibleRect.height;'
+    + ' v.close(); return r; });'
+    + ' t("Vf", "nv12_vr_frac", function () { var v = mkv({format: "NV12",'
+    + ' visibleRect: {x: 0, y: 0, width: 3.9, height: 5.9}});'
+    + ' v.close(); return "ok"; });'
+    + ' t("Vf", "nv12_disp_3x5", function () { var v = mkv({format: "NV12",'
+    + ' displayWidth: 3, displayHeight: 5});'
+    + ' var r = v.codedWidth + "x" + v.codedHeight + " vis="'
+    + ' + v.visibleRect.width + "x" + v.visibleRect.height;'
+    + ' v.close(); return r; });'
+    + ' t("Vf", "nv12_c0", function () { var v = mkv({format: "NV12",'
+    + ' codedWidth: 0, codedHeight: 8}); v.close(); return "ok"; });'
     + ' }'
     + ' out.Vn = {};'
     + ' if (typeof V !== "function") { out.Vn = "absent"; }'
@@ -8325,6 +8472,31 @@ async def main() -> int:
                             "fullRange,toJSON",
                 "tag": "ok:[object VideoColorSpace]",
             },
+            # 第九十轮（F-211）：NV12 的奇数可见尺寸造不出内部资源，以及
+            # I422A 在创建路径里没有实现（裸 `Type error`，格式门早于字节门）。
+            # 13 行逐字来自 WebKit 26.5 实测（js_gate_nv.js）。
+            "Vf": {
+                "i422a": "TypeError|Type error",
+                "i422a_8B": "TypeError|Type error",
+                "nv12_8x8": "ok:8x8",
+                "nv12_9x7": "TypeError|Unable to create internal resource"
+                            " from data",
+                "nv12_8x9": "TypeError|Unable to create internal resource"
+                            " from data",
+                "nv12_9x8": "TypeError|Unable to create internal resource"
+                            " from data",
+                "nv12_2x3": "TypeError|Unable to create internal resource"
+                            " from data",
+                "nv12_3x5_novr": "TypeError|Unable to create internal"
+                                 " resource from data",
+                "nv12_vr_3x5": "TypeError|Unable to create internal"
+                               " resource from data",
+                "nv12_vr_4x4": "ok:4x4 vis=4x4",
+                "nv12_vr_frac": "TypeError|Unable to create internal"
+                                " resource from data",
+                "nv12_disp_3x5": "ok:8x8 vis=8x8",
+                "nv12_c0": "TypeError|buffer init is not valid",
+            },
             "Vi": {
                 "alphaBad": "TypeError|Type error",
                 "dhOnly": "TypeError|VideoFrameInit is not valid",
@@ -8765,6 +8937,14 @@ async def main() -> int:
             "Worker：VideoColorSpace 枚举接受域与文案 == WebKit（F-230）": (
                 isinstance(wk_main.get("wkVal"), dict)
                 and wk_main["wkVal"].get("Ve") == _WC_VAL_ROWS["Ve"]),
+            # 第九十轮（F-211）：NV12 奇数可见尺寸与 I422A 的格式门。
+            "页面：NV12 奇数尺寸与 I422A 格式门 == WebKit（F-211）": (
+                isinstance((state.get("addMembers") or {}).get("wcVal"), dict)
+                and (state.get("addMembers") or {})["wcVal"].get("Vf")
+                == _WC_VAL_ROWS["Vf"]),
+            "Worker：NV12 奇数尺寸与 I422A 格式门 == WebKit（F-211）": (
+                isinstance(wk_main.get("wkVal"), dict)
+                and wk_main["wkVal"].get("Vf") == _WC_VAL_ROWS["Vf"]),
             # 第八十二轮：`AudioDataCopyToOptions`（allocationSize 可省 +
             # 四类异常措辞 + arity）。At 组同样随 Vb/Vi 一起过，见 _WC_VAL_ROWS。
             # AudioData 在 iOS 26 之前整个接口不存在，低版本档必须读到 absent
