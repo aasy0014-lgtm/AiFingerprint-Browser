@@ -3773,6 +3773,14 @@ var __wcDataValid = function (name, msg, args) {
         } catch (e2) { return null; }
         var need = __wcVfNeed(fmt, Math.floor(cw), Math.floor(ch));
         var got = __wcByteLen(args[0]);
+        // F-210：I422/I444 在 WebKit 的字节门里按 YUV420 的平面表算（=need），
+        // 过了才落到格式 switch；Blink 按自己的平面表算，需求更大（8×8 的
+        // I444 要 192、I422 要 128）。所以 got 落在 [need, Blink 需求) 这段
+        // 时，WebKit 的字节门是过的——它报的是格式门，不是字节不够。
+        if ((fmt === 'I422' || fmt === 'I444') && need > 0 && got >= need) {
+            return new DOMException('VideoPixelFormat is not supported',
+                                    'NotSupportedError');
+        }
         // 数字要回读**交出去的那份参数**，不再碰页面原始的 getter 第二次；
         // 读不出来就交回原生，宁可留一行差异也不造一个 WebKit 不会报的数。
         if (need > 0 && got >= 0) {

@@ -2675,6 +2675,32 @@ STATE_JS = """async () => {
                             t('Vb', k + '_short', () => new V(u8n(need - 1), init));
                         }
                     }
+                    // F-210：I422/I444 在 WebKit 的字节门里按 4:2:0 的平面表算
+                    // （= I420 的 need），过了才落到格式 switch 报 NotSupported；
+                    // Blink 按自己的平面表算（8x8 的 I422 要 128、I444 要 192）。
+                    // 所以 [WebKit-need, Blink-need) 这段两边报的是**不同的错**，
+                    // 而不是「一边过一边拒」。下界行验证字节门仍在前，上界行验证
+                    // 格式门确实报 NotSupported。
+                    for (const fmt of ['I422', 'I444']) {
+                        for (const wh of [[8, 8], [16, 9]]) {
+                            const k = fmt + '_' + wh[0] + 'x' + wh[1];
+                            const wk = needOf.I420(wh[0], wh[1]);
+                            // Blink 的平面表：I422 色度两平面各 ceil(w/2)*h，
+                            // I444 三个满平面。
+                            const bl = fmt === 'I422'
+                                ? wh[0] * wh[1]
+                                  + 2 * Math.ceil(wh[0] / 2) * wh[1]
+                                : wh[0] * wh[1] * 3;
+                            const init = {format: fmt, codedWidth: wh[0],
+                                          codedHeight: wh[1], timestamp: 0};
+                            t('Vb', k + '_wkneed_1',
+                              () => new V(u8n(wk - 1), init));
+                            t('Vb', k + '_at_wkneed',
+                              () => new V(u8n(wk), init));
+                            t('Vb', k + '_at_blneed',
+                              () => new V(u8n(bl), init));
+                        }
+                    }
                 }
                 out.Vi = {};
                 if (typeof V !== 'function') {
@@ -4058,6 +4084,19 @@ try {
     + ' t("Vb", k + "_one", function () { new V(u8n(1), init); });'
     + ' t("Vb", k + "_short", function () { new V(u8n(need - 1), init); });'
     + ' })(FMTS[fi], DIMS[di]); } }'
+    + ' var WF = [["I422", 8, 8], ["I422", 16, 9],'
+    + ' ["I444", 8, 8], ["I444", 16, 9]];'
+    + ' for (var wi = 0; wi < WF.length; wi++) { (function (fmt, w, h) {'
+    + ' var wk = needOf.I420(w, h);'
+    + ' var bl = fmt === "I422"'
+    + ' ? w * h + 2 * Math.ceil(w / 2) * h : w * h * 3;'
+    + ' var init = {format: fmt, codedWidth: w, codedHeight: h,'
+    + ' timestamp: 0};'
+    + ' var k = fmt + "_" + w + "x" + h;'
+    + ' t("Vb", k + "_wkneed_1", function () { new V(u8n(wk - 1), init); });'
+    + ' t("Vb", k + "_at_wkneed", function () { new V(u8n(wk), init); });'
+    + ' t("Vb", k + "_at_blneed", function () { new V(u8n(bl), init); });'
+    + ' })(WF[wi][0], WF[wi][1], WF[wi][2]); }'
     + ' }'
     + ' out.Vi = {};'
     + ' if (typeof V !== "function") { out.Vi = "absent"; }'
@@ -4757,6 +4796,19 @@ try {
     + ' t("Vb", k + "_one", function () { new V(u8n(1), init); });'
     + ' t("Vb", k + "_short", function () { new V(u8n(need - 1), init); });'
     + ' })(FMTS[fi], DIMS[di]); } }'
+    + ' var WF = [["I422", 8, 8], ["I422", 16, 9],'
+    + ' ["I444", 8, 8], ["I444", 16, 9]];'
+    + ' for (var wi = 0; wi < WF.length; wi++) { (function (fmt, w, h) {'
+    + ' var wk = needOf.I420(w, h);'
+    + ' var bl = fmt === "I422"'
+    + ' ? w * h + 2 * Math.ceil(w / 2) * h : w * h * 3;'
+    + ' var init = {format: fmt, codedWidth: w, codedHeight: h,'
+    + ' timestamp: 0};'
+    + ' var k = fmt + "_" + w + "x" + h;'
+    + ' t("Vb", k + "_wkneed_1", function () { new V(u8n(wk - 1), init); });'
+    + ' t("Vb", k + "_at_wkneed", function () { new V(u8n(wk), init); });'
+    + ' t("Vb", k + "_at_blneed", function () { new V(u8n(bl), init); });'
+    + ' })(WF[wi][0], WF[wi][1], WF[wi][2]); }'
     + ' }'
     + ' out.Vi = {};'
     + ' if (typeof V !== "function") { out.Vi = "absent"; }'
@@ -7608,6 +7660,30 @@ async def main() -> int:
                 "RGBX_16x9_short": "TypeError|Data is too small 575 / 576",
                 "RGBX_8x8_one": "TypeError|Data is too small 1 / 256",
                 "RGBX_8x8_short": "TypeError|Data is too small 255 / 256",
+                # F-210：I422/I444 的字节门在 WebKit 里按 4:2:0 的平面表算，
+                # 过了门才落到格式 switch 报 NotSupported。Blink 按自己的平面
+                # 表算，需求更大。三行把这条缝的上下界都钉住：`_wkneed_1` 仍是
+                # 字节门（差一字节），`_at_wkneed` / `_at_blneed` 都是格式门。
+                "I422_8x8_wkneed_1": "TypeError|Data is too small 95 / 96",
+                "I422_8x8_at_wkneed":
+                    "NotSupportedError|VideoPixelFormat is not supported",
+                "I422_8x8_at_blneed":
+                    "NotSupportedError|VideoPixelFormat is not supported",
+                "I422_16x9_wkneed_1": "TypeError|Data is too small 223 / 224",
+                "I422_16x9_at_wkneed":
+                    "NotSupportedError|VideoPixelFormat is not supported",
+                "I422_16x9_at_blneed":
+                    "NotSupportedError|VideoPixelFormat is not supported",
+                "I444_8x8_wkneed_1": "TypeError|Data is too small 95 / 96",
+                "I444_8x8_at_wkneed":
+                    "NotSupportedError|VideoPixelFormat is not supported",
+                "I444_8x8_at_blneed":
+                    "NotSupportedError|VideoPixelFormat is not supported",
+                "I444_16x9_wkneed_1": "TypeError|Data is too small 223 / 224",
+                "I444_16x9_at_wkneed":
+                    "NotSupportedError|VideoPixelFormat is not supported",
+                "I444_16x9_at_blneed":
+                    "NotSupportedError|VideoPixelFormat is not supported",
                 "ch0": "TypeError|buffer init is not valid",
                 "csBogus": "TypeError|Type error",
                 "csBt709": "ok:bt709",
@@ -8037,13 +8113,16 @@ async def main() -> int:
                 and wk_main["wkVal"].get("Vn") == _WC_VAL_ROWS["Vn"]),
             # 第八十二轮：`AudioDataCopyToOptions`（allocationSize 可省 +
             # 四类异常措辞 + arity）。At 组同样随 Vb/Vi 一起过，见 _WC_VAL_ROWS。
+            # AudioData 在 iOS 26 之前整个接口不存在，低版本档必须读到 absent
+            # ——与 _wc_val_rows_ok 的版本门同口径。
             "页面：AudioDataCopyToOptions == WebKit（F-207）": (
                 isinstance((state.get("addMembers") or {}).get("wcVal"), dict)
                 and (state.get("addMembers") or {})["wcVal"].get("At")
-                == _WC_VAL_ROWS["At"]),
+                == (_WC_VAL_ROWS["At"] if _ios_at_least(26) else "absent")),
             "Worker：AudioDataCopyToOptions == WebKit（F-207）": (
                 isinstance(wk_main.get("wkVal"), dict)
-                and wk_main["wkVal"].get("At") == _WC_VAL_ROWS["At"]),
+                and wk_main["wkVal"].get("At")
+                == (_WC_VAL_ROWS["At"] if _ios_at_least(26) else "absent")),
             # 成员表里 `name:arity` 是「方法的 length」，不是成员名。页面补建
             # 过去没解析这段后缀，把 configure:1 / decode:1 / encode:1 /
             # setHeaderValue:1 当成字面键装上了原型——WebKit 44 个原型普查 0
