@@ -4519,6 +4519,197 @@ var __wcPatchVfColor = function () {
         } catch (e2) {}
     } catch (e) {}
 };
+// F-230：`VideoColorSpace` 的三处差。
+//   · 枚举接受域：WebKit 用的是自己的 `VideoColorPrimaries` / `VideoTransfer-
+//     Characteristics` / `VideoMatrixCoefficients` IDL（见 WebKit
+//     `Source/WebCore/Modules/webcodecs/*.idl`），名字与规范/Blink 不同
+//     （`smpteSt4281` vs `smpte428`、`gamma22curve` vs `bt470m`、`yCgCo` vs
+//     `ycgco`、还有 `unspecified`），交集之外 WebKit 多收 24 个值。Blink 收得
+//     更窄，所以「WebKit 收、Blink 拒」的必须在构造前代造（枚举名换成 Blink
+//     认的等价项），真值挂实例、由 getter 回读。
+//   · 构造器文案：WebKit 一律裸 `Type error`（含非对象参数、非法枚举名、
+//     Symbol/BigInt），无 new 是 `Constructor requires 'new' operator`。
+//   · `toJSON()` 的键序：WebKit 按 IDL 声明序 primaries→transfer→matrix→
+//     fullRange，Blink 按字典序。原型成员序两侧本来就一致，只有返回对象要重排。
+//   · getter 的接收者文案：WebKit `The VideoColorSpace.<m> getter can only be
+//     used on instances of VideoColorSpace`，Blink `Illegal invocation`。
+var __WC_VCS = { p: new WeakMap(), t: new WeakMap(), m: new WeakMap() };
+var __WC_VCS_ORDER = ['primaries', 'transfer', 'matrix', 'fullRange'];
+// 字典成员的读取序：WebKit 实测是字典序（fullRange→matrix→primaries→
+// transfer），不是 IDL 序。派生自 WebIDL 的字典转换按成员名排序。
+var __WC_VCS_READ = ['fullRange', 'matrix', 'primaries', 'transfer'];
+// WebKit 的枚举名 → Blink 认的等价名（同名的不列）。没列且 Blink 不认的，
+// 用 Blink 侧的任意合法值占位（回读由 getter 给真值）。
+var __WC_VCS_MAP = {
+    p: {
+        bt470m: 'bt709', smpte240m: 'smpte170m', film: 'bt470bg',
+        smpteSt4281: 'bt709', smpteRp431: 'bt709', smpte432: 'bt2020',
+        jedecP22Phosphors: 'bt709', unspecified: 'bt709',
+    },
+    t: {
+        gamma22curve: 'bt709', gamma28curve: 'bt709', smpte240m: 'smpte170m',
+        log: 'linear', logSqrt: 'linear', iec6196624: 'iec61966-2-1',
+        // Blink 也不收 `bt2020-10`/`bt2020-12`（实测），只能用确定收的值占位。
+        bt1361ExtendedColourGamut: 'bt709', bt2020_10bit: 'bt709',
+        bt2020_12bit: 'bt709', smpteSt4281: 'bt709',
+        unspecified: 'bt709',
+    },
+    m: {
+        smpte240m: 'smpte170m', fcc: 'bt709', yCgCo: 'bt709',
+        'bt2020-cl': 'bt2020-ncl', unspecified: 'bt709',
+    },
+};
+var __WC_VCS_SLOT = { primaries: 'p', transfer: 't', matrix: 'm' };
+// 枚举名是不是 WebKit 认的：拿一张表判。表值来自 WebKit 三个 IDL
+// （Source/WebCore/Modules/webcodecs/Video{ColorPrimaries,Transfer-
+// Characteristics,MatrixCoefficients}.idl）。
+var __wcVcsBad = function (prop, v) {
+    var t = __wcVcsTable(prop);
+    return t === null ? false : t.indexOf(v) < 0;
+};
+var __wcVcsTable = function (v) {
+    if (v === 'primaries') {
+        return ['bt709', 'bt470bg', 'smpte170m', 'bt470m', 'smpte240m',
+            'film', 'bt2020', 'smpteSt4281', 'smpteRp431', 'smpte432',
+            'jedecP22Phosphors', 'unspecified'];
+    }
+    if (v === 'transfer') {
+        return ['bt709', 'smpte170m', 'iec61966-2-1', 'gamma22curve',
+            'gamma28curve', 'smpte240m', 'linear', 'log', 'logSqrt',
+            'iec6196624', 'bt1361ExtendedColourGamut', 'bt2020_10bit',
+            'bt2020_12bit', 'pq', 'smpteSt4281', 'hlg', 'unspecified'];
+    }
+    if (v === 'matrix') {
+        return ['rgb', 'bt709', 'bt470bg', 'smpte170m', 'smpte240m', 'fcc',
+            'yCgCo', 'bt2020-ncl', 'bt2020-cl', 'unspecified'];
+    }
+    return null;
+};
+var __wcPatchColorSpace = function () {
+    if (!D || !D.ios) { return; }
+    try {
+        var C = self.VideoColorSpace;
+        if (typeof C !== 'function' || !C.prototype) { return; }
+        var P = C.prototype;
+        var td = Object.getOwnPropertyDescriptor(P, 'toJSON');
+        if (td && td.value && td.value.__wcVcs) { return; }
+        var nJSON = (td && typeof td.value === 'function') ? td.value : null;
+        // getter 的接收者文案：先抓四个原生 getter，再包一层。
+        __WC_VCS_ORDER.forEach(function (prop) {
+            var d = Object.getOwnPropertyDescriptor(P, prop);
+            if (!d || typeof d.get !== 'function') { return; }
+            var ng = d.get;
+            var g = function () {
+                try { ng.call(this); } catch (e) {
+                    throw new TypeError('The VideoColorSpace.' + prop
+                        + ' getter can only be used on instances of '
+                        + 'VideoColorSpace');
+                }
+                var rec;
+                try { rec = __WC_VCS[__WC_VCS_SLOT[prop]].get(this); }
+                catch (e2) { rec = undefined; }
+                if (rec !== undefined) { return rec; }
+                return ng.call(this);
+            };
+            g.__wcVcs = 1;
+            try {
+                Object.defineProperty(P, prop, {
+                    get: __maskNative(g, 'get ' + prop),
+                    enumerable: d.enumerable,
+                    configurable: d.configurable,
+                });
+            } catch (e3) {}
+        });
+        if (!nJSON) { return; }
+        // toJSON：原生读四个 getter（含上面包装后的），只重排键序。
+        var js = function () {
+            var o;
+            try { o = nJSON.call(this); } catch (e) {
+                throw new TypeError('Can only call VideoColorSpace.toJSON'
+                    + ' on instances of VideoColorSpace');
+            }
+            var r = {};
+            for (var i = 0; i < __WC_VCS_ORDER.length; i++) {
+                var k = __WC_VCS_ORDER[i];
+                r[k] = o[k];
+            }
+            return r;
+        };
+        js.__wcVcs = 1;
+        try {
+            Object.defineProperty(P, 'toJSON', {
+                value: __maskNative(js, 'toJSON'),
+                writable: td.writable, enumerable: td.enumerable,
+                configurable: td.configurable,
+            });
+        } catch (e4) {}
+        // 构造器：代造 + 文案。
+        var out = new Proxy(C, {
+            apply: function () {
+                throw new TypeError("Constructor requires 'new' operator");
+            },
+            construct: function (t, args) {
+                // `VideoColorSpaceInit` 是可选的：`new VideoColorSpace()` 在
+                // WebKit 上成功（四个成员全 null），零参与 undefined 同义。
+                var init = args[0];
+                if (init === null || init === undefined) {
+                    return Reflect.construct(C, [init], t);
+                }
+                if (typeof init !== 'object' && typeof init !== 'function') {
+                    throw new TypeError('Type error');
+                }
+                var clean = {}, recs = {}, hasRec = false, i, prop, v, slot;
+                for (i = 0; i < __WC_VCS_READ.length; i++) {
+                    prop = __WC_VCS_READ[i];
+                    try { v = init[prop]; } catch (e5) { throw e5; }
+                    if (v === null || v === undefined) { continue; }
+                    slot = __WC_VCS_SLOT[prop];
+                    if (!slot) {
+                        // fullRange：WebKit 是 boolean，Symbol/BigInt 都 ToBoolean
+                        // 成功（实测），所以只有抛错才拦。
+                        try { clean[prop] = !!v; } catch (e6) { throw e6; }
+                        continue;
+                    }
+                    if (typeof v === 'symbol') {
+                        throw new TypeError('Cannot convert a symbol to a string');
+                    }
+                    if (typeof v === 'bigint') { throw new TypeError('Type error'); }
+                    v = String(v);
+                    if (__wcVcsBad(prop, v)) { throw new TypeError('Type error'); }
+                    recs[slot] = v;
+                    hasRec = true;
+                    clean[prop] = (__WC_VCS_MAP[slot][v] !== undefined)
+                        ? __WC_VCS_MAP[slot][v] : v;
+                }
+                var made = Reflect.construct(C, [clean], t);
+                if (hasRec) {
+                    var rr = recs;
+                    try {
+                        __WC_VCS.p.set(made, rr.p);
+                        __WC_VCS.t.set(made, rr.t);
+                        __WC_VCS.m.set(made, rr.m);
+                    } catch (e7) {}
+                }
+                return made;
+            },
+        });
+        try { __maskNative(out, 'VideoColorSpace', null, true); } catch (e8) {}
+        var gd = Object.getOwnPropertyDescriptor(self, 'VideoColorSpace') || {};
+        try {
+            Object.defineProperty(self, 'VideoColorSpace', {
+                value: out, writable: gd.writable !== false,
+                enumerable: !!gd.enumerable,
+                configurable: gd.configurable !== false,
+            });
+        } catch (e9) {}
+        try {
+            Object.defineProperty(P, 'constructor', {
+                value: out, writable: true, enumerable: false,
+                configurable: true,
+            });
+        } catch (e10) {}
+    } catch (e) {}
+};
 var __wcPatchDataCtors = function () {
     if (!D || !D.ios) { return; }
     Object.keys(__WC_DATA).forEach(function (name) {
@@ -18600,6 +18791,9 @@ __SVG_SRC__
                 try { __wcPatchDataCtors(); } catch (e) {}
                 try { __wcPatchVfCopy(); } catch (e) {}
                 try { __wcPatchVfColor(); } catch (e) {}
+    try { __wcPatchColorSpace(); } catch (e) {}
+            try { __wcPatchColorSpace(); } catch (e) {}
+                try { __wcPatchColorSpace(); } catch (e) {}
                 try { __wcPatchAudioCopy(); } catch (e) {}
                 // ---- mediaCapabilities 原型方法（F-135）----
                 // 构造器/实例/属性面保持原生（SameObject 与 Illegal constructor
@@ -26140,6 +26334,8 @@ __MC_SRC__
             try { __wcPatchDataCtors(); } catch (e) {}
             try { __wcPatchVfCopy(); } catch (e) {}
             try { __wcPatchVfColor(); } catch (e) {}
+    try { __wcPatchColorSpace(); } catch (e) {}
+            try { __wcPatchColorSpace(); } catch (e) {}
             try { __wcPatchAudioCopy(); } catch (e) {}
             // mediaCapabilities 原型方法（F-135）：MediaCapabilities 在
             // `Exposed=(Window,DedicatedWorker)` 里，WorkerNavigator 也有该属性。
@@ -27145,6 +27341,7 @@ __WT_SRC__
     try { __wcPatchDataCtors(); } catch (e) {}
     try { __wcPatchVfCopy(); } catch (e) {}
     try { __wcPatchVfColor(); } catch (e) {}
+    try { __wcPatchColorSpace(); } catch (e) {}
     try { __wcPatchAudioCopy(); } catch (e) {}
     // ---- 构造器文案的本层接管（F-133 延伸）----
     // WebCodecs 四个与 NavigationPreloadManager 是内核在「Worker 首脚本开始」

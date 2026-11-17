@@ -2888,6 +2888,74 @@ STATE_JS = """async () => {
                             + v.codedHeight;
                         v.close(); return r; });
                 }
+                // F-230：`VideoColorSpace` 的枚举接受域（WebKit 三个 IDL 比
+                // Blink 宽 24 个值）、构造器/getter/toJSON 的文案、字典读取序
+                // （字典序，不是 IDL 序）、`toJSON()` 的键序。28 行。
+                out.Ve = {};
+                const CS = self.VideoColorSpace;
+                if (typeof CS !== 'function') {
+                    out.Ve = 'absent';
+                } else {
+                    t('Ve', 'arity', () => CS.length + '|' + CS.name);
+                    t('Ve', 'noNew', () => CS());
+                    t('Ve', 'new0', () => { const c = new CS();
+                        return [c.primaries, c.transfer, c.matrix,
+                            c.fullRange].join('/'); });
+                    t('Ve', 'newNum', () => { new CS(1); });
+                    t('Ve', 'newSym', () => { new CS(Symbol('x')); });
+                    t('Ve', 'badPrim', () => { new CS({primaries: 'zzz'}); });
+                    t('Ve', 'badMat', () => { new CS({matrix: 'www'}); });
+                    t('Ve', 'badCase', () => { new CS({primaries: 'BT709'}); });
+                    t('Ve', 'symVal', () => {
+                        new CS({primaries: Symbol('x')}); });
+                    t('Ve', 'bigVal', () => { new CS({transfer: 10n}); });
+                    t('Ve', 'ok240', () => String(
+                        new CS({primaries: 'smpte240m'}).primaries));
+                    t('Ve', 'okFilm', () => String(
+                        new CS({primaries: 'film'}).primaries));
+                    t('Ve', 'ok470m', () => String(
+                        new CS({transfer: 'bt470m'}).transfer));
+                    t('Ve', 'okLog', () => String(
+                        new CS({transfer: 'logSqrt'}).transfer));
+                    t('Ve', 'ok4281', () => String(
+                        new CS({transfer: 'smpteSt4281'}).transfer));
+                    t('Ve', 'okYcc', () => String(
+                        new CS({matrix: 'yCgCo'}).matrix));
+                    t('Ve', 'okFcc', () => String(
+                        new CS({matrix: 'fcc'}).matrix));
+                    t('Ve', 'okCl', () => String(
+                        new CS({matrix: 'bt2020-cl'}).matrix));
+                    t('Ve', 'okUnspec', () => String(
+                        new CS({primaries: 'unspecified'}).primaries));
+                    t('Ve', 'frSym', () => String(
+                        new CS({fullRange: Symbol('x')}).fullRange));
+                    t('Ve', 'readOrder', () => { const log = [];
+                        const d = {};
+                        for (const k of ['primaries', 'transfer', 'matrix',
+                            'fullRange']) {
+                            Object.defineProperty(d, k, {get() {
+                                log.push(k); return undefined; },
+                                enumerable: true});
+                        }
+                        new CS(d); return log.join(','); });
+                    t('Ve', 'getterBrand', () => Object
+                        .getOwnPropertyDescriptor(CS.prototype, 'primaries')
+                        .get.call({}));
+                    t('Ve', 'jsonOrder', () => JSON.stringify(new CS(
+                        {primaries: 'bt709', fullRange: false})));
+                    t('Ve', 'jsonKeys', () => Object.keys(
+                        new CS().toJSON()).join(','));
+                    t('Ve', 'jsonBrand', () => CS.prototype.toJSON.call({}));
+                    t('Ve', 'jsonShadow', () => {
+                        const c = new CS({primaries: 'bt709'});
+                        Object.defineProperty(c, 'primaries',
+                            {value: 'zzz', enumerable: true});
+                        return JSON.stringify(c.toJSON()); });
+                    t('Ve', 'protoOwn', () => Object.getOwnPropertyNames(
+                        CS.prototype).join(','));
+                    t('Ve', 'tag', () => Object.prototype
+                        .toString.call(new CS()));
+                }
                 // F-208：图像形 VideoFrameInit 的两个数值成员。WebKit 不带
                 // [EnforceRange]（'x'/Infinity→0、-1 回绕、1e20 模 2^64），Blink
                 // 按安全整数校；且 WebKit 存进去的 timestamp 是 MediaTime 往返
@@ -4375,6 +4443,65 @@ try {
     + ' var r = CSS(c.colorSpace) + " " + c.format;'
     + ' c.close(); v0.close(); return r; });'
     + ' }'
+    + ' out.Ve = {};'
+    + ' var CS = self.VideoColorSpace;'
+    + ' if (typeof CS !== "function") { out.Ve = "absent"; }'
+    + ' else {'
+    + ' t("Ve", "arity", function () { return CS.length + "|" + CS.name; });'
+    + ' t("Ve", "noNew", function () { return CS(); });'
+    + ' t("Ve", "new0", function () { var c = new CS();'
+    + ' return [c.primaries, c.transfer, c.matrix, c.fullRange].join("/"); });'
+    + ' t("Ve", "newNum", function () { new CS(1); });'
+    + ' t("Ve", "newSym", function () { new CS(Symbol("x")); });'
+    + ' t("Ve", "badPrim", function () { new CS({primaries: "zzz"}); });'
+    + ' t("Ve", "badMat", function () { new CS({matrix: "www"}); });'
+    + ' t("Ve", "badCase", function () { new CS({primaries: "BT709"}); });'
+    + ' t("Ve", "symVal", function () { new CS({primaries: Symbol("x")}); });'
+    + ' t("Ve", "bigVal", function () { new CS({transfer: 10n}); });'
+    + ' t("Ve", "ok240", function () { return String('
+    + ' new CS({primaries: "smpte240m"}).primaries); });'
+    + ' t("Ve", "okFilm", function () { return String('
+    + ' new CS({primaries: "film"}).primaries); });'
+    + ' t("Ve", "ok470m", function () { return String('
+    + ' new CS({transfer: "bt470m"}).transfer); });'
+    + ' t("Ve", "okLog", function () { return String('
+    + ' new CS({transfer: "logSqrt"}).transfer); });'
+    + ' t("Ve", "ok4281", function () { return String('
+    + ' new CS({transfer: "smpteSt4281"}).transfer); });'
+    + ' t("Ve", "okYcc", function () { return String('
+    + ' new CS({matrix: "yCgCo"}).matrix); });'
+    + ' t("Ve", "okFcc", function () { return String('
+    + ' new CS({matrix: "fcc"}).matrix); });'
+    + ' t("Ve", "okCl", function () { return String('
+    + ' new CS({matrix: "bt2020-cl"}).matrix); });'
+    + ' t("Ve", "okUnspec", function () { return String('
+    + ' new CS({primaries: "unspecified"}).primaries); });'
+    + ' t("Ve", "frSym", function () { return String('
+    + ' new CS({fullRange: Symbol("x")}).fullRange); });'
+    + ' t("Ve", "readOrder", function () { var log = []; var d = {};'
+    + ' ["primaries", "transfer", "matrix", "fullRange"].forEach(function (k) {'
+    + ' Object.defineProperty(d, k, {get: function () {'
+    + ' log.push(k); return undefined; }, enumerable: true}); });'
+    + ' new CS(d); return log.join(","); });'
+    + ' t("Ve", "getterBrand", function () { return Object'
+    + ' .getOwnPropertyDescriptor(CS.prototype, "primaries")'
+    + ' .get.call({}); });'
+    + ' t("Ve", "jsonOrder", function () { return JSON.stringify(new CS('
+    + ' {primaries: "bt709", fullRange: false})); });'
+    + ' t("Ve", "jsonKeys", function () { return Object.keys('
+    + ' new CS().toJSON()).join(","); });'
+    + ' t("Ve", "jsonBrand", function () { return CS.prototype.toJSON'
+    + ' .call({}); });'
+    + ' t("Ve", "jsonShadow", function () {'
+    + ' var c = new CS({primaries: "bt709"});'
+    + ' Object.defineProperty(c, "primaries",'
+    + ' {value: "zzz", enumerable: true});'
+    + ' return JSON.stringify(c.toJSON()); });'
+    + ' t("Ve", "protoOwn", function () { return Object.getOwnPropertyNames('
+    + ' CS.prototype).join(","); });'
+    + ' t("Ve", "tag", function () { return Object.prototype'
+    + ' .toString.call(new CS()); });'
+    + ' }'
     + ' out.Vn = {};'
     + ' if (typeof V !== "function") { out.Vn = "absent"; }'
     + ' else {'
@@ -5187,6 +5314,65 @@ try {
     + ' var c = v0.clone();'
     + ' var r = CSS(c.colorSpace) + " " + c.format;'
     + ' c.close(); v0.close(); return r; });'
+    + ' }'
+    + ' out.Ve = {};'
+    + ' var CS = self.VideoColorSpace;'
+    + ' if (typeof CS !== "function") { out.Ve = "absent"; }'
+    + ' else {'
+    + ' t("Ve", "arity", function () { return CS.length + "|" + CS.name; });'
+    + ' t("Ve", "noNew", function () { return CS(); });'
+    + ' t("Ve", "new0", function () { var c = new CS();'
+    + ' return [c.primaries, c.transfer, c.matrix, c.fullRange].join("/"); });'
+    + ' t("Ve", "newNum", function () { new CS(1); });'
+    + ' t("Ve", "newSym", function () { new CS(Symbol("x")); });'
+    + ' t("Ve", "badPrim", function () { new CS({primaries: "zzz"}); });'
+    + ' t("Ve", "badMat", function () { new CS({matrix: "www"}); });'
+    + ' t("Ve", "badCase", function () { new CS({primaries: "BT709"}); });'
+    + ' t("Ve", "symVal", function () { new CS({primaries: Symbol("x")}); });'
+    + ' t("Ve", "bigVal", function () { new CS({transfer: 10n}); });'
+    + ' t("Ve", "ok240", function () { return String('
+    + ' new CS({primaries: "smpte240m"}).primaries); });'
+    + ' t("Ve", "okFilm", function () { return String('
+    + ' new CS({primaries: "film"}).primaries); });'
+    + ' t("Ve", "ok470m", function () { return String('
+    + ' new CS({transfer: "bt470m"}).transfer); });'
+    + ' t("Ve", "okLog", function () { return String('
+    + ' new CS({transfer: "logSqrt"}).transfer); });'
+    + ' t("Ve", "ok4281", function () { return String('
+    + ' new CS({transfer: "smpteSt4281"}).transfer); });'
+    + ' t("Ve", "okYcc", function () { return String('
+    + ' new CS({matrix: "yCgCo"}).matrix); });'
+    + ' t("Ve", "okFcc", function () { return String('
+    + ' new CS({matrix: "fcc"}).matrix); });'
+    + ' t("Ve", "okCl", function () { return String('
+    + ' new CS({matrix: "bt2020-cl"}).matrix); });'
+    + ' t("Ve", "okUnspec", function () { return String('
+    + ' new CS({primaries: "unspecified"}).primaries); });'
+    + ' t("Ve", "frSym", function () { return String('
+    + ' new CS({fullRange: Symbol("x")}).fullRange); });'
+    + ' t("Ve", "readOrder", function () { var log = []; var d = {};'
+    + ' ["primaries", "transfer", "matrix", "fullRange"].forEach(function (k) {'
+    + ' Object.defineProperty(d, k, {get: function () {'
+    + ' log.push(k); return undefined; }, enumerable: true}); });'
+    + ' new CS(d); return log.join(","); });'
+    + ' t("Ve", "getterBrand", function () { return Object'
+    + ' .getOwnPropertyDescriptor(CS.prototype, "primaries")'
+    + ' .get.call({}); });'
+    + ' t("Ve", "jsonOrder", function () { return JSON.stringify(new CS('
+    + ' {primaries: "bt709", fullRange: false})); });'
+    + ' t("Ve", "jsonKeys", function () { return Object.keys('
+    + ' new CS().toJSON()).join(","); });'
+    + ' t("Ve", "jsonBrand", function () { return CS.prototype.toJSON'
+    + ' .call({}); });'
+    + ' t("Ve", "jsonShadow", function () {'
+    + ' var c = new CS({primaries: "bt709"});'
+    + ' Object.defineProperty(c, "primaries",'
+    + ' {value: "zzz", enumerable: true});'
+    + ' return JSON.stringify(c.toJSON()); });'
+    + ' t("Ve", "protoOwn", function () { return Object.getOwnPropertyNames('
+    + ' CS.prototype).join(","); });'
+    + ' t("Ve", "tag", function () { return Object.prototype'
+    + ' .toString.call(new CS()); });'
     + ' }'
     + ' out.Vn = {};'
     + ' if (typeof V !== "function") { out.Vn = "absent"; }'
@@ -8098,6 +8284,47 @@ async def main() -> int:
                 "oc_clone": "ok:[bt709|iec61966-2-1|rgb|true] BGRA",
                 "html_9x7": "ok:BGRA 9x7",
             },
+            # 第八十九轮（F-230）：`VideoColorSpace` 的枚举接受域（WebKit 三个
+            # IDL 比 Blink 宽 24 个值，名字也不同：smpteSt4281 / gamma22curve /
+            # yCgCo / unspecified）、构造器与 getter/toJSON 文案、字典读取序
+            # （字典序）、`toJSON()` 的键序。28 行逐字来自 WebKit 26.5 实测
+            # （js_gate_cs2.js）。
+            "Ve": {
+                "arity": "ok:0|VideoColorSpace",
+                "noNew": "TypeError|Constructor requires 'new' operator",
+                "new0": "ok:///",
+                "newNum": "TypeError|Type error",
+                "newSym": "TypeError|Type error",
+                "badPrim": "TypeError|Type error",
+                "badMat": "TypeError|Type error",
+                "badCase": "TypeError|Type error",
+                "symVal": "TypeError|Cannot convert a symbol to a string",
+                "bigVal": "TypeError|Type error",
+                "ok240": "ok:smpte240m",
+                "okFilm": "ok:film",
+                "ok470m": "TypeError|Type error",
+                "okLog": "ok:logSqrt",
+                "ok4281": "ok:smpteSt4281",
+                "okYcc": "ok:yCgCo",
+                "okFcc": "ok:fcc",
+                "okCl": "ok:bt2020-cl",
+                "okUnspec": "ok:unspecified",
+                "frSym": "ok:true",
+                "readOrder": "ok:fullRange,matrix,primaries,transfer",
+                "getterBrand": "TypeError|The VideoColorSpace.primaries getter"
+                               " can only be used on instances of"
+                               " VideoColorSpace",
+                "jsonOrder": 'ok:{"primaries":"bt709","transfer":null,'
+                             '"matrix":null,"fullRange":false}',
+                "jsonKeys": "ok:primaries,transfer,matrix,fullRange",
+                "jsonBrand": "TypeError|Can only call VideoColorSpace.toJSON"
+                             " on instances of VideoColorSpace",
+                "jsonShadow": 'ok:{"primaries":"bt709","transfer":null,'
+                              '"matrix":null,"fullRange":null}',
+                "protoOwn": "ok:constructor,primaries,transfer,matrix,"
+                            "fullRange,toJSON",
+                "tag": "ok:[object VideoColorSpace]",
+            },
             "Vi": {
                 "alphaBad": "TypeError|Type error",
                 "dhOnly": "TypeError|VideoFrameInit is not valid",
@@ -8530,6 +8757,14 @@ async def main() -> int:
             "Worker：VideoFrame colorSpace 与 canvas 源 format == WebKit（F-209）": (
                 isinstance(wk_main.get("wkVal"), dict)
                 and wk_main["wkVal"].get("Vd") == _WC_VAL_WK_SUBSET["Vd"]),
+            # 第八十九轮（F-230）：`VideoColorSpace` 的枚举接受域与文案。
+            "页面：VideoColorSpace 枚举接受域与文案 == WebKit（F-230）": (
+                isinstance((state.get("addMembers") or {}).get("wcVal"), dict)
+                and (state.get("addMembers") or {})["wcVal"].get("Ve")
+                == _WC_VAL_ROWS["Ve"]),
+            "Worker：VideoColorSpace 枚举接受域与文案 == WebKit（F-230）": (
+                isinstance(wk_main.get("wkVal"), dict)
+                and wk_main["wkVal"].get("Ve") == _WC_VAL_ROWS["Ve"]),
             # 第八十二轮：`AudioDataCopyToOptions`（allocationSize 可省 +
             # 四类异常措辞 + arity）。At 组同样随 Vb/Vi 一起过，见 _WC_VAL_ROWS。
             # AudioData 在 iOS 26 之前整个接口不存在，低版本档必须读到 absent
