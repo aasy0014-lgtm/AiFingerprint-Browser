@@ -2563,9 +2563,9 @@ STATE_JS = """async () => {
                     t('Ad', 'dataS16_7', () => ad({}, 7));
                     t('Ad', 'dataF32_8', () => ad({format: 'f32'}, 8));
                     t('Ad', 'dataU8_0', () => ad({format: 'u8'}, 0));
-                    // WebKit 只要求 sampleRate > 0（实测：0/-0/负数/负无穷小、
-                    // false、'' 全拒）；Blink 还额外卡 3000..768000，所以正向
-                    // 的那半边不能进表。
+                    // WebKit 只要求 f32 sampleRate > 0（实测：0/-0/负数/负无穷小、
+                    // false、'' 全拒）；Blink 还额外卡 3000..768000。F-206 之后
+                    // 落在缝里的正向行由代造 + getter 回读补齐，可以进表了。
                     t('Ad', 'srZero', () => ad({sampleRate: 0}, 8));
                     t('Ad', 'srNegZero', () => ad({sampleRate: -0}, 8));
                     t('Ad', 'srNeg1', () => ad({sampleRate: -1}, 8));
@@ -2574,6 +2574,40 @@ STATE_JS = """async () => {
                     t('Ad', 'srNegBig', () => ad({sampleRate: -4294967296}, 8));
                     t('Ad', 'srFalse', () => ad({sampleRate: false}, 8));
                     t('Ad', 'srEmpty', () => ad({sampleRate: ''}, 8));
+                    // 接受域：f32 > 0 但截断后落出内核区间；回读口径见台账 §95。
+                    // 字节必须给足（s16 单声道 nf 帧要 2*nf），否则先撞 data-too-small。
+                    const rd = (sr, nf) => {
+                        const a = ad({sampleRate: sr,
+                                      numberOfFrames: nf === undefined ? 8 : nf},
+                                     nf === undefined ? 4096 : 4096);
+                        const r = 'sr=' + a.sampleRate + ' du=' + a.duration;
+                        a.close();
+                        return r;
+                    };
+                    t('Ad', 'srTiny', () => rd(1e-6));
+                    t('Ad', 'srHalf', () => rd(0.5));
+                    t('Ad', 'srOne', () => rd(1));
+                    t('Ad', 'srFrac2999', () => rd(2999.9, 7));
+                    t('Ad', 'srFrac1_5', () => rd(1.5, 7));
+                    t('Ad', 'sr1e10', () => rd(1e10));
+                    t('Ad', 'sr1e12', () => rd(1e12));
+                    t('Ad', 'srHuge', () => rd(1e20));
+                    t('Ad', 'sr33e38', () => rd(3.4e38));
+                    t('Ad', 'srUnder', () => rd(1e-46));
+                    // 闭合态：两个数值成员都回 0 / null，且代造值不能漏出来。
+                    t('Ad', 'closeRd', () => {
+                        const a = ad({sampleRate: 44100.5, numberOfFrames: 7}, 4096);
+                        const b = 'sr=' + a.sampleRate + ' du=' + a.duration;
+                        a.close();
+                        return b + ' | ' + a.sampleRate + ' ' + a.duration
+                             + ' ' + a.numberOfFrames;
+                    });
+                    // 闭合态 clone：WebKit 报 detached，内核是另一句。
+                    t('Ad', 'closeClone', () => {
+                        const a = ad({}, 4096);
+                        a.close();
+                        a.clone();
+                    });
                 }
                 const V = self.VideoFrame;
                 out.Vb = {};
@@ -3946,6 +3980,28 @@ try {
     + ' t("Ad", "srNegBig", function () { ad({sampleRate: -4294967296}, 8); });'
     + ' t("Ad", "srFalse", function () { ad({sampleRate: false}, 8); });'
     + ' t("Ad", "srEmpty", function () { ad({sampleRate: ""}, 8); });'
+    + ' var rd = function (sr, nf) { var a = ad({sampleRate: sr,'
+    + ' numberOfFrames: nf === undefined ? 8 : nf}, 4096);'
+    + ' var r = "sr=" + a.sampleRate + " du=" + a.duration;'
+    + ' a.close(); return r; };'
+    + ' t("Ad", "srTiny", function () { return rd(1e-6); });'
+    + ' t("Ad", "srHalf", function () { return rd(0.5); });'
+    + ' t("Ad", "srOne", function () { return rd(1); });'
+    + ' t("Ad", "srFrac2999", function () { return rd(2999.9, 7); });'
+    + ' t("Ad", "srFrac1_5", function () { return rd(1.5, 7); });'
+    + ' t("Ad", "sr1e10", function () { return rd(1e10); });'
+    + ' t("Ad", "sr1e12", function () { return rd(1e12); });'
+    + ' t("Ad", "srHuge", function () { return rd(1e20); });'
+    + ' t("Ad", "sr33e38", function () { return rd(3.4e38); });'
+    + ' t("Ad", "srUnder", function () { return rd(1e-46); });'
+    + ' t("Ad", "closeRd", function () {'
+    + ' var a = ad({sampleRate: 44100.5, numberOfFrames: 7}, 4096);'
+    + ' var b = "sr=" + a.sampleRate + " du=" + a.duration;'
+    + ' a.close();'
+    + ' return b + " | " + a.sampleRate + " " + a.duration'
+    + ' + " " + a.numberOfFrames; });'
+    + ' t("Ad", "closeClone", function () {'
+    + ' var a = ad({}, 4096); a.close(); a.clone(); });'
     + ' }'
     + ' var V = self.VideoFrame;'
     + ' out.Vb = {};'
@@ -4623,6 +4679,28 @@ try {
     + ' t("Ad", "srNegBig", function () { ad({sampleRate: -4294967296}, 8); });'
     + ' t("Ad", "srFalse", function () { ad({sampleRate: false}, 8); });'
     + ' t("Ad", "srEmpty", function () { ad({sampleRate: ""}, 8); });'
+    + ' var rd = function (sr, nf) { var a = ad({sampleRate: sr,'
+    + ' numberOfFrames: nf === undefined ? 8 : nf}, 4096);'
+    + ' var r = "sr=" + a.sampleRate + " du=" + a.duration;'
+    + ' a.close(); return r; };'
+    + ' t("Ad", "srTiny", function () { return rd(1e-6); });'
+    + ' t("Ad", "srHalf", function () { return rd(0.5); });'
+    + ' t("Ad", "srOne", function () { return rd(1); });'
+    + ' t("Ad", "srFrac2999", function () { return rd(2999.9, 7); });'
+    + ' t("Ad", "srFrac1_5", function () { return rd(1.5, 7); });'
+    + ' t("Ad", "sr1e10", function () { return rd(1e10); });'
+    + ' t("Ad", "sr1e12", function () { return rd(1e12); });'
+    + ' t("Ad", "srHuge", function () { return rd(1e20); });'
+    + ' t("Ad", "sr33e38", function () { return rd(3.4e38); });'
+    + ' t("Ad", "srUnder", function () { return rd(1e-46); });'
+    + ' t("Ad", "closeRd", function () {'
+    + ' var a = ad({sampleRate: 44100.5, numberOfFrames: 7}, 4096);'
+    + ' var b = "sr=" + a.sampleRate + " du=" + a.duration;'
+    + ' a.close();'
+    + ' return b + " | " + a.sampleRate + " " + a.duration'
+    + ' + " " + a.numberOfFrames; });'
+    + ' t("Ad", "closeClone", function () {'
+    + ' var a = ad({}, 4096); a.close(); a.clone(); });'
     + ' }'
     + ' var V = self.VideoFrame;'
     + ' out.Vb = {};'
@@ -7490,6 +7568,20 @@ async def main() -> int:
                 "srNegTiny": "TypeError|Invalid init data",
                 "srNegZero": "TypeError|Invalid init data",
                 "srZero": "TypeError|Invalid init data",
+                # F-206：WebKit 只要求 f32 > 0，内核还卡 3000..768000。
+                # 落在缝里的由代造 + getter 回读补齐（台账 §95）。
+                "srTiny": "ok:sr=0 du=9223372036854776000",
+                "srHalf": "ok:sr=0 du=9223372036854776000",
+                "srOne": "ok:sr=1 du=8000000",
+                "srFrac2999": "ok:sr=2999 du=2334",
+                "srFrac1_5": "ok:sr=1 du=7000000",
+                "sr1e10": "ok:sr=10000000000 du=0",
+                "sr1e12": "ok:sr=999999995904 du=0",
+                "srHuge": "ok:sr=18446744073709552000 du=0",
+                "sr33e38": "ok:sr=18446744073709552000 du=0",
+                "srUnder": "TypeError|Invalid init data",
+                "closeRd": "ok:sr=44100 du=158 | 0 null 0",
+                "closeClone": "InvalidStateError|AudioData is detached",
             },
             "Vb": {
                 "BGRA_16x9_one": "TypeError|Data is too small 1 / 576",

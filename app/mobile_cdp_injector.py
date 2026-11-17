@@ -2597,6 +2597,9 @@ var __wcCodecOk = function (codec, kind, cfg) {
 var __WC_RANGE_U32 = [0, 4294967295];
 var __WC_RANGE_U64 = [0, 9007199254740991];
 var __WC_RANGE_I64 = [-9007199254740991, 9007199254740991];
+// WebIDL 的 ToNumber 遇 BigInt 直接抛这一句（WebKit 的措辞）。JS 的
+// `Number(4n)` 却是 4，会静默收下一个 WebKit 拒掉的值（实测 ct_plane_big）。
+var __WC_BIG = "Conversion from 'BigInt' to 'number' is not allowed.";
 // DOMString：Symbol 抛文案，其余走 String()（null → "null"、true → "true"）。
 var __wcStr = function (v) {
     if (typeof v === 'symbol') {
@@ -2608,6 +2611,9 @@ var __wcStr = function (v) {
 var __wcRange = function (v, type, lo, hi) {
     if (typeof v === 'symbol') {
         throw new TypeError('Cannot convert a symbol to a number');
+    }
+    if (typeof v === 'bigint') {
+        throw new TypeError(__WC_BIG);
     }
     var n = Number(v);
     if (!(n >= lo && n <= hi)) {
@@ -3148,6 +3154,16 @@ var __WC_DATA = {
     },
     AudioData: {
         pos: 0,
+        // WebKit 的 AudioDataInit 读序：data, format, numberOfChannels,
+        // numberOfFrames, sampleRate, timestamp——不是 IDL 序，也不是字母序
+        // （实测 js_f206r 六个 throw_* 行）。**没有 transfer**：WebKit 从不读
+        // 它，因此也从不 detach（实测 js_f206t：transfer:[ab] 后 byteLength
+        // 仍是 4096，坏的 transfer 值一律构造成功）。快照只收这六个成员，
+        // 正好一并消掉内核的 transfer 读取与 detach。
+        // 不设 tsFix：缺 timestamp 时要保留内核那句「必填成员缺失」（实测
+        // noTs 两侧已一致，补 0 反而会把它抹掉）。
+        order: ['data', 'format', 'numberOfChannels', 'numberOfFrames',
+                'sampleRate', 'timestamp'],
         dicts: {
             // AudioDataInit 不带 WebCodecs 前缀（同 §71 的记录；codec 的
             // Init 带，这里以实测为准）。
@@ -3159,8 +3175,10 @@ var __WC_DATA = {
                     format: ['AudioSampleFormat', 't'],
                     numberOfChannels: ['unsigned long', 'r'],
                     numberOfFrames: ['unsigned long', 'r'],
-                    // sampleRate 在 WebKit 是 float：越界它不报（落到有效性
-                    // 层），只有非有限值这一句对得上。
+                    // sampleRate 在 WebKit 是 float。转换层只有两句对得上
+                    // （非有限、超出 float 范围）；3000..768000 那一段是内核
+                    // 自己的实现上限，WebKit 没有这层——见 F-206 的接受域
+                    // 代造（__wcAdRetry）。
                     sampleRate: ['float', 'f'],
                     timestamp: ['long long', 'r'],
                 },
@@ -3240,7 +3258,10 @@ var __wcDataConv = function (name, spec, msg, args) {
         }
         return new TypeError('Type error');
     }
-    m = /^Failed to read the '([^']+)' property from '([^']+)': (.*)\.$/.exec(msg);
+    // 尾句号可选：BigInt/Symbol 那两句（`Conversion from 'BigInt' to 'number'
+    // is not allowed.` / `Cannot convert a X value to a Y`）内核直接接在最里层，
+    // 不带句号，而普通句式都带——写死 `\.$` 会让它们整条落在分支外。
+    m = /^Failed to read the '([^']+)' property from '([^']+)': (.*?)\.?$/.exec(msg);
     if (!m) { return null; }
     var dict = spec.dicts[m[2]];
     var rule = dict && dict.members[m[1]];
@@ -3250,6 +3271,19 @@ var __wcDataConv = function (name, spec, msg, args) {
         return new TypeError('Member ' + dict.label + '.' + m[1]
                             + ' is required and must be an instance of '
                             + rule[0]);
+    }
+    // BigInt/Symbol：WebIDL 的 ToNumber/ToString 遇这两种类型直接抛，WebKit
+    // 不缀外层字典名，只留最内层那一句。内核把三层 "Failed to read the …"
+    // 全缀在前面，但最内层句子自己就带类型信息（number 还是 string），所以
+    // 不看外层 rule 也能翻对——嵌套字典的成员类型在这里够不着，也不该够。
+    if (/Cannot convert a Symbol value to a number$/.test(why)) {
+        return new TypeError('Cannot convert a symbol to a number');
+    }
+    if (/Cannot convert a Symbol value to a string$/.test(why)) {
+        return new TypeError('Cannot convert a symbol to a string');
+    }
+    if (/Cannot convert a BigInt value to a number$/.test(why)) {
+        return new TypeError(__WC_BIG);
     }
     if (rule[1].indexOf('t') >= 0
             && (why.indexOf('The provided value is not of type ') === 0
@@ -3261,6 +3295,17 @@ var __wcDataConv = function (name, spec, msg, args) {
         return new TypeError('Type error');
     }
     if (rule[1] === 'f' && why === 'The provided float value is non-finite') {
+        // 有限的超范围值两侧措辞不同：内核并进 non-finite 那句，WebKit 单列
+        // 「outside the range of a float」。判的是**原始 double**，不是 f32
+        // 舍入后的值——`3.40282347e38` 舍入后正好是 FLT_MAX，WebKit 仍拒
+        // （实测 js_f206l：只有 ≤ 精确 FLT_MAX 的 double 才过）。
+        var raw;
+        try { raw = Number(args[spec.pos] && args[spec.pos][m[1]]); }
+        catch (e0) { return null; }
+        if (raw === raw && raw !== Infinity && raw !== -Infinity
+                && (raw > 3.4028234663852886e38 || raw < -3.4028234663852886e38)) {
+            return new TypeError('The provided value is outside the range of a float');
+        }
         return new TypeError('The provided value is non-finite');
     }
     if (rule[1] === 'r'
@@ -3413,6 +3458,11 @@ var __WC_VF_PT = new WeakMap();   // 实例 -> presentation time（double，派�
 var __WC_VF_DU = new WeakMap();   // 实例 -> duration 的显示值（可能合法为 null）
 var __WC_VF_TS = new WeakSet();   // 实例的 timestamp 要由 PT 往返回读
 var __WC_VF_PATCHED = new WeakSet();
+// F-206：AudioData 的 sampleRate/duration。WebKit 存的是 MediaTime 往返后的
+// 值（见 __wcAdRec），只有我们代造过的实例才有记录，其余走原生 getter。
+var __WC_AD_SR = new WeakMap();
+var __WC_AD_DU = new WeakMap();
+var __WC_AD_PATCHED = new WeakSet();
 var __wcVfNum = function (v) {
     var n;
     try {
@@ -3647,18 +3697,19 @@ var __wcByteLen = function (x) {
 };
 var __wcDataValid = function (name, msg, args) {
     if (name === 'AudioData') {
-        if (/^(data is too small: needs \d+ bytes, received \d+\.$|numberOfChannels must be greater than 0\.$|numberOfChannels exceeds supported implementation limits|numberOfFrames must be greater than 0\.$|numberOfFrames exceeds supported implementation limits|AudioData allocation size exceeds implementation limits)/
+        if (/^(data is too small: needs \d+ bytes, received \d+\.$|data is detached\.$|numberOfChannels must be greater than 0\.$|numberOfChannels exceeds supported implementation limits|numberOfFrames must be greater than 0\.$|numberOfFrames exceeds supported implementation limits|AudioData allocation size exceeds implementation limits)/
                 .test(msg)) {
             return new TypeError('Invalid init data');
         }
         // 内核的 sampleRate 除了 float 还叠一层实现上限（3000~768000，并把
-        // 值截到 int32），WebKit 只要求「> 0」。所以只改写下界这一半：
-        // 1、2、true、1e-9 这些 WebKit 能构造成功的，交回原生，一个字都不动。
+        // 值截到 int32），WebKit 只要求 f32 值 > 0（WAAlgo.cpp:38）。所以只改
+        // 写下界这一半：1、2、true、1e-9 这些 WebKit 能构造成功的，交回原生。
+        // 判据用的是 fround 之后的值——1e-46 舍成 0 被拒、1e-45 保住最小值放行。
         if (/^sampleRate is outside of supported implementation limits/.test(msg)) {
             var sr;
             try { sr = Number(args[0] && args[0].sampleRate); }
             catch (e) { return null; }
-            if (!(sr > 0)) { return new TypeError('Invalid init data'); }
+            if (!(Math.fround(sr) > 0)) { return new TypeError('Invalid init data'); }
         }
         return null;
     }
@@ -3763,6 +3814,95 @@ var __wcDataMsg = function (name, e, args) {
     return __wcDataValid(name, msg, args);
 };
 // 干净字典：按 WebKit 的序读一遍，缺 timestamp 补 0（见表内 tsFix 注释）。
+//
+// F-206：AudioData 的读序必须是「读一个、转一个，第一个失败就停」。内核的
+// 字典转换是先把六个成员全读出来再逐个转，页面若在这几个成员上挂了抛错的
+// getter（js_f206aj），或者靠 getter 记读序（js_f206ac 的 ncFailLog /
+// srBigLog / dataFailLog），两者的观测面就分开了。所以这一档不交原始值，
+// 而是照 WebKit 的转换语义先校一遍；校不过就当场抛出 WebKit 那一句，
+// 后面的成员一个都不读。
+var __wcToNum = function (v) {
+    if (typeof v === 'symbol') {
+        throw new TypeError('Cannot convert a symbol to a number');
+    }
+    if (typeof v === 'bigint') { throw new TypeError(__WC_BIG); }
+    try { return Number(v); }
+    catch (e) {
+        var em = String((e && e.message) || '');
+        if (em.indexOf('Symbol') >= 0) {
+            throw new TypeError('Cannot convert a symbol to a number');
+        }
+        if (em.indexOf('BigInt') >= 0) { throw new TypeError(__WC_BIG); }
+        throw e;
+    }
+};
+// [EnforceRange] 整数：WebIDL 先 trunc 再判区间（不是 floor），所以 -0.5 落成
+// 0 而不是越界——实测 nc_-0.5 / nf_-0.5 在 WebKit 是构造成功后的
+// `Invalid init data`，报越界就错了。
+var __wcDataInt = function (v, lo, hi) {
+    var n = __wcToNum(v);
+    if (n !== n) {
+        throw new TypeError('Value NaN is outside the range [' + lo + ', ' + hi + ']');
+    }
+    var t = Math.trunc(n);
+    if (t < lo || t > hi) {
+        throw new TypeError('Value ' + String(n) + ' is outside the range ['
+                            + lo + ', ' + hi + ']');
+    }
+    return t;
+};
+// float：非有限与超范围两句分开（实测 sr_3.5e+38 报 outside the range of a
+// float，NaN/Infinity 报 non-finite），判的是**原始 double**而不是 f32 舍入后
+// 的值——`3.40282347e38` 舍入后正好是 FLT_MAX，WebKit 仍拒。
+var __wcDataFloat = function (v) {
+    var n = __wcToNum(v);
+    if (n !== n || n === Infinity || n === -Infinity) {
+        throw new TypeError('The provided value is non-finite');
+    }
+    if (n > 3.4028234663852886e38 || n < -3.4028234663852886e38) {
+        throw new TypeError('The provided value is outside the range of a float');
+    }
+    return n;
+};
+var __wcAdSnap = function (d, spec) {
+    var dict = spec.dicts.AudioDataInit;
+    var req = function (k) {
+        return new TypeError('Member ' + dict.label + '.' + k
+                            + ' is required and must be an instance of '
+                            + dict.members[k][0]);
+    };
+    var out = {}, i, k, v;
+    for (i = 0; i < spec.order.length; i++) {
+        k = spec.order[i];
+        v = d[k];
+        if (v === undefined) { throw req(k); }
+        if (k === 'format') {
+            // 枚举成员先 ToString（Symbol 在这里就抛），再比枚举名；其余原样
+            // 交出去让内核做枚举失配，那句两侧都是裸 Type error。
+            if (typeof v === 'symbol') {
+                throw new TypeError('Cannot convert a symbol to a string');
+            }
+            out.format = v;
+            continue;
+        }
+        if (k === 'data') {
+            // 联合类型：不是 ArrayBuffer/View 就一句裸 Type error（实测八种
+            // 取值）。detached 的 buffer 仍是 buffer，放行给内核，由有效性层
+            // 翻成 Invalid init data。
+            if (!__wcIsBufSrc(v)) { throw new TypeError('Type error'); }
+            out.data = v;
+        } else if (k === 'sampleRate') {
+            // 存转换后的数，不存原值：代造层还要用它算 WebKit 的回读值，
+            // 存原值就会对页面的 valueOf 再调一次。
+            out.sampleRate = __wcDataFloat(v);
+        } else if (k === 'numberOfChannels' || k === 'numberOfFrames') {
+            out[k] = __wcDataInt(v, __WC_RANGE_U32[0], __WC_RANGE_U32[1]);
+        } else {
+            out[k] = __wcDataInt(v, __WC_RANGE_I64[0], __WC_RANGE_I64[1]);
+        }
+    }
+    return out;
+};
 var __wcDataSnap = function (args, spec) {
     var d = args[0];
     // null 的 typeof 也是 object，但它不是字典——交回原参数让原生报错，
@@ -3771,10 +3911,139 @@ var __wcDataSnap = function (args, spec) {
             || (typeof d !== 'object' && typeof d !== 'function')) {
         return args;
     }
+    if (spec.order === __WC_DATA.AudioData.order) {
+        // 这一档自己就是转换器：抛出来的异常原样出栈，不经 __wcDataMsg
+        // 再翻一遍（那里的字典口径在 present-undefined 上与本层不同）。
+        return [__wcAdSnap(d, spec)];
+    }
     var out = {}, i;
     for (i = 0; i < spec.order.length; i++) { out[spec.order[i]] = d[spec.order[i]]; }
     if (out.timestamp === undefined) { out.timestamp = spec.tsFix; }
     return [out];
+};
+// ---- F-206：接受域代造与回读 ----
+// WebKit 的 sampleRate 只有一条门：f32 值 > 0（WAAlgo.cpp:38），存进去的是
+// MediaTime；内核额外叠了 3000..768000 且截成 int32。于是两类行内核拒、
+// WebKit 收：
+//   · f32 极小数（1e-6、0.9）——fround 后 > 0 但 trunc 成 0；
+//   · 阈值下沿的小数（2999.9）——fround 截断后掉到 3000 以下。
+// 这两类只能代造：换一份内核肯收的参数，把 WebKit 真正会报的两个值算出来
+// 挂在实例上，由原型 getter 回读。
+//
+// 回读模型（12 行大值 + 17 行小数实测全中，见 docs §95）：
+//   readSr = min(trunc(fround(v)), 2^64)
+//   scale  = readSr % 2^32
+//   dur    = scale ? floor(nf * 1e6 / scale) : (饱和 ? 0 : INT64_MAX)
+// 即「用 f32 值当微秒/秒的 scale 往返」。scale 为 0 时 duration 是 INT64_MAX
+// 而不是 null——null 只在闭合态（m_data 已清空）出现。f32 值饱和到 2^64 时
+// 是另一支：sr 回读 2^64、duration 回读 0（实测 2^64、1e20、1e30、3.4e38）。
+var __wcAdRec = function (sr, nf) {
+    var f = Math.fround(sr);
+    if (!(f > 0)) { return null; }
+    if (f >= 18446744073709551616) {
+        return { sr: 18446744073709551616, du: 0 };
+    }
+    var sz = Math.trunc(f);
+    var scale = sz % 4294967296;
+    return {
+        sr: sz,
+        du: scale === 0 ? 9223372036854775807 : Math.floor(nf * 1000000 / scale),
+    };
+};
+// 替身只用 3000：它恰好等于 Blink 的下界，不会掉出去，且对任何
+// numberOfFrames 都装得上。参数是本层交出去的整份 args（AudioData 只有
+// 一个，就是那份干净字典）。
+var __wcAdRetry = function (args) {
+    var d = args[0];
+    var rec = __wcAdRec(d.sampleRate, d.numberOfFrames);
+    if (!rec) { throw new TypeError('Invalid init data'); }
+    var alt = {}, i;
+    Object.keys(d).forEach(function (k) { alt[k] = d[k]; });
+    alt.sampleRate = 3000;
+    return { use: [alt], rec: rec };
+};
+var __wcAdGetters = function (P) {
+    if (!P) { return; }
+    try {
+        if (__WC_AD_PATCHED.has(P)) { return; }
+        __WC_AD_PATCHED.add(P);
+    } catch (e0) {}
+    // 闭合判据走捕获的原生 getter：页面可以在实例上覆写 `numberOfFrames`，
+    // 而 WebKit 看的是 m_data.audioData 在不在。闭过之后它恒 0，而合法的
+    // 未闭合实例不可能有 0 帧（有效性层就拒了）。
+    var nfGet = null;
+    try {
+        var nd = Object.getOwnPropertyDescriptor(P, 'numberOfFrames');
+        if (nd && typeof nd.get === 'function') { nfGet = nd.get; }
+    } catch (e0b) {}
+    var closedOf = function (o) {
+        if (!nfGet) { return false; }
+        try { return nfGet.call(o) === 0; } catch (e) { return false; }
+    };
+    var wrap = function (prop, get) {
+        try {
+            var d = Object.getOwnPropertyDescriptor(P, prop);
+            if (!d || typeof d.get !== 'function' || !d.configurable) { return; }
+            var native = d.get;
+            var fn = function () {
+                var v = get(this);
+                if (v !== undefined) { return v; }
+                return native.call(this);
+            };
+            var masked;
+            try { masked = __maskNative(fn, 'get ' + prop); }
+            catch (e1) { masked = fn; }
+            Object.defineProperty(P, prop, {
+                get: masked,
+                enumerable: d.enumerable,
+                configurable: d.configurable,
+            });
+        } catch (e) {}
+    };
+    wrap('sampleRate', function (o) {
+        // 闭合后 WebKit 也报 0：先于记录判，否则代造实例会把存的真值漏出来。
+        if (closedOf(o)) { return 0; }
+        return __WC_AD_SR.has(o) ? __WC_AD_SR.get(o) : undefined;
+    });
+    wrap('duration', function (o) {
+        // 闭合后 WebKit 报 null（m_data.audioData 已空），内核报 0。
+        if (closedOf(o)) { return null; }
+        return __WC_AD_DU.has(o) ? __WC_AD_DU.get(o) : undefined;
+    });
+    try {
+        var cd = Object.getOwnPropertyDescriptor(P, 'clone');
+        if (cd && typeof cd.value === 'function' && cd.configurable) {
+            var nativeClone = cd.value;
+            var cf = function () {
+                var r;
+                try {
+                    r = nativeClone.apply(this, arguments);
+                } catch (ec) {
+                    // 闭合态：WebKit 报 `AudioData is detached`，内核那句带
+                    // `Failed to execute 'clone' on 'AudioData':` 前缀和另一句
+                    // 措辞。别的不动。
+                    if (ec && ec.name === 'InvalidStateError') {
+                        throw new DOMException('AudioData is detached',
+                                               'InvalidStateError');
+                    }
+                    throw ec;
+                }
+                try {
+                    if (__WC_AD_SR.has(this)) { __WC_AD_SR.set(r, __WC_AD_SR.get(this)); }
+                    if (__WC_AD_DU.has(this)) { __WC_AD_DU.set(r, __WC_AD_DU.get(this)); }
+                } catch (e9) {}
+                return r;
+            };
+            var cm;
+            try { cm = __maskNative(cf, 'clone'); } catch (e10) { cm = cf; }
+            Object.defineProperty(P, 'clone', {
+                value: cm,
+                writable: cd.writable !== false,
+                enumerable: cd.enumerable,
+                configurable: cd.configurable,
+            });
+        }
+    } catch (e8) {}
 };
 var __wcDataTaken = function (C) {
     // 幂等：SW 的 defer 安装器会反复重跑整层，第二次再把 Proxy 套在 Proxy 上
@@ -3891,10 +4160,29 @@ var __wcPatchDataCtors = function () {
                     try {
                         made = Reflect.construct(C, use, t);
                     } catch (e) {
-                        // 翻译用的是**委托出去的那份参数**：chunk 那两类交出去
-                        // 的是干净字典，数值成员要回读就落在这份 plain 对象上，
-                        // 不会再碰页面原始的 getter。
-                        throw __wcDataMsg(name, e, use) || e;
+                        // F-206：WebKit 只要求 f32 sampleRate > 0，内核还要求
+                        // 3000..768000。落在这条缝里的参数（1e-6、0.9、2999.9）
+                        // 换一份内核肯收的替身重造，真值由 getter 回读。
+                        var ad = null;
+                        if (name === 'AudioData'
+                                && spec.order === __WC_DATA.AudioData.order
+                                && e && e.name === 'NotSupportedError'
+                                && String(e.message || '').indexOf(
+                                    'sampleRate is outside of supported implementation limits') >= 0) {
+                            ad = __wcAdRetry(use);
+                            made = Reflect.construct(C, ad.use, t);
+                        } else {
+                            // 翻译用的是**委托出去的那份参数**：chunk 那两类交出去
+                            // 的是干净字典，数值成员要回读就落在这份 plain 对象上，
+                            // 不会再碰页面原始的 getter。
+                            throw __wcDataMsg(name, e, use) || e;
+                        }
+                        if (ad) {
+                            try {
+                                __WC_AD_SR.set(made, ad.rec.sr);
+                                __WC_AD_DU.set(made, ad.rec.du);
+                            } catch (e7) {}
+                        }
                     }
                     // Blink 造得出来、WebKit 造不出来的那几种格式（高位深、
                     // I422/I444、色度平面奇数偏移）在这里补判，判中就先关实例
@@ -3928,6 +4216,7 @@ var __wcPatchDataCtors = function () {
             });
             try { __maskNative(out, name, null, true); } catch (e2) {}
             if (name === 'VideoFrame') { __wcVfGetters(C.prototype); }
+            if (name === 'AudioData') { __wcAdGetters(C.prototype); }
             var gd = Object.getOwnPropertyDescriptor(self, name) || {};
             try {
                 Object.defineProperty(self, name, {
