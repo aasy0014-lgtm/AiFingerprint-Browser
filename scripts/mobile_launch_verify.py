@@ -2816,6 +2816,78 @@ STATE_JS = """async () => {
                         codedHeight: 7}); v.close();
                         return v.allocationSize({planeIndex: 0}); });
                 }
+                // F-229②：图像形的 colorSpace / format 按源类型分叉。HTML
+                // `<canvas>` 源 WebKit 不填色域（四个成员全 null）且忽略显式
+                // 传入的 colorSpace；OffscreenCanvas 源色域一致但 format 是
+                // BGRA（Blink 给 RGBA）。派生形与 clone 都沿袭源。
+                out.Vd = {};
+                if (typeof V !== 'function') {
+                    out.Vd = 'absent';
+                } else {
+                    const cvs = (w, h) => {
+                        const c = document.createElement('canvas');
+                        c.width = w; c.height = h;
+                        c.getContext('2d').fillRect(0, 0, w, h);
+                        return c;
+                    };
+                    const ocs = (w, h) => {
+                        const c = new OffscreenCanvas(w, h);
+                        c.getContext('2d').fillRect(0, 0, w, h);
+                        return c;
+                    };
+                    const CSS = (c) => '[' + c.primaries + '|' + c.transfer
+                        + '|' + c.matrix + '|' + c.fullRange + ']';
+                    t('Vd', 'html_cs', () => {
+                        const v = new V(cvs(8, 8), {timestamp: 0});
+                        const r = CSS(v.colorSpace) + ' ' + v.format;
+                        v.close(); return r; });
+                    t('Vd', 'html_cs_exp', () => {
+                        const v = new V(cvs(8, 8), {timestamp: 0,
+                            colorSpace: {primaries: 'bt470bg',
+                                transfer: 'smpte170m', matrix: 'bt470bg',
+                                fullRange: true}});
+                        const r = CSS(v.colorSpace); v.close(); return r; });
+                    t('Vd', 'oc_cs', () => {
+                        const v = new V(ocs(8, 8), {timestamp: 0});
+                        const r = CSS(v.colorSpace) + ' ' + v.format;
+                        v.close(); return r; });
+                    t('Vd', 'buf_cs', () => {
+                        const v = new V(u8n(1 << 20), {format: 'I420',
+                            codedWidth: 8, codedHeight: 8, timestamp: 0});
+                        const r = CSS(v.colorSpace); v.close(); return r; });
+                    t('Vd', 'buf_cs_exp', () => {
+                        const v = new V(u8n(1 << 20), {format: 'I420',
+                            codedWidth: 8, codedHeight: 8, timestamp: 0,
+                            colorSpace: {primaries: 'bt470bg',
+                                transfer: 'smpte170m', matrix: 'bt470bg',
+                                fullRange: true}});
+                        const r = CSS(v.colorSpace); v.close(); return r; });
+                    t('Vd', 'html_chain', () => {
+                        const v0 = new V(cvs(8, 8), {timestamp: 0});
+                        const v1 = new V(v0, {});
+                        const r = CSS(v1.colorSpace) + ' ' + v1.format;
+                        v1.close(); v0.close(); return r; });
+                    t('Vd', 'oc_chain', () => {
+                        const v0 = new V(ocs(8, 8), {timestamp: 0});
+                        const v1 = new V(v0, {});
+                        const r = CSS(v1.colorSpace) + ' ' + v1.format;
+                        v1.close(); v0.close(); return r; });
+                    t('Vd', 'html_clone', () => {
+                        const v0 = new V(cvs(8, 8), {timestamp: 0});
+                        const c = v0.clone();
+                        const r = CSS(c.colorSpace) + ' ' + c.format;
+                        c.close(); v0.close(); return r; });
+                    t('Vd', 'oc_clone', () => {
+                        const v0 = new V(ocs(8, 8), {timestamp: 0});
+                        const c = v0.clone();
+                        const r = CSS(c.colorSpace) + ' ' + c.format;
+                        c.close(); v0.close(); return r; });
+                    t('Vd', 'html_9x7', () => {
+                        const v = new V(cvs(9, 7), {timestamp: 0});
+                        const r = v.format + ' ' + v.codedWidth + 'x'
+                            + v.codedHeight;
+                        v.close(); return r; });
+                }
                 // F-208：图像形 VideoFrameInit 的两个数值成员。WebKit 不带
                 // [EnforceRange]（'x'/Infinity→0、-1 回绕、1e20 模 2^64），Blink
                 // 按安全整数校；且 WebKit 存进去的 timestamp 是 MediaTime 往返
@@ -4270,6 +4342,39 @@ try {
     + ' var v = cmk({codedWidth: 9, codedHeight: 7}); v.close();'
     + ' return v.allocationSize({planeIndex: 0}); });'
     + ' }'
+    // Worker 作用域没有 `document`，HTML `<canvas>` 源造不出来——Vd 组在这里
+    // 只量 OffscreenCanvas 与 buffer 两种源，页面侧的 html_* 行由页面断言管。
+    + ' out.Vd = {};'
+    + ' if (typeof V !== "function") { out.Vd = "absent"; }'
+    + ' else {'
+    + ' var ocs = function (w, h) { var c = new OffscreenCanvas(w, h);'
+    + ' c.getContext("2d").fillRect(0, 0, w, h); return c; };'
+    + ' var CSS = function (c) { return "[" + c.primaries + "|" + c.transfer'
+    + ' + "|" + c.matrix + "|" + c.fullRange + "]"; };'
+    + ' t("Vd", "oc_cs", function () {'
+    + ' var v = new V(ocs(8, 8), {timestamp: 0});'
+    + ' var r = CSS(v.colorSpace) + " " + v.format; v.close(); return r; });'
+    + ' t("Vd", "buf_cs", function () {'
+    + ' var v = new V(u8n(1 << 20), {format: "I420", codedWidth: 8,'
+    + ' codedHeight: 8, timestamp: 0});'
+    + ' var r = CSS(v.colorSpace); v.close(); return r; });'
+    + ' t("Vd", "buf_cs_exp", function () {'
+    + ' var v = new V(u8n(1 << 20), {format: "I420", codedWidth: 8,'
+    + ' codedHeight: 8, timestamp: 0,'
+    + ' colorSpace: {primaries: "bt470bg", transfer: "smpte170m",'
+    + ' matrix: "bt470bg", fullRange: true}});'
+    + ' var r = CSS(v.colorSpace); v.close(); return r; });'
+    + ' t("Vd", "oc_chain", function () {'
+    + ' var v0 = new V(ocs(8, 8), {timestamp: 0});'
+    + ' var v1 = new V(v0, {});'
+    + ' var r = CSS(v1.colorSpace) + " " + v1.format;'
+    + ' v1.close(); v0.close(); return r; });'
+    + ' t("Vd", "oc_clone", function () {'
+    + ' var v0 = new V(ocs(8, 8), {timestamp: 0});'
+    + ' var c = v0.clone();'
+    + ' var r = CSS(c.colorSpace) + " " + c.format;'
+    + ' c.close(); v0.close(); return r; });'
+    + ' }'
     + ' out.Vn = {};'
     + ' if (typeof V !== "function") { out.Vn = "absent"; }'
     + ' else {'
@@ -5049,6 +5154,39 @@ try {
     + ' t("Vc", "as_closed", function () {'
     + ' var v = cmk({codedWidth: 9, codedHeight: 7}); v.close();'
     + ' return v.allocationSize({planeIndex: 0}); });'
+    + ' }'
+    // Worker 作用域没有 `document`，HTML `<canvas>` 源造不出来——Vd 组在这里
+    // 只量 OffscreenCanvas 与 buffer 两种源，页面侧的 html_* 行由页面断言管。
+    + ' out.Vd = {};'
+    + ' if (typeof V !== "function") { out.Vd = "absent"; }'
+    + ' else {'
+    + ' var ocs = function (w, h) { var c = new OffscreenCanvas(w, h);'
+    + ' c.getContext("2d").fillRect(0, 0, w, h); return c; };'
+    + ' var CSS = function (c) { return "[" + c.primaries + "|" + c.transfer'
+    + ' + "|" + c.matrix + "|" + c.fullRange + "]"; };'
+    + ' t("Vd", "oc_cs", function () {'
+    + ' var v = new V(ocs(8, 8), {timestamp: 0});'
+    + ' var r = CSS(v.colorSpace) + " " + v.format; v.close(); return r; });'
+    + ' t("Vd", "buf_cs", function () {'
+    + ' var v = new V(u8n(1 << 20), {format: "I420", codedWidth: 8,'
+    + ' codedHeight: 8, timestamp: 0});'
+    + ' var r = CSS(v.colorSpace); v.close(); return r; });'
+    + ' t("Vd", "buf_cs_exp", function () {'
+    + ' var v = new V(u8n(1 << 20), {format: "I420", codedWidth: 8,'
+    + ' codedHeight: 8, timestamp: 0,'
+    + ' colorSpace: {primaries: "bt470bg", transfer: "smpte170m",'
+    + ' matrix: "bt470bg", fullRange: true}});'
+    + ' var r = CSS(v.colorSpace); v.close(); return r; });'
+    + ' t("Vd", "oc_chain", function () {'
+    + ' var v0 = new V(ocs(8, 8), {timestamp: 0});'
+    + ' var v1 = new V(v0, {});'
+    + ' var r = CSS(v1.colorSpace) + " " + v1.format;'
+    + ' v1.close(); v0.close(); return r; });'
+    + ' t("Vd", "oc_clone", function () {'
+    + ' var v0 = new V(ocs(8, 8), {timestamp: 0});'
+    + ' var c = v0.clone();'
+    + ' var r = CSS(c.colorSpace) + " " + c.format;'
+    + ' c.close(); v0.close(); return r; });'
     + ' }'
     + ' out.Vn = {};'
     + ' if (typeof V !== "function") { out.Vn = "absent"; }'
@@ -7943,6 +8081,23 @@ async def main() -> int:
                 "as_def": "ok:103",
                 "as_closed": "InvalidStateError|VideoFrame is detached",
             },
+            # 第八十八轮（F-209）：图像形 VideoFrame 的 colorSpace 与 format
+            # 按源类型分叉。HTML `<canvas>` 源 WebKit 四个成员全 null（显式
+            # 传入的 colorSpace 也被忽略）、format 是 BGRA；OffscreenCanvas
+            # 源色域与 Blink 一致但 format 也是 BGRA。10 行逐字来自 WebKit
+            # 26.5 实测（js_gate_cs.js）。
+            "Vd": {
+                "html_cs": "ok:[null|null|null|null] BGRA",
+                "html_cs_exp": "ok:[null|null|null|null]",
+                "oc_cs": "ok:[bt709|iec61966-2-1|rgb|true] BGRA",
+                "buf_cs": "ok:[bt709|bt709|bt709|false]",
+                "buf_cs_exp": "ok:[bt470bg|smpte170m|bt470bg|true]",
+                "html_chain": "ok:[null|null|null|null] BGRA",
+                "oc_chain": "ok:[bt709|iec61966-2-1|rgb|true] BGRA",
+                "html_clone": "ok:[null|null|null|null] BGRA",
+                "oc_clone": "ok:[bt709|iec61966-2-1|rgb|true] BGRA",
+                "html_9x7": "ok:BGRA 9x7",
+            },
             "Vi": {
                 "alphaBad": "TypeError|Type error",
                 "dhOnly": "TypeError|VideoFrameInit is not valid",
@@ -8031,14 +8186,23 @@ async def main() -> int:
         }
         # Ad / At 都挂在 AudioData 上，iOS 26 之前整个接口不存在。
         _WC_VAL_GATE26 = ("Ad", "At")
+        # Worker 作用域没有 `document`，造不出 HTML `<canvas>` 源，Vd 组在
+        # Worker 里只回这几个键；页面侧仍是全 10 行。
+        _WC_VAL_WK_SUBSET = {
+            "Vd": {k: v for k, v in _WC_VAL_ROWS["Vd"].items()
+                   if not k.startswith("html_")},
+        }
 
-        def _wc_val_rows_ok(rows):
+        def _wc_val_rows_ok(rows, worker=False):
             """rows：某作用域采集到的 {Ad|Vb|Vi: {...}|"absent"}，见 wcVal/wkVal。
             AudioData 在 iOS 26 之前整个接口都不存在（补建表也不造它），那一组
-            必须是 absent；Vb/Vi 走 VideoFrame，各版本都在。"""
+            必须是 absent；Vb/Vi 走 VideoFrame，各版本都在。worker=True 时
+            Vd 组按 _WC_VAL_WK_SUBSET 比（Worker 没有 `document`）。"""
             if not isinstance(rows, dict):
                 return False
             for name, want in _WC_VAL_ROWS.items():
+                if worker and name in _WC_VAL_WK_SUBSET:
+                    want = _WC_VAL_WK_SUBSET[name]
                 got = rows.get(name)
                 if name in _WC_VAL_GATE26 and not _ios_at_least(26):
                     if got != "absent":
@@ -8341,7 +8505,7 @@ async def main() -> int:
             "页面：数据类构造器有效性层文案 == WebKit（F-205）": (
                 _wc_val_rows_ok((state.get("addMembers") or {}).get("wcVal"))),
             "Worker：数据类构造器有效性层文案 == WebKit（F-205）": (
-                _wc_val_rows_ok(wk_main.get("wkVal"))),
+                _wc_val_rows_ok(wk_main.get("wkVal"), worker=True)),
             # 第八十二轮：图像形 VideoFrame 的两个数值成员（接受域 + MediaTime
             # 往返回读 + 沿袭 + clone）。Vn 组随 Vb/Vi 一起过，见 _WC_VAL_ROWS。
             "页面：图像形 VideoFrame 数值成员 == WebKit（F-208）": (
@@ -8357,6 +8521,15 @@ async def main() -> int:
             "Worker：VideoFrame coded 尺寸与 rect 面 == WebKit（F-229）": (
                 isinstance(wk_main.get("wkVal"), dict)
                 and wk_main["wkVal"].get("Vc") == _WC_VAL_ROWS["Vc"]),
+            # 第八十八轮（F-209）：canvas 源的 colorSpace（全 null）与 format
+            # （BGRA）。Vd 组随 Vb/Vi 一起过，见 _WC_VAL_ROWS。
+            "页面：VideoFrame colorSpace 与 canvas 源 format == WebKit（F-209）": (
+                isinstance((state.get("addMembers") or {}).get("wcVal"), dict)
+                and (state.get("addMembers") or {})["wcVal"].get("Vd")
+                == _WC_VAL_ROWS["Vd"]),
+            "Worker：VideoFrame colorSpace 与 canvas 源 format == WebKit（F-209）": (
+                isinstance(wk_main.get("wkVal"), dict)
+                and wk_main["wkVal"].get("Vd") == _WC_VAL_WK_SUBSET["Vd"]),
             # 第八十二轮：`AudioDataCopyToOptions`（allocationSize 可省 +
             # 四类异常措辞 + arity）。At 组同样随 Vb/Vi 一起过，见 _WC_VAL_ROWS。
             # AudioData 在 iOS 26 之前整个接口不存在，低版本档必须读到 absent

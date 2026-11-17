@@ -4282,6 +4282,13 @@ var __wcVfGetters = function (P) {
                     if (__WC_VF_CW.has(this)) {
                         __WC_VF_CW.set(r, __WC_VF_CW.get(this));
                     }
+                    // F-209①②：colorSpace / format 的记录跟着 clone 走。
+                    if (__WC_VF_CS.has(this)) {
+                        __WC_VF_CS.set(r, __WC_VF_CS.get(this));
+                    }
+                    if (__WC_VF_OF.has(this)) {
+                        __WC_VF_OF.set(r, __WC_VF_OF.get(this));
+                    }
                 } catch (e9) {}
                 return r;
             };
@@ -4441,6 +4448,77 @@ var __wcPatchVfCopy = function () {
         } catch (e2) {}
     } catch (e) {}
 };
+// F-209①②：图像形 `colorSpace` / `format` 的两个源类型差。
+//   · HTML `<canvas>` 源：WebKit 的 canvas 路径**不填** colorSpace，读回的是
+//     默认构造的 `PlatformVideoColorSpace`（四个成员全 null）；而且显式传的
+//     `colorSpace` 也被忽略。Blink 回 bt709/iec61966-2-1/rgb/true。
+//   · `OffscreenCanvas` 源：色域两侧一致，但 WebKit 给 `format = BGRA`、Blink
+//     给 `RGBA`。
+// 两个都用「记录 + getter 回读」实现：记录挂在 `__WC_VF_CS`（值）与
+// `__WC_VF_OF`（format）上，clone 跟着搬、派生形从源搬（WebKit 的派生路径
+// 复制 m_data，两者都沿袭）。
+var __WC_VF_CS = new WeakMap();   // 实例 -> colorSpace 的替身（或 null 标记）
+var __WC_VF_OF = new WeakMap();   // 实例 -> format 字符串
+// 是不是 HTML `<canvas>`（不是 OffscreenCanvas）。
+var __wcVfIsHtmlCanvas = function (s) {
+    try {
+        if (!s || typeof s !== 'object') { return false; }
+        if (typeof self.HTMLCanvasElement !== 'function'
+                || !(s instanceof self.HTMLCanvasElement)) { return false; }
+        return true;
+    } catch (e) { return false; }
+};
+// 空色域的替身：`new VideoColorSpace()` 两侧都回四个 null，是真实对象，
+// `instanceof` 与 `Object.prototype.toString` 都天然对。
+var __wcVfEmptyCS = function () {
+    try {
+        var C = self.VideoColorSpace;
+        if (typeof C !== 'function') { return null; }
+        return new C();
+    } catch (e) { return null; }
+};
+var __wcPatchVfColor = function () {
+    if (!D || !D.ios) { return; }
+    try {
+        var V = self.VideoFrame;
+        var P = V && V.prototype;
+        if (!P) { return; }
+        var pd = Object.getOwnPropertyDescriptor(P, 'colorSpace');
+        var fd = Object.getOwnPropertyDescriptor(P, 'format');
+        if (!pd || typeof pd.get !== 'function') { return; }
+        if (pd.get.__wcVfColor) { return; }
+        var nCS = pd.get, nFmt = (fd && typeof fd.get === 'function') ? fd.get : null;
+        var csGet = function () {
+            var v;
+            try { v = __WC_VF_CS.get(this); } catch (e) { return nCS.call(this); }
+            if (v === undefined) { return nCS.call(this); }
+            return v;
+        };
+        csGet.__wcVfColor = 1;
+        try {
+            Object.defineProperty(P, 'colorSpace', {
+                get: __maskNative(csGet, 'get colorSpace'),
+                enumerable: pd.enumerable,
+                configurable: pd.configurable,
+            });
+        } catch (e1) {}
+        if (!nFmt) { return; }
+        var fmtGet = function () {
+            var v;
+            try { v = __WC_VF_OF.get(this); } catch (e) { return nFmt.call(this); }
+            if (v === undefined) { return nFmt.call(this); }
+            return v;
+        };
+        fmtGet.__wcVfColor = 1;
+        try {
+            Object.defineProperty(P, 'format', {
+                get: __maskNative(fmtGet, 'get format'),
+                enumerable: fd.enumerable,
+                configurable: fd.configurable,
+            });
+        } catch (e2) {}
+    } catch (e) {}
+};
 var __wcPatchDataCtors = function () {
     if (!D || !D.ios) { return; }
     Object.keys(__WC_DATA).forEach(function (name) {
@@ -4517,6 +4595,33 @@ var __wcPatchDataCtors = function () {
                         }
                         try {
                             if (cwr) { __WC_VF_CW.set(made, cwr); }
+                            // F-209①②：源是 HTML `<canvas>` 时空色域；源是
+                            // OffscreenCanvas 时 format 记成 BGRA。派生形沿袭源
+                            // 的记录（WebKit 的派生路径复制 m_data）。
+                            var src0 = use[0];
+                            var csV, ofV;
+                            if (__wcVfIsHtmlCanvas(src0)) {
+                                csV = __wcVfEmptyCS();
+                            } else if (!__wcIsBufSrc(src0)) {
+                                try { csV = __WC_VF_CS.get(src0); } catch (e9) {}
+                            }
+                            if (csV !== undefined && csV !== null) {
+                                __WC_VF_CS.set(made, csV);
+                            }
+                            try { ofV = __WC_VF_OF.get(src0); } catch (e10) {}
+                            if (ofV === undefined && !__wcIsBufSrc(src0)
+                                    && src0 && typeof src0 === 'object') {
+                                var sfmt;
+                                try { sfmt = String(made.format); }
+                                catch (e11) { sfmt = null; }
+                                // OffscreenCanvas 源在 WebKit 走 BGRA；HTML
+                                // canvas 源两侧本来就都是 BGRA，不用改。
+                                if (sfmt === 'RGBA'
+                                        && !__wcVfIsHtmlCanvas(src0)) {
+                                    ofV = 'BGRA';
+                                }
+                            }
+                            if (ofV !== undefined) { __WC_VF_OF.set(made, ofV); }
                             if (pend) {
                                 __WC_VF_PT.set(made, pend.pt);
                                 __WC_VF_DU.set(made, pend.du);
@@ -18494,6 +18599,7 @@ __SVG_SRC__
                 try { __wcPatchMembers(); } catch (e) {}
                 try { __wcPatchDataCtors(); } catch (e) {}
                 try { __wcPatchVfCopy(); } catch (e) {}
+                try { __wcPatchVfColor(); } catch (e) {}
                 try { __wcPatchAudioCopy(); } catch (e) {}
                 // ---- mediaCapabilities 原型方法（F-135）----
                 // 构造器/实例/属性面保持原生（SameObject 与 Illegal constructor
@@ -26033,6 +26139,7 @@ __MC_SRC__
             try { __wcPatchMembers(); } catch (e) {}
             try { __wcPatchDataCtors(); } catch (e) {}
             try { __wcPatchVfCopy(); } catch (e) {}
+            try { __wcPatchVfColor(); } catch (e) {}
             try { __wcPatchAudioCopy(); } catch (e) {}
             // mediaCapabilities 原型方法（F-135）：MediaCapabilities 在
             // `Exposed=(Window,DedicatedWorker)` 里，WorkerNavigator 也有该属性。
@@ -27037,6 +27144,7 @@ __WT_SRC__
     try { __wcPatchMembers(); } catch (e) {}
     try { __wcPatchDataCtors(); } catch (e) {}
     try { __wcPatchVfCopy(); } catch (e) {}
+    try { __wcPatchVfColor(); } catch (e) {}
     try { __wcPatchAudioCopy(); } catch (e) {}
     // ---- 构造器文案的本层接管（F-133 延伸）----
     // WebCodecs 四个与 NavigationPreloadManager 是内核在「Worker 首脚本开始」
