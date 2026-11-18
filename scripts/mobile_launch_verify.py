@@ -3075,6 +3075,98 @@ STATE_JS = """async () => {
                         const v0 = new V(c, {timestamp: 0}); v0.close();
                         return gs(v0, {}); });
                 }
+                // F-204①：`configure` / `flush` 之后的第一块必须是
+                // `type: 'key'`。WebKit 只有一个 `m_isKeyChunkRequired` 标志
+                // （不看载荷、不看 config 有没有 description），Blink 多两道
+                // 同步门。22 行逐字来自 WebKit 26.5 实测（js_f204a7/a8.js）。
+                out.Vh = {};
+                if (typeof self.VideoDecoder !== 'function') {
+                    out.Vh = 'absent';
+                } else {
+                    const VD = self.VideoDecoder;
+                    const vdesc = new Uint8Array([1, 0x42, 0xE0, 0x1E,
+                        0xFF, 0xE1, 0x00, 0x04, 0x67, 0x42, 0xE0, 0x1E,
+                        0x01, 0x00, 0x04, 0x68, 0xCE, 0x3C, 0x80]);
+                    const vcfg = (o) => Object.assign({codec: 'avc1.42E01E',
+                        codedWidth: 16, codedHeight: 16,
+                        description: vdesc}, o || {});
+                    const vpay = new Uint8Array([0x10, 0x00, 0x00, 0x9d,
+                        0x01, 0x2a]);
+                    const vc = (o) => new EncodedVideoChunk(Object.assign(
+                        {type: 'key', timestamp: 0, data: vpay}, o || {}));
+                    const vmk = (cfg) => {
+                        const d = new VD({output: () => {},
+                            error: () => {}});
+                        if (cfg) { d.configure(cfg); }
+                        return d;
+                    };
+                    t('Vh', 'k_desc', () => vmk(vcfg()).decode(vc()));
+                    t('Vh', 'd_desc', () => vmk(vcfg())
+                        .decode(vc({type: 'delta'})));
+                    t('Vh', 'd_nodesc', () => vmk(vcfg({description: undefined}))
+                        .decode(vc({type: 'delta'})));
+                    t('Vh', 'k_nodesc', () => vmk(vcfg({description: undefined}))
+                        .decode(vc()));
+                    t('Vh', 'k_then_badkey', () => { const d = vmk(vcfg());
+                        d.decode(vc()); return d.decode(vc({timestamp: 1})); });
+                    t('Vh', 'k_then_delta', () => { const d = vmk(vcfg());
+                        d.decode(vc());
+                        return d.decode(vc({type: 'delta', timestamp: 1})); });
+                    t('Vh', 'vp8_k', () => vmk({codec: 'vp8', codedWidth: 16,
+                        codedHeight: 16}).decode(vc()));
+                    t('Vh', 'vp8_d', () => vmk({codec: 'vp8', codedWidth: 16,
+                        codedHeight: 16}).decode(vc({type: 'delta'})));
+                    t('Vh', 'vp8_k_badk', () => {
+                        const d = vmk({codec: 'vp8', codedWidth: 16,
+                            codedHeight: 16});
+                        d.decode(vc()); return d.decode(vc({timestamp: 1})); });
+                    t('Vh', 'flush_d', () => { const d = vmk(vcfg());
+                        d.decode(vc()); d.flush();
+                        return d.decode(vc({type: 'delta', timestamp: 1})); });
+                    t('Vh', 'reset_d', () => { const d = vmk(vcfg());
+                        d.decode(vc()); d.reset();
+                        return d.decode(vc({type: 'delta', timestamp: 1})); });
+                    t('Vh', 'recfg_d', () => { const d = vmk(vcfg());
+                        d.decode(vc()); d.configure(vcfg());
+                        return d.decode(vc({type: 'delta', timestamp: 1})); });
+                    t('Vh', 'gate_vs_type', () => vmk(vcfg()).decode({}));
+                    t('Vh', 'gate_vs_noarg', () => vmk(vcfg()).decode());
+                    t('Vh', 'uncfg_vs_type', () => vmk(null).decode({}));
+                    t('Vh', 'closed_delta', () => { const d = vmk(vcfg());
+                        d.close(); return d.decode(vc({type: 'delta'})); });
+                    t('Vh', 'closed_vs_type', () => { const d = vmk(vcfg());
+                        d.close(); return d.decode({}); });
+                    t('Vh', 'flush_gate_sync', () => { const d = vmk(vcfg());
+                        d.decode(vc()); d.flush();
+                        return d.decode(vc({type: 'delta', timestamp: 1})); });
+                    t('Vh', 'k_close_d', () => { const d = vmk(vcfg());
+                        d.decode(vc()); d.close();
+                        return d.decode(vc({type: 'delta'})); });
+                    if (typeof self.AudioDecoder !== 'function') {
+                        out.Vh.ad_delta = 'absent';
+                        out.Vh.ad_key = 'absent';
+                        out.Vh.ad_flush_d = 'absent';
+                    } else {
+                        const AD = self.AudioDecoder;
+                        const amk = () => {
+                            const d = new AD({output: () => {},
+                                error: () => {}});
+                            d.configure({codec: 'opus', sampleRate: 48000,
+                                numberOfChannels: 2});
+                            return d;
+                        };
+                        const ac = (t2) => new EncodedAudioChunk({type: t2,
+                            timestamp: 0,
+                            data: new Uint8Array([0xf8, 0xff, 0xfe])});
+                        t('Vh', 'ad_delta', () => amk().decode(ac('delta')));
+                        t('Vh', 'ad_key', () => amk().decode(ac('key')));
+                        t('Vh', 'ad_flush_d', () => { const d = amk();
+                            d.decode(ac('key')); d.flush();
+                            return d.decode(new EncodedAudioChunk({
+                                type: 'delta', timestamp: 1,
+                                data: new Uint8Array([0xf8, 0xff, 0xfe])})); });
+                    }
+                }
                 // F-208：图像形 VideoFrameInit 的两个数值成员。WebKit 不带
                 // [EnforceRange]（'x'/Infinity→0、-1 回绕、1e20 模 2^64），Blink
                 // 按安全整数校；且 WebKit 存进去的 timestamp 是 MediaTime 往返
@@ -4678,6 +4770,82 @@ try {
     + ' t("Vg", "oc_nots", function () {'
     + ' return gs(new OffscreenCanvas(0, 0), {}); });'
     + ' }'
+    + ' out.Vh = {};'
+    + ' if (typeof self.VideoDecoder !== "function") { out.Vh = "absent"; }'
+    + ' else {'
+    + ' var VD = self.VideoDecoder;'
+    + ' var vdesc = new Uint8Array([1, 0x42, 0xE0, 0x1E, 0xFF, 0xE1,'
+    + ' 0x00, 0x04, 0x67, 0x42, 0xE0, 0x1E, 0x01, 0x00, 0x04, 0x68, 0xCE,'
+    + ' 0x3C, 0x80]);'
+    + ' var vpay = new Uint8Array([0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a]);'
+    + ' var vcfg = function (o) {'
+    + ' return asg({codec: "avc1.42E01E", codedWidth: 16, codedHeight: 16,'
+    + ' description: vdesc}, o || {}); };'
+    + ' var vc = function (o) { return new EncodedVideoChunk('
+    + ' asg({type: "key", timestamp: 0, data: vpay}, o || {})); };'
+    + ' var vmk = function (cfg) { var d = new VD({output: function () {},'
+    + ' error: function () {}}); if (cfg) { d.configure(cfg); } return d; };'
+    + ' t("Vh", "k_desc", function () { return vmk(vcfg()).decode(vc()); });'
+    + ' t("Vh", "d_desc", function () {'
+    + ' return vmk(vcfg()).decode(vc({type: "delta"})); });'
+    + ' t("Vh", "d_nodesc", function () {'
+    + ' return vmk(vcfg({description: undefined}))'
+    + '.decode(vc({type: "delta"})); });'
+    + ' t("Vh", "k_nodesc", function () {'
+    + ' return vmk(vcfg({description: undefined})).decode(vc()); });'
+    + ' t("Vh", "k_then_badkey", function () { var d = vmk(vcfg());'
+    + ' d.decode(vc()); return d.decode(vc({timestamp: 1})); });'
+    + ' t("Vh", "k_then_delta", function () { var d = vmk(vcfg());'
+    + ' d.decode(vc()); return d.decode(vc({type: "delta", timestamp: 1})); });'
+    + ' t("Vh", "vp8_k", function () {'
+    + ' return vmk({codec: "vp8", codedWidth: 16, codedHeight: 16})'
+    + '.decode(vc()); });'
+    + ' t("Vh", "vp8_d", function () {'
+    + ' return vmk({codec: "vp8", codedWidth: 16, codedHeight: 16})'
+    + '.decode(vc({type: "delta"})); });'
+    + ' t("Vh", "vp8_k_badk", function () { var d = vmk({codec: "vp8",'
+    + ' codedWidth: 16, codedHeight: 16}); d.decode(vc());'
+    + ' return d.decode(vc({timestamp: 1})); });'
+    + ' t("Vh", "flush_d", function () { var d = vmk(vcfg()); d.decode(vc());'
+    + ' d.flush(); return d.decode(vc({type: "delta", timestamp: 1})); });'
+    + ' t("Vh", "reset_d", function () { var d = vmk(vcfg()); d.decode(vc());'
+    + ' d.reset(); return d.decode(vc({type: "delta", timestamp: 1})); });'
+    + ' t("Vh", "recfg_d", function () { var d = vmk(vcfg()); d.decode(vc());'
+    + ' d.configure(vcfg());'
+    + ' return d.decode(vc({type: "delta", timestamp: 1})); });'
+    + ' t("Vh", "gate_vs_type", function () { return vmk(vcfg()).decode({}); });'
+    + ' t("Vh", "gate_vs_noarg", function () { return vmk(vcfg()).decode(); });'
+    + ' t("Vh", "uncfg_vs_type", function () {'
+    + ' return vmk(null).decode({}); });'
+    + ' t("Vh", "closed_delta", function () { var d = vmk(vcfg()); d.close();'
+    + ' return d.decode(vc({type: "delta"})); });'
+    + ' t("Vh", "closed_vs_type", function () { var d = vmk(vcfg());'
+    + ' d.close(); return d.decode({}); });'
+    + ' t("Vh", "flush_gate_sync", function () { var d = vmk(vcfg());'
+    + ' d.decode(vc()); d.flush();'
+    + ' return d.decode(vc({type: "delta", timestamp: 1})); });'
+    + ' t("Vh", "k_close_d", function () { var d = vmk(vcfg());'
+    + ' d.decode(vc()); d.close();'
+    + ' return d.decode(vc({type: "delta"})); });'
+    + ' if (typeof self.AudioDecoder !== "function") {'
+    + ' out.Vh.ad_delta = "absent"; out.Vh.ad_key = "absent";'
+    + ' out.Vh.ad_flush_d = "absent";'
+    + ' } else {'
+    + ' var AD = self.AudioDecoder;'
+    + ' var amk = function () { var d = new AD({output: function () {},'
+    + ' error: function () {}}); d.configure({codec: "opus",'
+    + ' sampleRate: 48000, numberOfChannels: 2}); return d; };'
+    + ' var ac = function (ty) { return new EncodedAudioChunk({type: ty,'
+    + ' timestamp: 0, data: new Uint8Array([0xf8, 0xff, 0xfe])}); };'
+    + ' t("Vh", "ad_delta", function () {'
+    + ' return amk().decode(ac("delta")); });'
+    + ' t("Vh", "ad_key", function () { return amk().decode(ac("key")); });'
+    + ' t("Vh", "ad_flush_d", function () { var d = amk();'
+    + ' d.decode(ac("key")); d.flush();'
+    + ' return d.decode(new EncodedAudioChunk({type: "delta", timestamp: 1,'
+    + ' data: new Uint8Array([0xf8, 0xff, 0xfe])})); });'
+    + ' }'
+    + ' }'
     + ' out.Vn = {};'
     + ' if (typeof V !== "function") { out.Vn = "absent"; }'
     + ' else {'
@@ -5606,6 +5774,82 @@ try {
     + ' t("Vg", "oc_1x1", function () { return gs(new OffscreenCanvas(1, 1)); });'
     + ' t("Vg", "oc_nots", function () {'
     + ' return gs(new OffscreenCanvas(0, 0), {}); });'
+    + ' }'
+    + ' out.Vh = {};'
+    + ' if (typeof self.VideoDecoder !== "function") { out.Vh = "absent"; }'
+    + ' else {'
+    + ' var VD = self.VideoDecoder;'
+    + ' var vdesc = new Uint8Array([1, 0x42, 0xE0, 0x1E, 0xFF, 0xE1,'
+    + ' 0x00, 0x04, 0x67, 0x42, 0xE0, 0x1E, 0x01, 0x00, 0x04, 0x68, 0xCE,'
+    + ' 0x3C, 0x80]);'
+    + ' var vpay = new Uint8Array([0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a]);'
+    + ' var vcfg = function (o) {'
+    + ' return asg({codec: "avc1.42E01E", codedWidth: 16, codedHeight: 16,'
+    + ' description: vdesc}, o || {}); };'
+    + ' var vc = function (o) { return new EncodedVideoChunk('
+    + ' asg({type: "key", timestamp: 0, data: vpay}, o || {})); };'
+    + ' var vmk = function (cfg) { var d = new VD({output: function () {},'
+    + ' error: function () {}}); if (cfg) { d.configure(cfg); } return d; };'
+    + ' t("Vh", "k_desc", function () { return vmk(vcfg()).decode(vc()); });'
+    + ' t("Vh", "d_desc", function () {'
+    + ' return vmk(vcfg()).decode(vc({type: "delta"})); });'
+    + ' t("Vh", "d_nodesc", function () {'
+    + ' return vmk(vcfg({description: undefined}))'
+    + '.decode(vc({type: "delta"})); });'
+    + ' t("Vh", "k_nodesc", function () {'
+    + ' return vmk(vcfg({description: undefined})).decode(vc()); });'
+    + ' t("Vh", "k_then_badkey", function () { var d = vmk(vcfg());'
+    + ' d.decode(vc()); return d.decode(vc({timestamp: 1})); });'
+    + ' t("Vh", "k_then_delta", function () { var d = vmk(vcfg());'
+    + ' d.decode(vc()); return d.decode(vc({type: "delta", timestamp: 1})); });'
+    + ' t("Vh", "vp8_k", function () {'
+    + ' return vmk({codec: "vp8", codedWidth: 16, codedHeight: 16})'
+    + '.decode(vc()); });'
+    + ' t("Vh", "vp8_d", function () {'
+    + ' return vmk({codec: "vp8", codedWidth: 16, codedHeight: 16})'
+    + '.decode(vc({type: "delta"})); });'
+    + ' t("Vh", "vp8_k_badk", function () { var d = vmk({codec: "vp8",'
+    + ' codedWidth: 16, codedHeight: 16}); d.decode(vc());'
+    + ' return d.decode(vc({timestamp: 1})); });'
+    + ' t("Vh", "flush_d", function () { var d = vmk(vcfg()); d.decode(vc());'
+    + ' d.flush(); return d.decode(vc({type: "delta", timestamp: 1})); });'
+    + ' t("Vh", "reset_d", function () { var d = vmk(vcfg()); d.decode(vc());'
+    + ' d.reset(); return d.decode(vc({type: "delta", timestamp: 1})); });'
+    + ' t("Vh", "recfg_d", function () { var d = vmk(vcfg()); d.decode(vc());'
+    + ' d.configure(vcfg());'
+    + ' return d.decode(vc({type: "delta", timestamp: 1})); });'
+    + ' t("Vh", "gate_vs_type", function () { return vmk(vcfg()).decode({}); });'
+    + ' t("Vh", "gate_vs_noarg", function () { return vmk(vcfg()).decode(); });'
+    + ' t("Vh", "uncfg_vs_type", function () {'
+    + ' return vmk(null).decode({}); });'
+    + ' t("Vh", "closed_delta", function () { var d = vmk(vcfg()); d.close();'
+    + ' return d.decode(vc({type: "delta"})); });'
+    + ' t("Vh", "closed_vs_type", function () { var d = vmk(vcfg());'
+    + ' d.close(); return d.decode({}); });'
+    + ' t("Vh", "flush_gate_sync", function () { var d = vmk(vcfg());'
+    + ' d.decode(vc()); d.flush();'
+    + ' return d.decode(vc({type: "delta", timestamp: 1})); });'
+    + ' t("Vh", "k_close_d", function () { var d = vmk(vcfg());'
+    + ' d.decode(vc()); d.close();'
+    + ' return d.decode(vc({type: "delta"})); });'
+    + ' if (typeof self.AudioDecoder !== "function") {'
+    + ' out.Vh.ad_delta = "absent"; out.Vh.ad_key = "absent";'
+    + ' out.Vh.ad_flush_d = "absent";'
+    + ' } else {'
+    + ' var AD = self.AudioDecoder;'
+    + ' var amk = function () { var d = new AD({output: function () {},'
+    + ' error: function () {}}); d.configure({codec: "opus",'
+    + ' sampleRate: 48000, numberOfChannels: 2}); return d; };'
+    + ' var ac = function (ty) { return new EncodedAudioChunk({type: ty,'
+    + ' timestamp: 0, data: new Uint8Array([0xf8, 0xff, 0xfe])}); };'
+    + ' t("Vh", "ad_delta", function () {'
+    + ' return amk().decode(ac("delta")); });'
+    + ' t("Vh", "ad_key", function () { return amk().decode(ac("key")); });'
+    + ' t("Vh", "ad_flush_d", function () { var d = amk();'
+    + ' d.decode(ac("key")); d.flush();'
+    + ' return d.decode(new EncodedAudioChunk({type: "delta", timestamp: 1,'
+    + ' data: new Uint8Array([0xf8, 0xff, 0xfe])})); });'
+    + ' }'
     + ' }'
     + ' out.Vn = {};'
     + ' if (typeof V !== "function") { out.Vn = "absent"; }'
@@ -8607,6 +8851,40 @@ async def main() -> int:
                 "vf_closed": "InvalidStateError|VideoFrame is detached",
                 "vf_closed_nots": "InvalidStateError|VideoFrame is detached",
             },
+            # 第九十二轮（F-204①）：`configure` / `flush` 之后的第一块必须是
+            # `type: 'key'`。22 行逐字来自 WebKit 26.5 实测（js_f204a7/a8.js）。
+            # Worker 侧同一份代码、同一张表（WebCodecs 在 Worker 里同样可见）。
+            "Vh": {
+                "k_desc": "ok",
+                "d_desc": "DataError|Key frame is required",
+                "d_nodesc": "DataError|Key frame is required",
+                "k_nodesc": "ok",
+                "k_then_badkey": "ok",
+                "k_then_delta": "ok",
+                "vp8_k": "ok",
+                "vp8_d": "DataError|Key frame is required",
+                "vp8_k_badk": "ok",
+                "flush_d": "DataError|Key frame is required",
+                "reset_d": "InvalidStateError|VideoDecoder is not configured",
+                "recfg_d": "DataError|Key frame is required",
+                "gate_vs_type": "TypeError|Argument 1 ('chunk') to "
+                                "VideoDecoder.decode must be an instance of "
+                                "WebCodecsEncodedVideoChunk",
+                "gate_vs_noarg": "TypeError|Not enough arguments",
+                "uncfg_vs_type": "TypeError|Argument 1 ('chunk') to "
+                                 "VideoDecoder.decode must be an instance of "
+                                 "WebCodecsEncodedVideoChunk",
+                "closed_delta": "InvalidStateError|VideoDecoder is not "
+                                "configured",
+                "closed_vs_type": "TypeError|Argument 1 ('chunk') to "
+                                  "VideoDecoder.decode must be an instance of "
+                                  "WebCodecsEncodedVideoChunk",
+                "flush_gate_sync": "DataError|Key frame is required",
+                "k_close_d": "InvalidStateError|VideoDecoder is not configured",
+                "ad_delta": "DataError|Key frame is required",
+                "ad_key": "ok",
+                "ad_flush_d": "DataError|Key frame is required",
+            },
             "Vi": {
                 "alphaBad": "TypeError|Type error",
                 "dhOnly": "TypeError|VideoFrameInit is not valid",
@@ -8695,6 +8973,16 @@ async def main() -> int:
         }
         # Ad / At 都挂在 AudioData 上，iOS 26 之前整个接口不存在。
         _WC_VAL_GATE26 = ("Ad", "At")
+        # Vh 组里的 ad_* 三行走 AudioDecoder，同样受 26 门控（组本身在更早
+        # 版本就在：VideoDecoder 是 iOS 16.4+）。
+        def _wc_val_vh_rows():
+            """Vh 期望表按版本落值：26 前 AudioDecoder 整个接口不存在，
+            探针那三行读到的是字面 "absent"。"""
+            rows = dict(_WC_VAL_ROWS["Vh"])
+            if not _ios_at_least(26):
+                for k in ("ad_delta", "ad_key", "ad_flush_d"):
+                    rows[k] = "absent"
+            return rows
         # Worker 作用域没有 `document`，造不出 HTML `<canvas>` 源，Vd 组在
         # Worker 里只回这几个键；页面侧仍是全 10 行。
         _WC_VAL_WK_SUBSET = {
@@ -8720,6 +9008,8 @@ async def main() -> int:
                     if got != "absent":
                         return False
                     continue
+                if name == "Vh":
+                    want = _wc_val_vh_rows()
                 if got != want:
                     return False
             return True
@@ -9067,6 +9357,17 @@ async def main() -> int:
             "Worker：VideoFrame 图像源状态门 == WebKit（F-204②）": (
                 isinstance(wk_main.get("wkVal"), dict)
                 and wk_main["wkVal"].get("Vg") == _WC_VAL_WK_SUBSET["Vg"]),
+            # 第九十二轮（F-204①）：configure/flush 之后的第一块必须是 key。
+            # WebKit 只有 m_isKeyChunkRequired 一个标志；Blink 多两道同步门
+            # （AVC/HEVC 缺 description、key 标记但载荷不是关键帧），都是
+            # 「仿真比真机严」，必须放行。ad_* 三行走 AudioDecoder（26 前缺席）。
+            "页面：VideoDecoder key 块门 == WebKit（F-204①）": (
+                isinstance((state.get("addMembers") or {}).get("wcVal"), dict)
+                and (state.get("addMembers") or {})["wcVal"].get("Vh")
+                == _wc_val_vh_rows()),
+            "Worker：VideoDecoder key 块门 == WebKit（F-204①）": (
+                isinstance(wk_main.get("wkVal"), dict)
+                and wk_main["wkVal"].get("Vh") == _wc_val_vh_rows()),
             # 第八十二轮：`AudioDataCopyToOptions`（allocationSize 可省 +
             # 四类异常措辞 + arity）。At 组同样随 Vb/Vi 一起过，见 _WC_VAL_ROWS。
             # AudioData 在 iOS 26 之前整个接口不存在，低版本档必须读到 absent

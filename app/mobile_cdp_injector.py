@@ -5063,10 +5063,23 @@ var __wcWrapConfigure = function (iface, native, probeGet) {
         if (__wcStateOf(probeGet, this) === 'closed') {
             throw __wcStateErr(iface, true);
         }
-        return native.apply(this, arguments);
+        var r = native.apply(this, arguments);
+        // F-204①：configure 之后要等一个 key 块（WebKit 的
+        // m_isKeyChunkRequired）。只在原生接受之后置位——被拒的 configure
+        // 不改状态。编码器没有这个概念（encode 收的是帧，不是 chunk）。
+        if (iface === 'VideoDecoder' || iface === 'AudioDecoder') {
+            try { __WC_NEEDKEY.add(this); } catch (e1) {}
+        }
+        return r;
     };
     return __maskNative(fn, 'configure');
 };
+// F-204①：`configure` / `flush` 之后的第一块必须是 `type: 'key'`。
+// WebKit 的实现里只有一个 `m_isKeyChunkRequired` 标志（configure 与 flush
+// 各置真一次，decode 里判中 key 就置假），**不看载荷、不看 config 有没有
+// description**。Blink 多两道同步门：AVC/HEVC 缺 description 直接拒、key
+// 标记但载荷不是关键帧也拒——两条都是「仿真比真机严」，要放行。
+var __WC_NEEDKEY = new WeakSet();
 var __wcWrapTake = function (iface, spec, native, probeGet) {
     var member = spec.member;
     var fn = function (arg) {
@@ -5084,9 +5097,49 @@ var __wcWrapTake = function (iface, spec, native, probeGet) {
         if (__wcStateOf(probeGet, this) !== 'configured') {
             throw __wcStateErr(iface, false);
         }
-        return native.apply(this, arguments);
+        if (member === 'decode') {
+            var wantKey = false;
+            try { wantKey = __WC_NEEDKEY.has(this); } catch (e1) {}
+            var isKey = true;
+            try { isKey = String(arg.type) === 'key'; } catch (e2) {}
+            if (wantKey && !isKey) {
+                throw new DOMException('Key frame is required', 'DataError');
+            }
+            try { __WC_NEEDKEY.delete(this); } catch (e3) {}
+        }
+        try {
+            return native.apply(this, arguments);
+        } catch (e4) {
+            // Blink 在 key 块上的两道额外同步门：AVC/HEVC 缺 description、
+            // key 标记但载荷不是关键帧。WebKit 两条都不查，照收。
+            if (__wcVdSyncLoose(iface, member, e4, arg)) {
+                try { __WC_NEEDKEY.delete(this); } catch (e5) {}
+                return undefined;
+            }
+            throw e4;
+        }
     };
     return __maskNative(fn, member);
+};
+// 认出来的只有「Blink 拒、WebKit 收」的那两句；其余原样抛回。
+var __wcVdSyncLoose = function (iface, member, e, arg) {
+    if (!e || e.name !== 'DataError') { return false; }
+    var msg = String(e.message || '');
+    if (msg.indexOf("Failed to execute '" + member + "' on '" + iface + "'") !== 0) {
+        return false;
+    }
+    // AVC/HEVC 缺 description：`... you must fill out the description field
+    // in the VideoDecoderConfig.`
+    if (msg.indexOf('you must fill out the description field') >= 0) {
+        return iface === 'VideoDecoder' && member === 'decode';
+    }
+    // key 标记但载荷不是关键帧：`An EncodedVideoChunk was marked as type
+    // \`key\` but wasn't a key frame.`
+    if (msg.indexOf('was marked as type') >= 0
+            && msg.indexOf("wasn't a key frame") >= 0) {
+        return true;
+    }
+    return false;
 };
 var __wcWrapPlain = function (iface, member, native, probeGet) {
     var fn = function () {
@@ -5101,8 +5154,17 @@ var __wcWrapPlain = function (iface, member, native, probeGet) {
 // flush：接收者与参数都不动（动了就造出新差异，见 __WC_PLAIN 上方注释），
 // 只在拒绝值落回页面之前改写文案。认不出内核那句 codec 措辞就原样抛回去，
 // 品牌错误之类的拒绝不参与翻译。
-var __wcWrapFlush = function (iface, native) {
+var __wcWrapFlush = function (iface, native, probeGet) {
     var fn = function () {
+        // F-204①：flush 也会让 WebKit 重新要求 key 块。未配置/闭合态的
+        // flush 会被原生 reject、状态没变，所以只在 configured 时置位。
+        if (iface === 'VideoDecoder' || iface === 'AudioDecoder') {
+            try {
+                if (__wcStateOf(probeGet, this) === 'configured') {
+                    __WC_NEEDKEY.add(this);
+                }
+            } catch (e0) {}
+        }
         var p = native.apply(this, arguments);
         if (!p || typeof p.then !== 'function') { return p; }
         return p.then(undefined, function (e) {
@@ -5306,7 +5368,7 @@ var __wcPatchMembers = function () {
                     : (member === spec.take.member
                         ? __wcWrapTake(iface, spec.take, d.value, probeGet)
                         : (member === 'flush'
-                            ? __wcWrapFlush(iface, d.value)
+                            ? __wcWrapFlush(iface, d.value, probeGet)
                             : __wcWrapPlain(iface, member, d.value, probeGet)));
                 try {
                     Object.defineProperty(P, member, {
