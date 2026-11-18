@@ -3017,6 +3017,64 @@ STATE_JS = """async () => {
                         codedWidth: 0, codedHeight: 8});
                         v.close(); return 'ok'; });
                 }
+                // F-204②：`new VideoFrame(<图像源>)` 的源状态门。Blink 把
+                // canvas 零尺寸、关掉的 VideoFrame 源、没画过的
+                // OffscreenCanvas 全塌成 `Invalid source state`，WebKit 分开
+                // 报；这一门在 `timestamp is not provided` 之**前**。19 行
+                // 逐字来自 WebKit 26.5 实测（js_gate_src.js）。
+                out.Vg = {};
+                if (typeof V !== 'function') {
+                    out.Vg = 'absent';
+                } else {
+                    const gs = (src, d) => {
+                        const v = new V(src, d === undefined
+                            ? {timestamp: 0} : d);
+                        const r = v.format + ' ' + v.codedWidth + 'x'
+                            + v.codedHeight;
+                        v.close(); return r; };
+                    t('Vg', 'oc_zero', () => gs(new OffscreenCanvas(0, 0)));
+                    t('Vg', 'oc_0x8', () => gs(new OffscreenCanvas(0, 8)));
+                    t('Vg', 'oc_8x8', () => gs(new OffscreenCanvas(8, 8)));
+                    t('Vg', 'oc_1x1', () => gs(new OffscreenCanvas(1, 1)));
+                    t('Vg', 'oc_nots', () => gs(new OffscreenCanvas(0, 0), {}));
+                    t('Vg', 'html_zero', () =>
+                        gs(document.createElement('canvas')));
+                    t('Vg', 'html_0x8', () => { const c =
+                        document.createElement('canvas');
+                        c.width = 0; c.height = 8; return gs(c); });
+                    t('Vg', 'html_8x8', () => { const c =
+                        document.createElement('canvas');
+                        c.width = 8; c.height = 8; return gs(c); });
+                    t('Vg', 'html_ok_nots', () => { const c =
+                        document.createElement('canvas');
+                        c.width = 8; c.height = 8; return gs(c, {}); });
+                    t('Vg', 'img_noSrc', () => gs(new Image()));
+                    t('Vg', 'img_emptySrc', () => { const i = new Image();
+                        i.src = ''; return gs(i); });
+                    t('Vg', 'img_hash', () => { const i = new Image();
+                        i.src = '#'; return gs(i); });
+                    t('Vg', 'img_data', () => { const i = new Image();
+                        i.src = 'data:,x'; return gs(i); });
+                    t('Vg', 'img_http', () => { const i = new Image();
+                        i.src = 'https://x.invalid/a.png'; return gs(i); });
+                    t('Vg', 'vid_noSrc', () =>
+                        gs(document.createElement('video')));
+                    t('Vg', 'vid_srcEmpty', () => { const e =
+                        document.createElement('video');
+                        e.src = ''; return gs(e); });
+                    t('Vg', 'svg_noHref', () => gs(document.createElementNS(
+                        'http://www.w3.org/2000/svg', 'image')));
+                    t('Vg', 'vf_closed', () => { const c =
+                        document.createElement('canvas');
+                        c.width = 8; c.height = 8;
+                        const v0 = new V(c, {timestamp: 0}); v0.close();
+                        return gs(v0); });
+                    t('Vg', 'vf_closed_nots', () => { const c =
+                        document.createElement('canvas');
+                        c.width = 8; c.height = 8;
+                        const v0 = new V(c, {timestamp: 0}); v0.close();
+                        return gs(v0, {}); });
+                }
                 // F-208：图像形 VideoFrameInit 的两个数值成员。WebKit 不带
                 // [EnforceRange]（'x'/Infinity→0、-1 回绕、1e20 模 2^64），Blink
                 // 按安全整数校；且 WebKit 存进去的 timestamp 是 MediaTime 往返
@@ -4606,6 +4664,20 @@ try {
     + ' t("Vf", "nv12_c0", function () { var v = mkv({format: "NV12",'
     + ' codedWidth: 0, codedHeight: 8}); v.close(); return "ok"; });'
     + ' }'
+    + ' out.Vg = {};'
+    + ' if (typeof V !== "function") { out.Vg = "absent"; }'
+    + ' else {'
+    + ' var gs = function (src, d) {'
+    + ' var v = new V(src, d === undefined ? {timestamp: 0} : d);'
+    + ' var r = v.format + " " + v.codedWidth + "x" + v.codedHeight;'
+    + ' v.close(); return r; };'
+    + ' t("Vg", "oc_zero", function () { return gs(new OffscreenCanvas(0, 0)); });'
+    + ' t("Vg", "oc_0x8", function () { return gs(new OffscreenCanvas(0, 8)); });'
+    + ' t("Vg", "oc_8x8", function () { return gs(new OffscreenCanvas(8, 8)); });'
+    + ' t("Vg", "oc_1x1", function () { return gs(new OffscreenCanvas(1, 1)); });'
+    + ' t("Vg", "oc_nots", function () {'
+    + ' return gs(new OffscreenCanvas(0, 0), {}); });'
+    + ' }'
     + ' out.Vn = {};'
     + ' if (typeof V !== "function") { out.Vn = "absent"; }'
     + ' else {'
@@ -5520,6 +5592,20 @@ try {
     + ' v.close(); return r; });'
     + ' t("Vf", "nv12_c0", function () { var v = mkv({format: "NV12",'
     + ' codedWidth: 0, codedHeight: 8}); v.close(); return "ok"; });'
+    + ' }'
+    + ' out.Vg = {};'
+    + ' if (typeof V !== "function") { out.Vg = "absent"; }'
+    + ' else {'
+    + ' var gs = function (src, d) {'
+    + ' var v = new V(src, d === undefined ? {timestamp: 0} : d);'
+    + ' var r = v.format + " " + v.codedWidth + "x" + v.codedHeight;'
+    + ' v.close(); return r; };'
+    + ' t("Vg", "oc_zero", function () { return gs(new OffscreenCanvas(0, 0)); });'
+    + ' t("Vg", "oc_0x8", function () { return gs(new OffscreenCanvas(0, 8)); });'
+    + ' t("Vg", "oc_8x8", function () { return gs(new OffscreenCanvas(8, 8)); });'
+    + ' t("Vg", "oc_1x1", function () { return gs(new OffscreenCanvas(1, 1)); });'
+    + ' t("Vg", "oc_nots", function () {'
+    + ' return gs(new OffscreenCanvas(0, 0), {}); });'
     + ' }'
     + ' out.Vn = {};'
     + ' if (typeof V !== "function") { out.Vn = "absent"; }'
@@ -8497,6 +8583,30 @@ async def main() -> int:
                 "nv12_disp_3x5": "ok:8x8 vis=8x8",
                 "nv12_c0": "TypeError|buffer init is not valid",
             },
+            # 第九十一轮（F-204②）：`new VideoFrame(<图像源>)` 的源状态门。
+            # 19 行逐字来自 WebKit 26.5 实测（js_gate_src.js）。Worker 侧只
+            # 有 OffscreenCanvas 的 5 行（见 _WC_VAL_WK_SUBSET）。
+            "Vg": {
+                "oc_zero": "InvalidStateError|Input canvas has a bad size",
+                "oc_0x8": "InvalidStateError|Input canvas has a bad size",
+                "oc_8x8": "ok:BGRA 8x8",
+                "oc_1x1": "ok:BGRA 1x1",
+                "oc_nots": "InvalidStateError|Input canvas has a bad size",
+                "html_zero": "ok:BGRA 300x150",
+                "html_0x8": "InvalidStateError|Input canvas has a bad size",
+                "html_8x8": "ok:BGRA 8x8",
+                "html_ok_nots": "TypeError|timestamp is not provided",
+                "img_noSrc": "InvalidStateError|Image element has no data",
+                "img_emptySrc": "InvalidStateError|Image element has no data",
+                "img_hash": "InvalidStateError|Image element has a bad size",
+                "img_data": "InvalidStateError|Image element has a bad size",
+                "img_http": "SecurityError|Image element is tainted",
+                "vid_noSrc": "InvalidStateError|Video element has no data",
+                "vid_srcEmpty": "SecurityError|Video element is tainted",
+                "svg_noHref": "InvalidStateError|Image element has no data",
+                "vf_closed": "InvalidStateError|VideoFrame is detached",
+                "vf_closed_nots": "InvalidStateError|VideoFrame is detached",
+            },
             "Vi": {
                 "alphaBad": "TypeError|Type error",
                 "dhOnly": "TypeError|VideoFrameInit is not valid",
@@ -8590,6 +8700,9 @@ async def main() -> int:
         _WC_VAL_WK_SUBSET = {
             "Vd": {k: v for k, v in _WC_VAL_ROWS["Vd"].items()
                    if not k.startswith("html_")},
+            # Worker 里只有 OffscreenCanvas（没有 document）。
+            "Vg": {k: v for k, v in _WC_VAL_ROWS["Vg"].items()
+                   if k.startswith("oc_")},
         }
 
         def _wc_val_rows_ok(rows, worker=False):
@@ -8945,6 +9058,15 @@ async def main() -> int:
             "Worker：NV12 奇数尺寸与 I422A 格式门 == WebKit（F-211）": (
                 isinstance(wk_main.get("wkVal"), dict)
                 and wk_main["wkVal"].get("Vf") == _WC_VAL_ROWS["Vf"]),
+            # 第九十一轮（F-204②）：图像源的三种状态句，且这门早于
+            # `timestamp is not provided`。Worker 侧只有 OffscreenCanvas 5 行。
+            "页面：VideoFrame 图像源状态门 == WebKit（F-204②）": (
+                isinstance((state.get("addMembers") or {}).get("wcVal"), dict)
+                and (state.get("addMembers") or {})["wcVal"].get("Vg")
+                == _WC_VAL_ROWS["Vg"]),
+            "Worker：VideoFrame 图像源状态门 == WebKit（F-204②）": (
+                isinstance(wk_main.get("wkVal"), dict)
+                and wk_main["wkVal"].get("Vg") == _WC_VAL_WK_SUBSET["Vg"]),
             # 第八十二轮：`AudioDataCopyToOptions`（allocationSize 可省 +
             # 四类异常措辞 + arity）。At 组同样随 Vb/Vi 一起过，见 _WC_VAL_ROWS。
             # AudioData 在 iOS 26 之前整个接口不存在，低版本档必须读到 absent

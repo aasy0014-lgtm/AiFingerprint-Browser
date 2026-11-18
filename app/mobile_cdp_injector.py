@@ -3763,6 +3763,137 @@ var __wcVfDerivedRect = function (src, d) {
     }
     return null;
 };
+// F-204②：`new VideoFrame(<图像源>)` 的源状态门。Blink 把它们全塌成一句
+// `Invalid source state`（canvas 零尺寸除外），WebKit 分六种句子、三种异常名：
+//   · canvas / OffscreenCanvas 宽或高为 0 → `Input canvas has a bad size`
+//   · HTMLImageElement / SVGImageElement
+//       - 没有 `src`（或空串）          → `Image element has no data`
+//       - 有 `src` 但还没加载出数据      → `Image element has a bad size`
+//       - 有 `src` 且跨源                → SecurityError `Image element is tainted`
+//   · HTMLVideoElement：只要 `src` 非空就报 SecurityError `Video element is
+//     tainted`（不管加载到哪一步），没有 `src` 才是 `Video element has no data`
+//   · VideoFrame 源已关闭 → `VideoFrame is detached`
+// 另外 WebKit 对**没画过的** OffscreenCanvas 照常建帧（`makeRenderingResults-
+// Available` 会自己建缓冲），Blink 报 Invalid source state——这一档要放行。
+var __wcVfSrcErr = function (src) {
+    if (!src || (typeof src !== 'object' && typeof src !== 'function')) {
+        return null;
+    }
+    var tag = '';
+    try { tag = Object.prototype.toString.call(src); } catch (e) { return null; }
+    var num = function (v) {
+        var n;
+        try { n = Number(v); } catch (e2) { return NaN; }
+        return n;
+    };
+    // canvas / OffscreenCanvas：零尺寸单列一句。
+    if (tag === '[object HTMLCanvasElement]'
+            || tag === '[object OffscreenCanvas]') {
+        var w = num(src.width), h = num(src.height);
+        if (!(w > 0) || !(h > 0)) {
+            return new DOMException('Input canvas has a bad size',
+                                    'InvalidStateError');
+        }
+        return null;
+    }
+    // VideoFrame 源（含 HTMLVideoElement 之外的派生形）已关闭。
+    if (tag === '[object VideoFrame]') {
+        var cw;
+        try { cw = num(src.codedWidth); } catch (e3) { return null; }
+        if (!(cw > 0)) {
+            return new DOMException('VideoFrame is detached',
+                                    'InvalidStateError');
+        }
+        return null;
+    }
+    // HTMLVideoElement：src 非空一律 tainted，空才是 no data。
+    if (tag === '[object HTMLVideoElement]') {
+        var vs = '';
+        try { vs = src.src == null ? '' : String(src.src); } catch (e4) {}
+        if (vs) {
+            return new DOMException('Video element is tainted',
+                                    'SecurityError');
+        }
+        return new DOMException('Video element has no data',
+                                'InvalidStateError');
+    }
+    // HTMLImageElement / SVGImageElement：src 为空 → no data；有 src 但还没
+    // 加载出自然尺寸 → bad size；跨源 → tainted。
+    if (tag === '[object HTMLImageElement]'
+            || tag === '[object SVGImageElement]') {
+        var isSvg = tag === '[object SVGImageElement]';
+        var isrc = '', attr = '';
+        try {
+            isrc = isSvg ? (src.href && src.href.baseVal)
+                : (src.src == null ? '' : String(src.src));
+            attr = isSvg ? isrc
+                : (src.getAttribute ? String(src.getAttribute('src') || '')
+                    : '');
+        } catch (e5) {}
+        var nw = num(src.naturalWidth), nh = num(src.naturalHeight);
+        // 已加载出自然尺寸：能走到原生的话它就不是坏尺寸。
+        if (nw > 0 && nh > 0) { return null; }
+        // 解析后的 URL 为空（属性没设，或设成空串）：no data。不能只看
+        // `src`——空属性在页面上会解析成文档 URL，非空但没加载。
+        if (!attr) {
+            return new DOMException('Image element has no data',
+                                    'InvalidStateError');
+        }
+        // 跨源 URL 在 WebKit 上先撞 tainted（相对 URL 也解析成同源，
+        // 所以只有绝对的外部源才算）。
+        if (/^(https?|blob|filesystem):/i.test(isrc)
+                && !/^(data|about):/i.test(isrc)) {
+            var o = '';
+            try { o = String(self.location.origin); } catch (e6) {}
+            if (!o || isrc.indexOf(o) !== 0) {
+                return new DOMException('Image element is tainted',
+                                        'SecurityError');
+            }
+        }
+        return new DOMException('Image element has a bad size',
+                                'InvalidStateError');
+    }
+    return null;
+};
+// F-204②：把 Blink 的源状态句翻成 WebKit 的。输入是 Blink 的 message 与
+// 原始第一参数（还没被 __wcVfSnap 换成干净字典）。
+var __wcVfSrcMsg = function (src, msg) {
+    var canvasZero = msg === 'The image argument is a canvas element with a'
+        + ' width or height of 0.'
+        || msg === 'The image argument is an OffscreenCanvas element with a'
+        + ' width or height of 0.';
+    var closedSrc = msg === 'The VideoFrame has been closed';
+    var badState = msg === 'Invalid source state';
+    if (!canvasZero && !closedSrc && !badState) { return null; }
+    if (canvasZero) {
+        return new DOMException('Input canvas has a bad size',
+                                'InvalidStateError');
+    }
+    if (closedSrc) {
+        return new DOMException('VideoFrame is detached', 'InvalidStateError');
+    }
+    // `Invalid source state`：按源的种类分。图像/视频源的分支见 __wcVfSrcErr，
+    // 这里只处理「没画过的 OffscreenCanvas」这一档——它在 WebKit 上是**成功**
+    // 的，所以返回一个哨兵让调用方重造。
+    var tag = '';
+    try { tag = Object.prototype.toString.call(src); } catch (e) { return null; }
+    if (tag === '[object OffscreenCanvas]') {
+        var w = 0, h = 0;
+        try { w = Number(src.width); h = Number(src.height); } catch (e2) {}
+        if (w > 0 && h > 0) { return __WC_VF_RETRY; }
+    }
+    return __wcVfSrcErr(src);
+};
+var __WC_VF_RETRY = { retry: 1 };
+// 没画过的 OffscreenCanvas：Blink 要求有渲染结果才建帧。给它补一笔再交回去。
+var __wcVfOcRetry = function (use) {
+    try {
+        var c = use[0];
+        var g = c.getContext('2d');
+        if (g) { g.fillRect(0, 0, 1, 1); }
+    } catch (e) {}
+    return use;
+};
 var __wcVfPost = function (d, src) {
     // 图像形/派生形的字典里没有 `format`（__WC_VF_IMG_ORDER 不收它），格式
     // 取自来源，所以这条判定必须在格式门之前。
@@ -3912,12 +4043,22 @@ var __wcDataValid = function (name, msg, args) {
 // 认不出来的句式返回 null，调用方把原生异常原样抛回去。
 var __wcDataMsg = function (name, e, args) {
     // 内核把两类上限判成 NotSupportedError（sampleRate、numberOfChannels），
-    // WebKit 那一句仍是 TypeError，所以两种异常都进得来。
-    if (!e || (e.name !== 'TypeError' && e.name !== 'NotSupportedError')) {
+    // WebKit 那一句仍是 TypeError，所以两种异常都进得来。F-204② 的源状态门
+    // 是 InvalidStateError，也要进来。
+    if (!e || (e.name !== 'TypeError' && e.name !== 'NotSupportedError'
+            && e.name !== 'InvalidStateError')) {
         return null;
     }
     var msg = String(e.message || '');
     var pre = "Failed to construct '" + name + "': ";
+    // F-204②：图像源的三种状态句。Blink 把 canvas 零尺寸、关掉的 VideoFrame
+    // 源、没画过的 OffscreenCanvas 全塌成 `Invalid source state`，WebKit 分开
+    // 报；而且这一门在 `timestamp is not provided` 之**前**（实测 c_nots 报
+    // Input canvas has a bad size）。
+    if (name === 'VideoFrame' && msg.indexOf(pre) === 0) {
+        var se = __wcVfSrcMsg(args[0], msg.slice(pre.length));
+        if (se) { return se; }
+    }
     if (msg.indexOf(pre) !== 0) {
         if (name === 'VideoFrame'
                 && msg === 'VideoFrameInit must provide timestamp') {
@@ -4775,7 +4916,16 @@ var __wcPatchDataCtors = function () {
                             // 翻译用的是**委托出去的那份参数**：chunk 那两类交出去
                             // 的是干净字典，数值成员要回读就落在这份 plain 对象上，
                             // 不会再碰页面原始的 getter。
-                            throw __wcDataMsg(name, e, use) || e;
+                            var tr = __wcDataMsg(name, e, use);
+                            // F-204②：没画过的 OffscreenCanvas 在 Blink 上抛
+                            // Invalid source state，WebKit 照常建帧——先画一笔
+                            // 再重造一次。
+                            if (tr === __WC_VF_RETRY) {
+                                made = Reflect.construct(C,
+                                    __wcVfOcRetry(use), t);
+                            } else {
+                                throw tr || e;
+                            }
                         }
                         if (ad) {
                             try {
