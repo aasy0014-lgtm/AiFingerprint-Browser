@@ -2564,8 +2564,76 @@ var __wcHevcOk = function (c) {
     }
     return true;
 };
+// LPCM 的解码口径照 WebKit 的 `codecName.split('-')`（adc.cpp:237-252）：
+// WTF 的 split 丢空段，所以「恰好两段 + 第二段大小写无关地是
+// u8/s16/s24/s32/f32」才成立。前缀 `pcm-` 本身大小写敏感——`PCM-S16` 不过门。
+// 于是 `pcm--s16` / `pcm-s16-` / `pcm---s16` / `pcm-S16` 成立，
+// `pcm-s16-planar`（三段）/ `pcm-zzz`（格式不认）不成立。
+var __wcPcmParts = function (c) {
+    if (c.slice(0, 4) !== 'pcm-') { return null; }
+    var all = c.split('-'), parts = [];
+    for (var i = 0; i < all.length; i++) {
+        if (all[i].length) { parts.push(all[i]); }
+    }
+    return parts;
+};
 var __wcPcmOk = function (c) {
+    var parts = __wcPcmParts(c);
+    return !!parts && parts.length === 2
+        && /^(u8|s16|s24|s32|f32)$/i.test(parts[1]);
+};
+// Blink 自己的 PCM 解析比上面窄（只认全小写的五个规范串），判「谁建得出实例」
+// 时要用这个窄口径（见 __wcSynthOk）。
+var __wcPcmBlink = function (c) {
     return /^pcm-(u8|s16|s24|s32|f32)$/.test(c);
+};
+// ---- F-231① 的另一半：WebKit 收、Blink 建不出实例的那批配置 ----
+// 上面判死的那批走 __WC_FAIL；这一批 WebKit 是真能用的，原生实例却各按
+// 自己的口径拒（`pcm-` 家族报「channel count 0」、flac/vorbis 带 description
+// 报「Unsupported configuration」、opus 带短 description 报「description is
+// too short」）。两侧口径不同不能委托，只能自己立一条「配置成功」的虚拟态：
+// state 始终 configured、队列恒 0、flush 直接兑现、reset 回 unconfigured。
+// 只有 decode 这一路真的落不下去——原生解码器不存在，WebKit 那边是平台解码
+// 器跑起来才失败，实测是 `EncodingError|InternalAudioDecoderCocoa decoding
+// failed`（/tmp/wcacc/f231j_wk.out 的 ad_flacDenc，decodeQueueSize 先变 1）。
+// 判据全部照 AudioDecoderCocoa::isCodecSupported / isSupportedEncoderCodec
+// 的接受域，不看 isConfigSupported 的结论（两者本就不同层）。
+var __wcSynthOk = function (iface, cfg) {
+    var c = cfg.codec;
+    if (iface === 'AudioDecoder') {
+        // 只收「外层 AudioDecoder::isCodecSupported 放行、Blink 却配置不了」
+        // 的那几类。opus / alaw / ulaw / mp4a.40.2 / mp3 这些原生实例建得出来，
+        // 交给原生反而更准，一律不进这里（synth_sim.out 逐行对过）。
+        if (c === 'opus') {
+            // 只差在 description：带非空 description 的原生报 description 太短
+            // （ad_opusD），不带的左边那条路径本来就是通的。
+            return !!(cfg.description && __wcDescLen(cfg.description));
+        }
+        if (c === 'flac' || c === 'vorbis') {
+            // 缺 description 时平台解码器报 mandatory 那句，那是判死不是成功。
+            return !!(cfg.description && __wcDescLen(cfg.description));
+        }
+        // mp4a.40.*：WebKit 收任意非空 description（长度 1 起），Blink 对
+        // 同一批一律 `Unsupported configuration`（js_audesc2，AAC 六个 OTI
+        // 逐行对过）。空 description 两边都是同步 TypeError，不进这里。
+        if (c.slice(0, 6) === 'mp4a.4') {
+            return !!(cfg.description && __wcDescLen(cfg.description));
+        }
+        // pcm-：Blink 的窄解析只认全小写五个规范串，其余全在 configure 之后
+        // 被判「Unknown or ambiguous codec name」并关实例。
+        return !!__wcPcmParts(c) && !__wcPcmBlink(c);
+    }
+    if (iface === 'AudioEncoder') {
+        // 编码器侧 pcm- 全部建不出实例（原生报 channel count 0），alaw/ulaw
+        // 同理。mp3/flac/vorbis 走的是 __wcConfigureMsg 的判死那一路。
+        return c === 'alaw' || c === 'ulaw' || !!__wcPcmParts(c);
+    }
+    return false;
+};
+var __wcDescLen = function (d) {
+    try {
+        return d.byteLength !== undefined ? d.byteLength : (d.length || 0);
+    } catch (e) { return 0; }
 };
 // ad / ae 的精确串表（实测）：mp4a.40.{2,02,5,05,29,42}、opus、alaw、ulaw、pcm-*。
 // flac / vorbis 两个面都不支持；mp3 只有解码侧支持。
@@ -2584,7 +2652,12 @@ var __wcCodecOk = function (codec, kind, cfg) {
         return false;
     }
     var known = __wcPcmOk(c) || __WC_AUDIO.indexOf(c) >= 0;
-    if (kind === 'ad') { return known || c === 'mp3'; }
+    if (kind === 'ad') {
+        if (known || c === 'mp3') { return true; }
+        // flac / vorbis 有条件：缺 description 时平台解码器建不出来，
+        // 带上非空 description 就成立（实测 ai_flacNoD=false / ai_flacD=true）。
+        return (c === 'flac' || c === 'vorbis') && !!(cfg && cfg.description);
+    }
     if (!known) { return false; }
     // 采样率区间是编码器侧独有的闸：实测 ad 在 1 / 2999 / 960000 上仍 supported。
     var sr = (cfg && cfg.sampleRate) ? Number(cfg.sampleRate) : 0;
@@ -3009,6 +3082,116 @@ var __wcIcsKind = function (name) {
          : (name === 'AudioEncoder') ? 'ae'
          : (name === 'VideoDecoder') ? 'vd' : 've';
 };
+// ---- F-231①：configure 的能力门 ----
+// configure 与 isConfigSupported 用的是同一批 codec 串，但**判定层级不同**：
+// 静态口问「造得出来吗」（建实例的 promise 结果），实例口先过前缀门
+// isSupported*Codec（wvd.cpp:100 / WebCodecsVideoEncoder.cpp:101，纯前缀、
+// 不校验载荷），过了才轮到 VideoDecoder::create / VideoEncoder::create，
+// 失败各给一句。所以同一串在两口的结论可以相反，句子也不同：
+//   vp8.0 / vp80 / vp8x   前缀门过（startsWith("vp8")），本地解码器建不出
+//                         → 'Not supported'（vd.cpp:123）
+//   avc1.* 坏载荷          前缀门过，远程路由（lwrtc.cpp:105）建解码器失败
+//                         → 'Decoder creation failed'
+//   av01.*                出货版 WebCodecsAV1Enabled=false → 前缀门不过
+//                         → 'Codec is not supported'
+var __wcGate = function (kind, cfg) {
+    var c = cfg.codec;
+    if (kind === 'vd' || kind === 've') {
+        if (c.slice(0, 3) === 'vp8') { return true; }
+        if (c.slice(0, 5) === 'avc1.') { return true; }
+        if (c.slice(0, 5) === 'vp09.') { return __wcVp9Ok(c); }
+        if (c.slice(0, 5) === 'hev1.' || c.slice(0, 5) === 'hvc1.') { return true; }
+        return false;
+    }
+    var inTable = __wcPcmOk(c) || __WC_AUDIO.indexOf(c) >= 0;
+    if (kind === 'ad') {
+        // AudioDecoderCocoa::isCodecSupported 的表：比 isConfigSupported 的
+        // 结果宽一档——flac / vorbis 缺 description 也过门，只是建不出来。
+        return inTable || c === 'mp3' || c === 'flac' || c === 'vorbis';
+    }
+    // 编码器侧独有采样率区间（实测 ad 在 1 / 2999 / 960000 上仍 supported）。
+    // 它的 codec 门也更宽：isSupportedEncoderCodec 只判 `startsWith("pcm-")`，
+    // 不看后面那截（WebCodecsAudioEncoder.cpp:81-90）。所以 pcm-s16-planar
+    // 过 codec 门、倒在 AudioEncoder::create 的 LPCM 解析上，仍报
+    // NotSupportedError——两道门分开报，因为后者有自己的句子。
+    if (!(inTable || c === 'mp3' || c === 'flac' || c === 'vorbis'
+          || c.slice(0, 4) === 'pcm-')) {
+        return false;
+    }
+    var sr = Number(cfg.sampleRate) || 0;
+    return sr >= 3000 && sr <= 384000;
+};
+// null = configure 会成功；否则是 WebKit 在 error 回调里给的那句。
+var __wcConfigureMsg = function (kind, cfg) {
+    var c = cfg.codec;
+    if (!__wcGate(kind, cfg)) { return 'Codec is not supported'; }
+    if (kind === 'vd') {
+        if (__wcCodecOk(c, 'vd', cfg)) { return null; }
+        return (c.slice(0, 3) === 'vp8') ? 'Not supported'
+                                         : 'Decoder creation failed';
+    }
+    if (kind === 'ad') {
+        if (__wcCodecOk(c, 'ad', cfg)) {
+            if (!__wcCapOk('ad', cfg)) {
+                // 多声道 opus 在平台解码器上唯一的一句（adc.cpp:314-318），
+                // 带 description 的那支不是 config validity 而是这里。
+                if (c === 'opus' && cfg.numberOfChannels > 2) {
+                    return 'Internal audio decoder failed to configure for codec '
+                        + 'opus with error Opus with more than 2 channels isn\'t '
+                        + 'supported';
+                }
+                return 'Codec is not supported';
+            }
+            return null;
+        }
+        // 建本地解码器的唯一确定性失败面：flac / vorbis 缺 description。
+        return 'Internal audio decoder failed to configure for codec ' + c
+            + ' with error Decoder config description for ' + c
+            + ' codec is mandatory';
+    }
+    if (kind === 've') {
+        // createVideoEncoderConfig 的三句。注意异常码被 configure 的
+        // 处理器统一换成 NotSupportedError（WebCodecsVideoEncoder.cpp:207）。
+        if (cfg.alpha === 'keep') { return 'Alpha keep is not supported'; }
+        if (cfg.scalabilityMode !== undefined
+                && ['L1T1', 'L1T2', 'L1T3'].indexOf(cfg.scalabilityMode) < 0) {
+            return 'Scalabilty mode is not supported';
+        }
+        if (c.slice(0, 5) === 'avc1.'
+                && ((cfg.width % 2) || (cfg.height % 2))) {
+            return 'H264 only supports even sized frames';
+        }
+        if (__wcCodecOk(c, 've', cfg) && __wcCapOk('ve', cfg)) { return null; }
+        if (c === 'vp8') {
+            // 平台编码器自己的诊断：出货版只透传 libvpx 的错误码。
+            return 'VPx encoding initialization failed with error -7';
+        }
+        if (c.slice(0, 3) === 'vp8') { return 'Not supported'; }
+        return 'Encoder creation failed';
+    }
+    // ae：表内但平台建不出来的三个。
+    if (__wcCodecOk(c, 'ae', cfg)) { return null; }
+    if (__wcPcmParts(c)) {
+        // 编码器侧的 LPCM 解析在 AudioEncoder::create，失败走
+        // closeEncoder(NotSupportedError)，所以是异步拒绝而不是同步
+        // TypeError（实测 ae_pcmPlanarQ）。两句话照 adc.cpp:237-252。
+        var parts = __wcPcmParts(c);
+        if (parts.length !== 2) {
+            return 'AudioEncoder initialization failed with error: '
+                + 'Invalid LPCM codec string:' + c;
+        }
+        return 'AudioEncoder initialization failed with error: '
+            + 'Invalid LPCM codec format:' + parts[1];
+    }
+    if (c === 'mp3' || c === 'flac' || c === 'vorbis') {
+        // 实测 mp3 → MP3、flac → FLAC，但 vorbis → Vorbis（synth_cmp3.out）。
+        // 是平台编码器自己的展示名表，不是 toUpperCase 也不是首字母大写。
+        var shown = (c === 'mp3') ? 'MP3' : (c === 'flac') ? 'FLAC' : 'Vorbis';
+        return 'AudioEncoder initialization failed with error: '
+            + shown + ' encoding is not supported';
+    }
+    return null;
+};
 
 // ---- 成员级文案（F-132 延伸；152 直播 × WebKit 26.5 差分实测）----
 // 探针 /tmp/fb152s/mcmat.py（68 行）、mcmat2.py（62 行：零参、有效路径、
@@ -3072,15 +3255,18 @@ var __WC_MEMBER = {
 // 最后一条决定了顺序：必须在把构造交回原生**之前**自己读到值，翻译原生报错
 // 永远拿不回原对象。校验过了才委托，原生仍可能报我们没料到的错，那一层
 // 继续走各站点原有的文案归一化器兜底。
+// 返回 [error, output]：F-231① 要在 configure 判死之后自己调 error 回调，
+// 而这四个回调只有这里读得到（实例上没有可读槽）。
 var __wcInitCheck = function (iface, args) {
     var spec = __WC_MEMBER[iface];
-    if (!spec) { return; }
+    if (!spec) { return null; }
     var dict = args[0];
     if (dict === undefined || dict === null) { dict = {}; }
     else if (typeof dict !== 'object' && typeof dict !== 'function') {
         throw new TypeError('Type error');
     }
     var members = [['error', 'WebCodecsErrorCallback'], ['output', spec.outCb]];
+    var got = [];
     for (var i = 0; i < members.length; i++) {
         var member = members[i][0];
         var v = dict[member];
@@ -3090,7 +3276,9 @@ var __wcInitCheck = function (iface, args) {
                                 + members[i][1]);
         }
         if (typeof v !== 'function') { throw new TypeError('Type error'); }
+        got.push(v);
     }
+    return got;
 };
 // ---- 数据类构造器的 init 字典（F-202b；探针 /tmp/fb152s/mcdata.py 270 行、
 //      mcdata2.py 94 行、mcdata3.py 80 行）----
@@ -5030,6 +5218,135 @@ var __wcPatchDataCtors = function () {
 // 两侧 `flush.call({})` 都直接返回 Promise，接收者要等 promise 内部才校验，
 // 同步套守卫反而会造出新差异——本层只改写它的拒绝值（见 __wcWrapFlush）。
 var __WC_PLAIN = ['close', 'reset'];
+// ---- F-231①：configure 判死后的虚拟态 ----
+// WebKit 的 configure 先同步置 Configured，再把能力判定排进控制队列；判死时
+// 下一个任务里 closeDecoder() 关掉实例、把同一句异常交给 error 回调
+// （wvd.cpp:184-196 / WebCodecsAudioEncoder.cpp:206-215）。所以「同步返回时
+// state === 'configured'」是必须复刻的一半——直接让原生拒掉的话状态停在
+// unconfigured，观测点全错。这里对判死的配置不交给原生（Blink 对同一批串
+// 的拒绝面完全不同），只挂一份闭包侧虚拟态。
+//
+// 窗口内与窗口后的实测口径（/tmp/wcacc/js_failinteract2.js，WebKit 26.5）：
+//   state        'configured' →（定时器）→ 'closed'
+//   decode/encode  窗口内照收（含 key 块门），窗口后 `<I> is not configured`
+//   flush       窗口内挂起，随 close/reset/错误三选一被拒；窗口后
+//               `<I> is not configured`
+//   close()     窗口内立刻置 closed，挂起的 flush 用 `AbortError|Close called`
+//               拒掉，并注销错误回调（AbortError 那一支不调 m_error，
+//               wvd.cpp:331——见上方 closeEarly）
+//   reset()     窗口内立刻置 unconfigured，flush 用 `AbortError|Reset called`
+//               拒掉，但错误回调**照发**——判定醒来时实例只是 Unconfigured，
+//               closed 守卫放行，closeDecoder 再把它推成 Closed（所以
+//               flushThenReset 的 err@1 与 st=closed 同时出现）
+//   再 configure 窗口内成功（队列里那条判定不会被顶掉，照旧发错误）
+// 计时对齐：实测 error 落在 configure 之后的第一个任务里（1~8ms），微任务
+// 检查点仍是 configured——setTimeout(0) 同档（f231g.out 的 vd_av01）。
+//
+// close() 抢在判定前面时错误回调**不发**：flushThenClose 同一个任务里
+// configure→flush→close，只有 `flrej:AbortError|Close called`，err 没出现。
+// closeDecoder 先 resetDecoder 把状态推成 Unconfigured、清空控制队列，再
+// setState(Closed)；队列里那条判定醒来时 resetDecoder 的 closed 守卫直接返回
+// InvalidStateError，异常被丢弃，m_error 也就没机会被调（wvd.cpp:322-334）。
+// reset() 同路但停在 Unconfigured，判定照样发（flushThenReset 的 err@1）。
+//
+// 注意 v_av1_closeEarly 不能当证据：它在定时器里 t=2ms 关、判定排在 t=3ms，
+// 两者竞速，实测 err@3 反而出现了——那是「判定先于 close 执行」的另一种排布。
+var __WC_INITCB = new WeakMap();   // inst -> [error, output]
+var __WC_FAIL = new WeakMap();     // inst -> { msg, state, rej, fl, err, live }
+var __wcRec = function (inst) {
+    try { return __WC_FAIL.get(inst) || null; } catch (e) { return null; }
+};
+var __wcInitSet = function (inst, pair) {
+    if (!pair) { return; }
+    try { __WC_INITCB.set(inst, pair); } catch (e) {}
+};
+// 合成成功态（见 __wcSynthOk）：原生没配置过，队列/解码/编码整条自己记。
+//   state        'configured'，直到 close → 'closed'、reset → 'unconfigured'
+//   decodeQueueSize  decode() 之后 1，紧接着一次任务清回 0
+//   encodeQueueSize  恒 0（编码侧不出错，实测 ae_alawClose 到 close 都是 0）
+//   decode       只有 FLAC 会在下一个任务报 EncodingError；vorbis+D 与
+//                Blink 不认的 pcm 变体都静默留在 configured
+//   flush        排进一条任务兑现；兑现前 close/reset 会按 AbortError 拒掉
+//
+// 已知不复刻（登记为 F-231③）：真机在这些 codec 上会吐 AudioData 输出帧
+// （alaw/ulaw/pcm-u8/opus+D 都有 `out`），我们只做状态机不出帧。
+var __wcSynth = function (inst, iface, codec) {
+    var rec = __wcRec(inst);
+    if (rec) { return rec; }
+    rec = { synth: true, iface: iface, codec: codec,
+            state: 'configured', rej: [], fl: [], q: 0, err: null, live: true };
+    try { __WC_FAIL.set(inst, rec); } catch (e) { return rec; }
+    return rec;
+};
+var __wcSynthErr = function (inst, rec, exc) {
+    if (!rec.live || rec.err) { return; }
+    rec.err = exc;
+    rec.state = 'closed';
+    rec.q = 0;
+    var fl = rec.fl || []; rec.fl = [];
+    for (var j = 0; j < fl.length; j++) {
+        try { fl[j][1](exc); } catch (e0) {}
+    }
+    var rej = rec.rej;
+    rec.rej = [];
+    for (var i = 0; i < rej.length; i++) {
+        try { rej[i](exc); } catch (e1) {}
+    }
+    var cb = null;
+    try { cb = __WC_INITCB.get(inst); } catch (e2) {}
+    if (cb && typeof cb[0] === 'function') {
+        try { cb[0](exc); } catch (e3) {}
+    }
+};
+var __wcFail = function (inst, msg) {
+    // 已有一条就不再新装：排进控制队列的判定只发一次，窗口内再 configure
+    // 一次也顶不掉它（实测 reconfigure 仍是原来那句错误）。
+    if (__wcRec(inst)) { return; }
+    var rec = { msg: msg, state: 'configured', rej: [], live: true };
+    try { __WC_FAIL.set(inst, rec); } catch (e) { return; }
+    setTimeout(function () {
+        if (!rec.live) { return; }
+        rec.state = 'closed';
+        var exc = new DOMException(msg, 'NotSupportedError');
+        var rej = rec.rej;
+        rec.rej = [];
+        for (var i = 0; i < rej.length; i++) {
+            try { rej[i](exc); } catch (e1) {}
+        }
+        var cb = null;
+        try { cb = __WC_INITCB.get(inst); } catch (e2) {}
+        if (cb && typeof cb[0] === 'function') {
+            try { cb[0](exc); } catch (e3) {}
+        }
+    }, 0);
+};
+// 判死窗口里落下来的 close()/reset()：WebKit 走 resetDecoder（reject 掉挂起
+// 的 flush）再决定要不要调 error 回调——AbortError 那一支不调。close 之后
+// 队列里那条判定再跑时实例已 closed，resetDecoder 直接返回 InvalidStateError，
+// 于是错误回调不发；reset 只把状态打回 unconfigured，判定照常跑完。
+var __wcAbortRec = function (inst, reset) {
+    var rec = __wcRec(inst);
+    if (!rec) { return false; }
+    // 已闭合的不吞：WebKit 在 closed 上 close()/reset() 都报 `<I> is closed`
+    // （close_cmp.out 的 ad_flacClose 第二条）。
+    if (rec.state === 'closed') { return false; }
+    var rej = rec.rej;
+    rec.rej = [];
+    var exc = new DOMException(reset ? 'Reset called' : 'Close called',
+                               'AbortError');
+    var fl = rec.fl || []; rec.fl = [];
+    rec.state = reset ? 'unconfigured' : 'closed';
+    rec.q = 0;
+    // 判死窗口里 close 要先于那条判定，所以注销；已判死的不能再注销。
+    if (!reset && !rec.err) { rec.live = false; }
+    for (var i = 0; i < rej.length; i++) {
+        try { rej[i](exc); } catch (e1) {}
+    }
+    for (var j = 0; j < fl.length; j++) {
+        try { fl[j][1](exc); } catch (e2) {}
+    }
+    return true;
+};
 // ---- 闭合 / 未配置态（F-203；同一探针的 B、C 段）----
 // WebKit 只有两档，且 decode 在闭合态报的也是「未配置」而不是「已闭合」：
 //   · configure/reset/close：state === 'closed' → `<I> is closed`
@@ -5039,6 +5356,10 @@ var __WC_PLAIN = ['close', 'reset'];
 // 报 'decode'），所以不能搬它的措辞，只能自己读 state。state 用原生 getter
 // 读：包装后的 P.state 会绕回我们自己的函数，probeGet 是接管前抓的那一个。
 var __wcStateOf = function (probeGet, recv) {
+    // 虚拟态优先：判死窗口里原生还停在 unconfigured，观测点得看到
+    // configured / closed 的 WebKit 口径（F-231①）。
+    var rec = __wcRec(recv);
+    if (rec) { return rec.state; }
     try { return probeGet.call(recv); } catch (e) { return undefined; }
 };
 var __wcStateErr = function (iface, closed) {
@@ -5053,24 +5374,70 @@ var __wcRecvMsg = function (iface, member) {
     return new TypeError('Can only call ' + iface + '.' + member
                          + ' on instances of ' + iface);
 };
+// 出货 WebKit 的 VP9 判定只看 profile 两位（__wcVp9Ok），Blink 还要解析出
+// 位深/色度，'vp09.00' / 'vp09.00.zzz' / 'vp09.02.08.08' 它一律拒。同一
+// profile 换一个 Blink 建得出的规范串，实例内部仍是同一路解码器。
+var __wcNativeCodec = function (c) {
+    if (c.slice(0, 5) !== 'vp09.' || !__wcVp9Ok(c)) { return c; }
+    return (c.slice(5, 7) === '02') ? 'vp09.02.10.10' : 'vp09.00.10.08';
+};
 var __wcWrapConfigure = function (iface, native, probeGet) {
+    var kind = __wcIcsKind(iface);
     var fn = function (config) {
         if (!__wcRecvOk(probeGet, this)) { throw __wcRecvMsg(iface, 'configure'); }
         if (!arguments.length) { throw new TypeError('Not enough arguments'); }
         // 与 isConfigSupported 同一张转换表：必填成员按字典名字典序报错，
         // 区间越界报 Value NaN is outside the range […]。
-        __wcConv[iface]('WebCodecs' + iface + 'Config', __wcDict(config));
+        var cfg = __wcConv[iface]('WebCodecs' + iface + 'Config', __wcDict(config));
+        // isValid*Config 的同步 TypeError。编码器侧是 "Config is invalid"，
+        // 两个解码器是 "Config is not valid"（WebCodecsVideoEncoder.cpp:177 /
+        // wvd.cpp:168）——同一句两种写法，不是笔误。
+        if (!__wcValid[iface](cfg)) {
+            throw new TypeError((kind === 've' || kind === 'ae')
+                                ? 'Config is invalid' : 'Config is not valid');
+        }
         if (__wcStateOf(probeGet, this) === 'closed') {
             throw __wcStateErr(iface, true);
         }
-        var r = native.apply(this, arguments);
+        // 「判死」那一句已经排进控制队列，窗口内再 configure 也顶不掉它：
+        // 重配照收（同步成功、状态不变），判定到点仍然关实例（实测
+        // reconfigure 收下 cfg2 之后报的仍是原来那句）。所以判死记录保持不动。
+        //
+        // 「合成成功」的实例原生那边从没配置过，重配得把记录撤掉、真配一次。
+        try {
+            var old = __WC_FAIL.get(this);
+            if (old && !old.synth) {
+                if (iface === 'VideoDecoder' || iface === 'AudioDecoder') {
+                    try { __WC_NEEDKEY.add(this); } catch (e1) {}
+                }
+                return undefined;
+            }
+            if (old) { __WC_FAIL.delete(this); }
+        } catch (e0) {}
+        var msg = __wcConfigureMsg(kind, cfg);
+        if (msg) {
+            __wcFail(this, msg);
+        } else if (__wcSynthOk(iface, cfg)) {
+            __wcSynth(this, iface, cfg.codec);
+        } else {
+            var nc = __wcNativeCodec(cfg.codec);
+            // 走到这里的原生实例一定还没被配置过（要么是新建，要么刚从
+            // 合成成功态撤了记录），所以每次都真配。
+            if (nc === cfg.codec) {
+                native.apply(this, arguments);
+            } else {
+                var alt = {};
+                Object.keys(cfg).forEach(function (k) { alt[k] = cfg[k]; });
+                alt.codec = nc;
+                native.call(this, alt);
+            }
+        }
         // F-204①：configure 之后要等一个 key 块（WebKit 的
-        // m_isKeyChunkRequired）。只在原生接受之后置位——被拒的 configure
-        // 不改状态。编码器没有这个概念（encode 收的是帧，不是 chunk）。
+        // m_isKeyChunkRequired）。虚拟拒绝态也是 Configured，同样要等。
         if (iface === 'VideoDecoder' || iface === 'AudioDecoder') {
             try { __WC_NEEDKEY.add(this); } catch (e1) {}
         }
-        return r;
+        return undefined;
     };
     return __maskNative(fn, 'configure');
 };
@@ -5106,6 +5473,39 @@ var __wcWrapTake = function (iface, spec, native, probeGet) {
                 throw new DOMException('Key frame is required', 'DataError');
             }
             try { __WC_NEEDKEY.delete(this); } catch (e3) {}
+        }
+        // 虚拟态的重活自己走：原生实例要么压根没配置（判死/合成），要么已经被
+        // 我们自己接管，交给它只会走出另一套口径（F-231①）。
+        var rec = __wcRec(this);
+        if (rec) {
+            rec.q = (rec.q || 0) + 1;
+            // 判死窗口里 decode 照收（实测 decodeWindow 的 decOK），原生那边
+            // 没配置，真正的失败就是排在后面的那条能力判定，不再另报。
+            //
+            // 合成成功态里解码会炸的只有「平台解码器建不起来」那两支：flac+D
+            // 与 mp4a.40.*+D 都报 Cocoa 那句（26.5 实测，alaw+D 正常出 out）。
+            // vorbis+D 和 Blink 不认的那几个 pcm 变体都是静默留在 configured
+            // （js_synthdec 的 vorbis_D34 / pcm--s16 / pcm-S16 都只有 decOK）。
+            if (rec.synth) {
+                // 合成态的队列在下一个任务就清空：真机 decode 之后立刻读
+                // decodeQueueSize 恒是 0（opus_D10 的 out@13 / q=0，
+                // vorbis_D34 的 q=0）。只有走 opus 那条真解码器才会吐出
+                // AudioData，我们用合成文件时不会。
+                var self2 = this;
+                var fail = (member === 'decode' && rec.iface === 'AudioDecoder'
+                            && (rec.codec === 'flac'
+                                || rec.codec.slice(0, 6) === 'mp4a.4'));
+                setTimeout(function () {
+                    if (rec.q > 0) { rec.q -= 1; }
+                    if (fail) {
+                        __wcSynthErr(self2, rec,
+                            new DOMException(
+                                'InternalAudioDecoderCocoa decoding failed',
+                                'EncodingError'));
+                    }
+                }, 0);
+            }
+            return undefined;
         }
         try {
             return native.apply(this, arguments);
@@ -5144,6 +5544,12 @@ var __wcVdSyncLoose = function (iface, member, e, arg) {
 var __wcWrapPlain = function (iface, member, native, probeGet) {
     var fn = function () {
         if (!__wcRecvOk(probeGet, this)) { throw __wcRecvMsg(iface, member); }
+        // 虚拟态也要拦：判死窗口里原生还没闭合，close()/reset() 交给原生
+        // 只会把状态推成 unconfigured 并丢掉挂起的 flush（F-231①）。
+        var rec = __wcRec(this);
+        if (rec && __wcAbortRec(this, member === 'reset')) {
+            return undefined;
+        }
         if (__wcStateOf(probeGet, this) === 'closed') {
             throw __wcStateErr(iface, true);
         }
@@ -5156,6 +5562,36 @@ var __wcWrapPlain = function (iface, member, native, probeGet) {
 // 品牌错误之类的拒绝不参与翻译。
 var __wcWrapFlush = function (iface, native, probeGet) {
     var fn = function () {
+        // 判死窗口里的原生实例压根没被配置过，flush 得整条由包装层接管：
+        // 交给原生只会拿到 Blink 那句「未配置」，还把状态读成 unconfigured。
+        var rec = __wcRec(this);
+        if (rec) {
+            if (rec.err || rec.state !== 'configured') {
+                return Promise.reject(__wcStateErr(iface, false));
+            }
+            if (iface === 'VideoDecoder' || iface === 'AudioDecoder') {
+                try { __WC_NEEDKEY.add(this); } catch (e0) {}
+            }
+            // 合成成功态也走控制队列：兑现排在一条任务之后，所以同一个
+            // 任务里紧跟着的 close()/reset() 能先按 AbortError 拒掉它
+            // （close_cmp 的 ad_flacClose / ae_alawClose：flrej:Close called）。
+            return new Promise(function (resolve, reject) {
+                if (rec.synth) { rec.fl.push([resolve, reject]); }
+                else { rec.rej.push(reject); }
+                setTimeout(function () {
+                    if (rec.synth) {
+                        var fl = rec.fl;
+                        for (var i = 0; i < fl.length; i++) {
+                            if (fl[i][1] === reject) {
+                                fl.splice(i, 1);
+                                try { resolve(); } catch (e1) {}
+                                return;
+                            }
+                        }
+                    }
+                }, 0);
+            });
+        }
         // F-204①：flush 也会让 WebKit 重新要求 key 块。未配置/闭合态的
         // flush 会被原生 reject、状态没变，所以只在 configured 时置位。
         if (iface === 'VideoDecoder' || iface === 'AudioDecoder') {
@@ -5183,6 +5619,15 @@ var __wcWrapFlush = function (iface, native, probeGet) {
 // Illegal invocation，换成 WebKit 的接口名文案；其余异常原样透传。
 var __wcWrapGetter = function (iface, prop, native) {
     var fn = function () {
+        // 虚拟态（判死窗口 / 合成成功）：原生要么还停在 unconfigured，要么
+        // 压根没被配置过，读写都得由记录决定（F-231①）。
+        var rec = __wcRec(this);
+        if (rec) {
+            if (prop === 'state') { return rec.state; }
+            if (prop === 'decodeQueueSize' || prop === 'encodeQueueSize') {
+                return rec.q || 0;
+            }
+        }
         try {
             return native.call(this);
         } catch (e) {
@@ -21893,7 +22338,7 @@ __SVG_SRC__
                                 // （F-202）；非 codec 名字直接返回，不影响别的
                                 // repair 条目。过了才交给原生，原生报错仍走
                                 // 下面 __wkNormMsg 兜底。
-                                __wcInitCheck(name, args);
+                                var pair = __wcInitCheck(name, args);
                                 var o;
                                 try {
                                     o = Reflect.construct(base, args, t);
@@ -21905,6 +22350,7 @@ __SVG_SRC__
                                     }
                                     throw new TypeError(msg);
                                 }
+                                __wcInitSet(o, pair);
                                 seed(o, args);
                                 return o;
                             },
@@ -25678,9 +26124,12 @@ __MC_SRC__
                             // 静态 / 原型成员 / 全局描述符全等），只有 TypeError
                             // 文案是 Blink 措辞。所以只换文案、不换实例。
                             if (spec.native) {
-                                __wcInitCheck(name, args);
-                                try { return Reflect.construct(existing, args, existing); }
+                                var pair = __wcInitCheck(name, args);
+                                var made;
+                                try { made = Reflect.construct(existing, args, existing); }
                                 catch (e) { throw __wkNormErrW(e); }
+                                __wcInitSet(made, pair);
+                                return made;
                             }
                             var base = Object.create(t.prototype);
                             __wkStateW.set(base, Object.create(null));
@@ -27646,9 +28095,12 @@ __WT_SRC__
                     if (mode === 'args' && args.length < len) {
                         throw new TypeError('Not enough arguments');
                     }
-                    __wcInitCheck(name, args);
-                    try { return Reflect.construct(C, args, C); }
+                    var pair = __wcInitCheck(name, args);
+                    var made;
+                    try { made = Reflect.construct(C, args, C); }
                     catch (e) { throw __normCtorErr(e); }
+                    __wcInitSet(made, pair);
+                    return made;
                 },
             });
             try {

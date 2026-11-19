@@ -2521,6 +2521,92 @@ STATE_JS = """async () => {
                 }
                 return o;
             })();
+            const wcCfg = await (async () => {
+                // F-231①：configure 的能力判定跟 isConfigSupported 是同一张
+                // WebKit 表，但失败要异步：同步返回时 state 已是 configured，
+                // 下一个任务才报 NotSupportedError 并关实例。这一族此前只测
+                // 了静态口（wcCodecs / wcIcs），实例口照收是漏网项。
+                // 每条都等到判定窗口之后（60ms 足够）再读终态。
+                if (typeof window.VideoDecoder !== 'function') { return 'absent'; }
+                const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+                const one = async (Ctor, cfg) => {
+                    const ev = [];
+                    let d;
+                    try { d = new Ctor({output: () => {},
+                                        error: (e) => ev.push(e.name + '|' + e.message)}); }
+                    catch (e) { return 'ctor:' + e.name; }
+                    let st0;
+                    try { d.configure(cfg); st0 = d.state; }
+                    catch (e) { return 'sync:' + e.name + '|' + String(e.message).slice(0, 24); }
+                    await wait(60);
+                    let st = 'x';
+                    try { st = d.state; } catch (e) {}
+                    try { d.close(); } catch (e) {}
+                    return 'st0=' + st0 + ',st=' + st
+                        + (ev.length ? ',err=' + ev[0] : '');
+                };
+                const vd = (c) => ({codec: c, codedWidth: 16, codedHeight: 16});
+                const VE = window.VideoEncoder;
+                const out = {};
+                for (const c of ['av01.0.04M.08', 'vp8.0', 'vp80', 'VP8',
+                                 'vp09.01', 'vp09.00.10.08']) {
+                    out[c] = await one(window.VideoDecoder, vd(c));
+                }
+                if (typeof VE === 'function') {
+                    for (const c of ['av01.0.04M.08', 'vp8.0', 'vp80', 'VP8']) {
+                        out['e_' + c] = await one(VE, {codec: c, width: 16, height: 16});
+                    }
+                    out['e_vp8'] = await one(VE, {codec: 'vp8', width: 16, height: 16});
+                }
+                out.vp8 = await one(window.VideoDecoder, vd('vp8'));
+                // F-231① 的合成成功支：WebKit 收、Blink 在 configure 之后
+                // 异步拒（`Unsupported configuration`）的那批——带非空
+                // description 的 mp4a.40.* / flac / vorbis、opus+description、
+                // Blink 窄解析不认的 pcm 变体。仿真走虚拟成功态，终态必须是
+                // configured 且不出错；解码只有 flac 与 mp4a.40.* 会报 Cocoa
+                // 那句。整表来自 /tmp/wcacc/js_audesc2.js 与 js_synthdec.js。
+                if (typeof window.AudioDecoder === 'function') {
+                    const D = (n) => new Uint8Array(n);
+                    const ac = (c) => ({codec: c, sampleRate: 48000, numberOfChannels: 2});
+                    const dec = async (cfg) => {
+                        const ev = [];
+                        let d;
+                        try { d = new window.AudioDecoder({output: () => {},
+                            error: (e) => ev.push(e.name + '|' + e.message)}); }
+                        catch (e) { return 'ctor:' + e.name; }
+                        try { d.configure(cfg); } catch (e) { return 'sync:' + e.name; }
+                        let st0 = d.state;
+                        try { d.decode(new EncodedAudioChunk({type: 'key', timestamp: 0,
+                            data: D(4)})); } catch (e) { return 'dec:' + e.name; }
+                        await wait(60);
+                        let st = 'x';
+                        try { st = d.state; } catch (e) {}
+                        try { d.close(); } catch (e) {}
+                        return 'st0=' + st0 + ',st=' + st
+                            + (ev.length ? ',err=' + ev[0] : '');
+                    };
+                    out.ad_aacD = await one(window.AudioDecoder,
+                        Object.assign(ac('mp4a.40.2'), {description: D(19)}));
+                    out.ad_aacD_dec = await dec(
+                        Object.assign(ac('mp4a.40.2'), {description: D(19)}));
+                    out.ad_flacD = await one(window.AudioDecoder,
+                        Object.assign(ac('flac'), {description: D(19)}));
+                    out.ad_flacD_dec = await dec(
+                        Object.assign(ac('flac'), {description: D(19)}));
+                    out.ad_vorbD = await one(window.AudioDecoder,
+                        Object.assign(ac('vorbis'), {description: D(19)}));
+                    out.ad_vorbD_dec = await dec(
+                        Object.assign(ac('vorbis'), {description: D(19)}));
+                    out.ad_opusD = await one(window.AudioDecoder,
+                        Object.assign(ac('opus'), {description: D(19)}));
+                    out.ad_alawD_dec = await dec(
+                        Object.assign(ac('alaw'), {description: D(19)}));
+                    out.ad_pcmOdd = await one(window.AudioDecoder, ac('pcm--s16'));
+                    out.ad_pcmD = await one(window.AudioDecoder,
+                        Object.assign(ac('pcm-s16'), {description: D(0)}));
+                }
+                return out;
+            })();
             const wcVal = (() => {
                 // 数据类构造器过了「转换层」之后的**有效性**文案（F-205）。WebKit
                 // 把这一族收进五句话：AudioData 一律 `Invalid init data`，
@@ -3512,6 +3598,7 @@ STATE_JS = """async () => {
                 wcInit: wcInit,
                 wcData: wcData,
                 wcVal: wcVal,
+                wcCfg: wcCfg,
                 staticAdd: {dvbpe: 'BYTES_PER_ELEMENT' in DataView,
                             regMultiline: 'multiline' in RegExp,
                             regDollar1: '$1' in RegExp,
@@ -4978,11 +5065,59 @@ try {
     + ' })(NS[i]); }'
     + ' self.__wcFlushP = Promise.all(jobs).then(function () { return o; });'
     + ' return {pending: true}; })()'
+    // F-231①：configure 的行为与 isConfigSupported 同表——同步收下、state 变
+    // configured，下一个任务才报 NotSupportedError 并关实例。Worker 里的
+    // VideoDecoder 是 Blink 原生全局（补建链路整条跳过），实例口必须单独量。
+    // 与 wcFlushP 同一形状：字面量里只放占位（Promise 进 postMessage 会
+    // DataCloneError），真值挂在 self.__wcCfgP 上由末尾 Promise.all 取回。
+    + ' , wcCfgP: (function () {'
+    + ' var V = self.VideoDecoder;'
+    + ' if (typeof V !== "function") {'
+    + ' self.__wcCfgP = Promise.resolve("absent"); return {pending: true}; }'
+    + ' var one = function (Ctor, cfg) {'
+    + ' var ev = [];'
+    + ' var d;'
+    + ' try { d = new Ctor({output: function () {},'
+    + ' error: function (e) { ev.push(e.name + "|" + e.message); }}); }'
+    + ' catch (e) { return Promise.resolve("ctor:" + e.name); }'
+    + ' var st0;'
+    + ' try { d.configure(cfg); st0 = d.state; }'
+    + ' catch (e) { return Promise.resolve("sync:" + e.name); }'
+    + ' return new Promise(function (r) { setTimeout(r, 60); })'
+    + ' .then(function () {'
+    + ' var st = "x";'
+    + ' try { st = d.state; } catch (e) {}'
+    + ' try { d.close(); } catch (e) {}'
+    + ' return "st0=" + st0 + ",st=" + st'
+    + ' + (ev.length ? ",err=" + ev[0] : ""); }); };'
+    + ' var vd = function (c) {'
+    + ' return {codec: c, codedWidth: 16, codedHeight: 16}; };'
+    + ' var CS = ["av01.0.04M.08", "vp8.0", "vp80", "VP8", "vp09.01",'
+    + ' "vp09.00.10.08"];'
+    + ' var jobs = [];'
+    + ' for (var i = 0; i < CS.length; i++) { jobs.push(one(V, vd(CS[i]))); }'
+    + ' var VE = self.VideoEncoder;'
+    + ' var EC = ["av01.0.04M.08", "vp8.0", "vp80", "VP8"];'
+    + ' if (typeof VE === "function") {'
+    + ' for (var i = 0; i < EC.length; i++) {'
+    + ' jobs.push(one(VE, {codec: EC[i], width: 16, height: 16})); }'
+    + ' jobs.push(one(VE, {codec: "vp8", width: 16, height: 16})); }'
+    + ' jobs.push(one(V, vd("vp8")));'
+    + ' self.__wcCfgP = Promise.all(jobs).then(function (v) {'
+    + ' var o = {}; var k = 0, i;'
+    + ' for (i = 0; i < CS.length; i++) { o[CS[i]] = v[k++]; }'
+    + ' if (typeof VE === "function") {'
+    + ' for (i = 0; i < EC.length; i++) { o["e_" + EC[i]] = v[k++]; }'
+    + ' o["e_vp8"] = v[k++]; }'
+    + ' o.vp8 = v[k];'
+    + ' return o; });'
+    + ' return {pending: true}; })()'
     + ' , mediaW: (function () { var ns = ["WebKitPlaybackTargetAvailabilityEvent","WebKitMediaKeys","WebKitMediaKeySession","WebKitMediaKeyMessageEvent","WebKitMediaKeyNeededEvent","WebKitMediaKeyError","HTMLMediaElement","HTMLVideoElement"];'
     + ' var o = {}; for (var i = 0; i < ns.length; i++) { try { o[ns[i]] = typeof self[ns[i]]; } catch (e) { o[ns[i]] = "ERR"; } } return o; })()'
     + '}); Promise.all([self.__wcP, self.__wcIcsP, self.__wcFlushP'
-    + ' || Promise.resolve({})]).then(function (v) {'
-    + ' postMessage({wcCodecs: v[0], wcIcs: v[1], wcFlush: v[2]}); }, function () {'
+    + ' || Promise.resolve({}), self.__wcCfgP || Promise.resolve({})]).then(function (v) {'
+    + ' postMessage({wcCodecs: v[0], wcIcs: v[1], wcFlush: v[2], wcCfg: v[3]});'
+    + ' }, function () {'
     + ' postMessage({wcCodecs: "ERR"}); }); }, 300);';
   var w = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
   window.workerData = {};
@@ -8612,6 +8747,79 @@ async def main() -> int:
                     return False
             return True
 
+        # F-231①（第九十三轮）：configure 的能力判定跟 isConfigSupported 同表，
+        # 但失败是异步的——同步返回时 state 已是 configured，下一个任务才报
+        # NotSupportedError 并关实例。整表来自 /tmp/wcacc/js_gatecfg.js 在
+        # WebKit 26.5 上的实测（/tmp/wcacc/gatecfg_wk.out）。`Not supported`
+        # 那两句是 vp8.0 / vp80 legacy 拼写的真实文案，与 `Codec is not
+        # supported` 不是同一句，别合并。
+        _WC_CFG_ROWS = {
+            "av01.0.04M.08":
+                "st0=configured,st=closed,err=NotSupportedError|Codec is not supported",
+            "vp8.0":
+                "st0=configured,st=closed,err=NotSupportedError|Not supported",
+            "vp80":
+                "st0=configured,st=closed,err=NotSupportedError|Not supported",
+            "VP8":
+                "st0=configured,st=closed,err=NotSupportedError|Codec is not supported",
+            "vp09.01":
+                "st0=configured,st=closed,err=NotSupportedError|Codec is not supported",
+            "vp09.00.10.08": "st0=configured,st=configured",
+            "e_av01.0.04M.08":
+                "st0=configured,st=closed,err=NotSupportedError|Codec is not supported",
+            "e_vp8.0":
+                "st0=configured,st=closed,err=NotSupportedError|Not supported",
+            "e_vp80":
+                "st0=configured,st=closed,err=NotSupportedError|Not supported",
+            "e_VP8":
+                "st0=configured,st=closed,err=NotSupportedError|Codec is not supported",
+            "e_vp8": "st0=configured,st=configured",
+            "vp8": "st0=configured,st=configured",
+        }
+
+        _WC_CFG_DEC_ROWS = (
+            "av01.0.04M.08", "vp8.0", "vp80", "VP8", "vp09.01",
+            "vp09.00.10.08", "vp8")
+
+        # 合成成功支（AudioDecoder 带 description 的那批）。16.4 起 AudioDecoder
+        # 就有，但 26.x 之外没实测，按「出现即比」处理（与 VideoEncoder 同口径）。
+        _WC_CFG_SYNTH_ROWS = {
+            "ad_aacD": "st0=configured,st=configured",
+            "ad_aacD_dec":
+                "st0=configured,st=closed,"
+                "err=EncodingError|InternalAudioDecoderCocoa decoding failed",
+            "ad_flacD": "st0=configured,st=configured",
+            "ad_flacD_dec":
+                "st0=configured,st=closed,"
+                "err=EncodingError|InternalAudioDecoderCocoa decoding failed",
+            "ad_vorbD": "st0=configured,st=configured",
+            "ad_vorbD_dec": "st0=configured,st=configured",
+            "ad_opusD": "st0=configured,st=configured",
+            "ad_alawD_dec": "st0=configured,st=configured",
+            "ad_pcmOdd": "st0=configured,st=configured",
+            # 空 description 是同步 TypeError，走的是既有转换层（不是合成支）。
+            "ad_pcmD": "sync:TypeError|Config is not valid",
+        }
+
+        def _wc_cfg_rows_ok(rows, worker=False):
+            """rows：wcCfg / wk 侧 wcCfg 采集结果。VideoDecoder 六行 + vp8
+            全版本都要比；其余两族（VideoEncoder 四行、AudioDecoder 合成支）
+            在 26.x 之外没有实测口径，只要求「出现即与表一致」。"""
+            if not isinstance(rows, dict):
+                return False
+            for name in _WC_CFG_DEC_ROWS:
+                if rows.get(name) != _WC_CFG_ROWS[name]:
+                    return False
+            for name in _WC_CFG_ROWS:
+                if name in _WC_CFG_DEC_ROWS or name not in rows:
+                    continue
+                if rows[name] != _WC_CFG_ROWS[name]:
+                    return False
+            for name, want in _WC_CFG_SYNTH_ROWS.items():
+                if name in rows and rows[name] != want:
+                    return False
+            return True
+
         # 第六十四轮（F-205）：数据类构造器过了「转换层」之后的**有效性**文案。
         # 整表逐行来自套件里 wcVal 采集器本身——/tmp/fb152s/mcvalrows2.py 把那段
         # JS 原样抠出来在 WebKit 26.5 上量，74 行与打了补丁的 152 逐字一致。
@@ -9277,6 +9485,13 @@ async def main() -> int:
                           "state": "unconfigured", "dq": 0, "realProto": True})
                      or (not _ios_at_least(26)
                          and str(wk_main["wkCtor"].get("__ad")).startswith("ERR:")))),
+            # 第九十三轮（F-231①）：实例口与静态口必须用同一张能力表——
+            # configure 收下不支持的 codec、state 变 configured、下一个任务再
+            # 报 NotSupportedError 并关实例。此前只测静态口，实例口整族漏网。
+            "页面：VideoDecoder/Encoder 的 configure 判死态 == WebKit（F-231①）": (
+                _wc_cfg_rows_ok((state.get("addMembers") or {}).get("wcCfg"))),
+            "Worker：VideoDecoder/Encoder 的 configure 判死态 == WebKit（F-231①）": (
+                _wc_cfg_rows_ok(wk_main.get("wcCfg"), worker=True)),
             # 第六十一轮：成员级文案（configure/decode/encode/close/state getter）
             # 与重载别名键。构造文案已经接管，成员这一层此前整族漏网——检测站
             # 用 `Proto.method.call({})` 一句就能分辨 Blink/WebKit。
