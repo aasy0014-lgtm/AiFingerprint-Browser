@@ -22101,6 +22101,471 @@ __SVG_SRC__
                         enumerable: true, configurable: true,
                     });
                 })();
+                // RTCPeerConnection：RTCConfiguration / RTCIceServer 的字典转换、
+                // ICE URL 校验链与 getConfiguration 反射（F-232）。
+                // 真机是 JSC 生成的 WebIDL 绑定 + libwebrtc：成员按字母序读、
+                // 报错一律裸文案、URL 先过滤再逐条校验，反射只给 7 个键且回显
+                // 输入的原始串。Blink 在读取顺序、文案、过滤规则、反射键集上
+                // 全不同，这里整层接管，只把校验过的结果交给 Blink。
+                (function () {
+                    var C = window.RTCPeerConnection;
+                    if (!C || typeof C !== 'function' || !C.prototype) { return; }
+                    var proto = C.prototype;
+                    var store = new WeakMap();
+
+                    var isObj = function (v) {
+                        return (typeof v === 'object' && v !== null)
+                            || typeof v === 'function';
+                    };
+                    var dom = function (msg, name) {
+                        return new DOMException(msg, name);
+                    };
+                    var typeErr = function (msg) { return new TypeError(msg); };
+
+                    // ToString：Symbol 有专门文案，其余走原生 String()。
+                    var toStr = function (v) {
+                        if (typeof v === 'symbol') {
+                            throw typeErr('Cannot convert a symbol to a string');
+                        }
+                        return String(v);
+                    };
+                    // 枚举：undefined 取默认；其余先 ToString，不在接受域就报裸
+                    // `Type error`——真机不区分原因（大小写、数字、布尔都一样）。
+                    var toEnum = function (v, allowed, dflt) {
+                        if (v === undefined) { return dflt; }
+                        var s = toStr(v);
+                        if (allowed.indexOf(s) < 0) { throw typeErr('Type error'); }
+                        return s;
+                    };
+                    // [EnforceRange] octet：向零截断（不是 floor），报的是截断后的值。
+                    var toOctet = function (v, dflt) {
+                        if (v === undefined) { return dflt; }
+                        if (typeof v === 'symbol') {
+                            throw typeErr('Cannot convert a symbol to a number');
+                        }
+                        if (typeof v === 'bigint') {
+                            throw typeErr("Conversion from 'BigInt' to 'number' is not allowed.");
+                        }
+                        var n = Number(v);
+                        var t = (n < 0) ? Math.ceil(n) : Math.floor(n);
+                        if (t === 0) { t = 0; }
+                        if (!(t >= 0 && t <= 255)) {
+                            throw typeErr('Value ' + String(t)
+                                + ' is outside the range [0, 255]');
+                        }
+                        return t;
+                    };
+                    // 序列：非对象 → `Value is not a sequence`；对象没有可调用的
+                    // @@iterator → `Type error`；迭代器自己抛的异常原样上抛。
+                    var toSeq = function (v, each) {
+                        if (v === undefined) { return undefined; }
+                        if (!isObj(v)) { throw typeErr('Value is not a sequence'); }
+                        var it = v[Symbol.iterator];
+                        if (typeof it !== 'function') { throw typeErr('Type error'); }
+                        var out = [];
+                        var it0 = it.call(v);
+                        for (;;) {
+                            var step = it0.next();
+                            if (step.done) { break; }
+                            out.push(each(step.value));
+                        }
+                        return out;
+                    };
+                    // RTCIceServer：读取序 credential → urls → username。
+                    // urls 必填，缺了就不读 username（真机实测）。
+                    // urls 是 (DOMString or sequence<DOMString>) 联合：对象且带
+                    // 可调用 @@iterator 才走序列，否则整体 ToString。
+                    var toSrv = function (v) {
+                        var o = {};
+                        if (v !== null && v !== undefined) {
+                            if (!isObj(v)) { throw typeErr('Type error'); }
+                            o = v;
+                        }
+                        var s = { credential: null, urls: [], username: null };
+                        var c = o.credential;
+                        if (c !== undefined) { s.credential = toStr(c); }
+                        var u = o.urls;
+                        if (u === undefined) {
+                            throw typeErr('Member RTCIceServer.urls is required '
+                                + 'and must be an instance of (DOMString or sequence)');
+                        }
+                        if (isObj(u)) {
+                            var it = u[Symbol.iterator];
+                            if (it === undefined || it === null) {
+                                s.urls = [toStr(u)];
+                            } else if (typeof it !== 'function') {
+                                throw typeErr('Symbol.iterator property should be callable');
+                            } else {
+                                s.urls = toSeq(u, toStr);
+                            }
+                        } else {
+                            s.urls = [toStr(u)];
+                        }
+                        var n = o.username;
+                        if (n !== undefined) { s.username = toStr(n); }
+                        return s;
+                    };
+                    // RTCConfiguration：成员按字母序读（实测的顺序，不是 IDL 顺序）。
+                    var toCfg = function (v) {
+                        if (v === undefined || v === null) { v = {}; }
+                        else if (!isObj(v)) { throw typeErr('Type error'); }
+                        var RC = window.RTCCertificate;
+                        var c = {};
+                        c.bundlePolicy = toEnum(v.bundlePolicy,
+                            ['balanced', 'max-compat', 'max-bundle'], 'balanced');
+                        var certs = toSeq(v.certificates, function (x) {
+                            if (typeof RC !== 'function' || !(x instanceof RC)) {
+                                throw typeErr('Type error');
+                            }
+                            return x;
+                        });
+                        c.certificates = certs || [];
+                        c.iceCandidatePoolSize = toOctet(v.iceCandidatePoolSize, 0);
+                        var srvs = toSeq(v.iceServers, toSrv);
+                        c.iceServers = srvs || [];
+                        c.iceTransportPolicy = toEnum(v.iceTransportPolicy,
+                            ['relay', 'all'], 'all');
+                        c.rtcpMuxPolicy = toEnum(v.rtcpMuxPolicy,
+                            ['negotiate', 'require'], 'require');
+                        c.targetLatency = toEnum(v.targetLatency,
+                            ['lowest', 'none'], 'lowest');
+                        return c;
+                    };
+
+                    // Fetch 的 blocked port 表 + 0（URL.cpp:portAllowed）。
+                    var BLOCKED = [0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25,
+                        37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109,
+                        110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179,
+                        389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548,
+                        554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720,
+                        1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665,
+                        6666, 6667, 6668, 6669, 6679, 6697, 10080];
+                    // 特殊 scheme 永远不会是 opaque path（URLParser.cpp Scheme 状态）。
+                    var SPECIAL = { 'http:': 1, 'https:': 1, 'ws:': 1, 'wss:': 1,
+                                    'ftp:': 1, 'file:': 1 };
+                    // RFC 3986 reg-name 的字符集（libwebrtc kRegNameCharacters）。
+                    var REGNAME = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+                        + '0123456789-._~%!$&' + "'()*+,;=";
+
+                    var parseURL = function (s) {
+                        try { return new URL(s); } catch (e) { return null; }
+                    };
+                    // hasOpaquePath：非特殊 scheme 且 ':' 后第一个字符不是 '/'。
+                    var isOpaqueURL = function (u) {
+                        if (SPECIAL[u.protocol]) { return false; }
+                        return u.href.slice(u.protocol.length).charAt(0) !== '/';
+                    };
+                    // hasQuery()：真对 `stun:x?` 这种空查询也成立，不能看 search。
+                    var hasQueryURL = function (u) {
+                        var h = u.href;
+                        var hash = h.indexOf('#');
+                        if (hash >= 0) { h = h.slice(0, hash); }
+                        return h.indexOf('?') >= 0;
+                    };
+                    // isIPAddressDisallowed：只认点分四段全零，且不去 IPv6 方括号。
+                    var zeroQuad = function (h) {
+                        if (!h) { return false; }
+                        var p = h.split('.');
+                        if (p.length !== 4) { return false; }
+                        for (var i = 0; i < 4; i++) {
+                            var q = p[i];
+                            if (q.length === 0 || q.length > 3) { return false; }
+                            for (var j = 0; j < q.length; j++) {
+                                if (q.charAt(j) !== '0') { return false; }
+                            }
+                        }
+                        return true;
+                    };
+                    // libwebrtc ParseIceServerUrl 的端口解析：全数字，空串也算失败。
+                    var parsePort = function (t) {
+                        if (t.length === 0) { return null; }
+                        for (var i = 0; i < t.length; i++) {
+                            var ch = t.charCodeAt(i);
+                            if (ch < 48 || ch > 57) { return null; }
+                        }
+                        return Number(t);
+                    };
+                    var utf8Len = function (s) {
+                        try { return new TextEncoder().encode(s).length; }
+                        catch (e) { return s.length; }
+                    };
+                    // libwebrtc 层：解析的是 WK 序列化后的串（URL::string()，
+                    // 即原生 URL 的 href）。任一失败都落成 Bad Configuration Parameters。
+                    var backendOK = function (href, s) {
+                        var colon = href.indexOf(':');
+                        if (colon < 0 || colon === href.length - 1) { return false; }
+                        var scheme = href.slice(0, colon);
+                        if (scheme !== 'stun' && scheme !== 'stuns'
+                            && scheme !== 'turn' && scheme !== 'turns') { return false; }
+                        var host = href.slice(colon + 1);
+                        if (host.indexOf('@') >= 0) { return false; }
+                        var port = (scheme === 'turns') ? 5349 : 3478;
+                        var addr;
+                        if (host.charAt(0) === '[') {
+                            var rb = host.lastIndexOf(']');
+                            if (rb < 0) { return false; }
+                            var cx = host.indexOf(':', rb);
+                            if (cx >= 0) {
+                                var pv = parsePort(host.slice(rb + 2));
+                                if (pv === null) { return false; }
+                                port = pv;
+                            }
+                            addr = host.slice(1, rb);
+                        } else {
+                            var cp = host.indexOf(':');
+                            if (cp >= 0) {
+                                var px = parsePort(host.slice(cp + 1));
+                                if (px === null) { return false; }
+                                port = px;
+                                addr = host.slice(0, cp);
+                            } else {
+                                addr = host;
+                            }
+                            for (var i = 0; i < addr.length; i++) {
+                                if (REGNAME.indexOf(addr.charAt(i)) < 0) { return false; }
+                            }
+                        }
+                        if (addr.length === 0) { return false; }
+                        if (port <= 0 || port > 0xffff) { return false; }
+                        if (scheme === 'turn' || scheme === 'turns') {
+                            var un = (s.username === null) ? '' : s.username;
+                            var pw = (s.credential === null) ? '' : s.credential;
+                            if (un.length === 0 || pw.length === 0) { return false; }
+                        }
+                        return true;
+                    };
+                    // ICE URL 校验链（RTCPeerConnection.cpp:iceServersFromConfiguration）。
+                    // 每台服务器先整表过滤（.local 路径尾 / 禁用端口 / 全零 IPv4，
+                    // 静默丢弃），空了就 Empty ICE servers list；再逐条走 WebKit 的
+                    // 校验；libwebrtc 那层最后统一做，所以分两趟。
+                    var validate = function (list) {
+                        var out = [];
+                        for (var i = 0; i < list.length; i++) {
+                            var src = list[i];
+                            var kept = [];
+                            for (var j = 0; j < src.urls.length; j++) {
+                                var raw = src.urls[j];
+                                var fu = parseURL(raw);
+                                if (fu) {
+                                    var bad = fu.pathname.slice(-6).toLowerCase()
+                                        === '.local';
+                                    if (!bad && fu.port !== '') {
+                                        bad = BLOCKED.indexOf(Number(fu.port)) >= 0;
+                                    }
+                                    if (!bad) { bad = zeroQuad(fu.hostname); }
+                                    if (bad) { continue; }
+                                }
+                                kept.push(raw);
+                            }
+                            if (kept.length === 0) {
+                                throw dom('Empty ICE servers list', 'SyntaxError');
+                            }
+                            for (var k = 0; k < kept.length; k++) {
+                                var ku = parseURL(kept[k]);
+                                if (!ku || !isOpaqueURL(ku)) {
+                                    throw dom('STUN/TURN URL should be opaque-path',
+                                              'SyntaxError');
+                                }
+                                var sch = ku.protocol.slice(0, -1);
+                                if (sch === 'turn' || sch === 'turns') {
+                                    // 真机不接受任何 TURN 查询串（含 legal 的
+                                    // ?transport=udp，实测），与源码分支不符，按实测。
+                                    if (hasQueryURL(ku)) {
+                                        throw dom('Invalid TURN URL query string',
+                                                  'SyntaxError');
+                                    }
+                                    if (src.credential === null
+                                        || src.username === null) {
+                                        throw dom('TURN/TURNS server requires both '
+                                            + 'username and credential',
+                                            'InvalidAccessError');
+                                    }
+                                    if (src.credential.length > 64
+                                        || src.username.length > 64) {
+                                        if (utf8Len(src.credential) > 509
+                                            || utf8Len(src.username) > 509) {
+                                            throw dom('TURN/TURNS username and/or '
+                                                + 'credential are too long',
+                                                'InvalidAccessError');
+                                        }
+                                    }
+                                } else if (sch !== 'stun' && sch !== 'stuns') {
+                                    throw dom('ICE server protocol not supported',
+                                              'SyntaxError');
+                                } else if (hasQueryURL(ku)) {
+                                    throw dom('Invalid STUN URL', 'SyntaxError');
+                                }
+                            }
+                            out.push({ urls: kept, username: src.username,
+                                       credential: src.credential });
+                        }
+                        for (var m = 0; m < out.length; m++) {
+                            for (var q = 0; q < out[m].urls.length; q++) {
+                                if (!backendOK(parseURL(out[m].urls[q]).href, out[m])) {
+                                    throw dom('Bad Configuration Parameters',
+                                              'InvalidAccessError');
+                                }
+                            }
+                        }
+                        return out;
+                    };
+
+                    var emptyCfg = function () {
+                        return { bundlePolicy: 'balanced', certificates: [],
+                                 iceCandidatePoolSize: 0, iceServers: [],
+                                 iceTransportPolicy: 'all',
+                                 rtcpMuxPolicy: 'require', targetLatency: 'lowest' };
+                    };
+                    var stateOf = function (pc) {
+                        var s = store.get(pc);
+                        if (!s) { s = { cfg: emptyCfg() }; store.set(pc, s); }
+                        return s;
+                    };
+                    // 交给 Blink 的字典：只放它认识的成员，URL 用过滤后的原文。
+                    var nativeCfg = function (c, servers) {
+                        var o = {
+                            bundlePolicy: c.bundlePolicy,
+                            iceCandidatePoolSize: c.iceCandidatePoolSize,
+                            iceServers: [],
+                            iceTransportPolicy: c.iceTransportPolicy,
+                            rtcpMuxPolicy: c.rtcpMuxPolicy,
+                        };
+                        for (var i = 0; i < servers.length; i++) {
+                            var s = servers[i];
+                            var e = { urls: s.urls.slice() };
+                            if (s.username !== null) { e.username = s.username; }
+                            if (s.credential !== null) { e.credential = s.credential; }
+                            o.iceServers.push(e);
+                        }
+                        return o;
+                    };
+                    // 反射：7 个键、字母序、每次都新造；服务器对象只带
+                    // credential/urls/username 且缺席的省略（真机实测）。
+                    var snapshot = function (c) {
+                        var o = {};
+                        o.bundlePolicy = c.bundlePolicy;
+                        o.certificates = c.certificates.slice();
+                        o.iceCandidatePoolSize = c.iceCandidatePoolSize;
+                        var list = [];
+                        for (var i = 0; i < c.iceServers.length; i++) {
+                            var s = c.iceServers[i];
+                            var e = {};
+                            if (s.credential !== null) { e.credential = s.credential; }
+                            e.urls = s.urls.slice();
+                            if (s.username !== null) { e.username = s.username; }
+                            list.push(e);
+                        }
+                        o.iceServers = list;
+                        o.iceTransportPolicy = c.iceTransportPolicy;
+                        o.rtcpMuxPolicy = c.rtcpMuxPolicy;
+                        o.targetLatency = c.targetLatency;
+                        return o;
+                    };
+                    var toStore = function (c, servers) {
+                        return { bundlePolicy: c.bundlePolicy,
+                                 certificates: c.certificates.slice(),
+                                 iceCandidatePoolSize: c.iceCandidatePoolSize,
+                                 iceServers: servers,
+                                 iceTransportPolicy: c.iceTransportPolicy,
+                                 rtcpMuxPolicy: c.rtcpMuxPolicy,
+                                 targetLatency: c.targetLatency };
+                    };
+
+                    var brand = function (self, m) {
+                        if (!__slotHas(proto, self)) {
+                            throw __wkBrandErr('RTCPeerConnection', m, 'method');
+                        }
+                    };
+                    var nativeGet = proto.getConfiguration;
+                    var nativeSet = proto.setConfiguration;
+                    var nativeClose = proto.close;
+                    var defineM = function (name, fn) {
+                        Object.defineProperty(proto, name, {
+                            value: __maskNative(fn, name),
+                            writable: true, enumerable: true, configurable: true,
+                        });
+                    };
+                    // 三个方法都先做接收者校验（真机在字典转换之前就报 brand）。
+                    defineM('getConfiguration', function () {
+                        brand(this, 'getConfiguration');
+                        return snapshot(stateOf(this).cfg);
+                    });
+                    defineM('setConfiguration', function () {
+                        brand(this, 'setConfiguration');
+                        var c = toCfg(arguments[0]);
+                        if (this.signalingState === 'closed') {
+                            throw dom('The object is in an invalid state.',
+                                      'InvalidStateError');
+                        }
+                        var cur = stateOf(this).cfg;
+                        if (c.bundlePolicy !== cur.bundlePolicy) {
+                            throw dom('BundlePolicy does not match existing policy',
+                                      'InvalidModificationError');
+                        }
+                        if (c.rtcpMuxPolicy !== cur.rtcpMuxPolicy) {
+                            throw dom('RTCPMuxPolicy does not match existing policy',
+                                      'InvalidModificationError');
+                        }
+                        var lds = (this.currentLocalDescription !== null
+                                   || this.pendingLocalDescription !== null);
+                        if (c.iceCandidatePoolSize !== cur.iceCandidatePoolSize && lds) {
+                            throw dom('IceTransportPolicy pool size does not match '
+                                + 'existing pool size', 'InvalidModificationError');
+                        }
+                        var servers = validate(c.iceServers);
+                        if (c.certificates.length) {
+                            if (c.certificates.length !== cur.certificates.length) {
+                                throw dom('Certificates parameters are different',
+                                          'InvalidModificationError');
+                            }
+                            for (var i = 0; i < c.certificates.length; i++) {
+                                if (cur.certificates.indexOf(c.certificates[i]) < 0) {
+                                    throw dom('A certificate given in constructor '
+                                        + 'is not present', 'InvalidModificationError');
+                                }
+                            }
+                        }
+                        if (c.targetLatency !== cur.targetLatency) {
+                            throw typeErr('Configuration targetLatency is immutable');
+                        }
+                        Reflect.apply(nativeSet, this, [nativeCfg(c, servers)]);
+                        stateOf(this).cfg = toStore(c, servers);
+                    });
+                    defineM('close', function () {
+                        brand(this, 'close');
+                        return Reflect.apply(nativeClose, this, []);
+                    });
+
+                    var out = new Proxy(C, {
+                        construct: function (t, args) {
+                            var c = toCfg(args[0]);
+                            var servers = validate(c.iceServers);
+                            var pc = Reflect.construct(C, [nativeCfg(c, servers)], t);
+                            store.set(pc, { cfg: toStore(c, servers) });
+                            return pc;
+                        },
+                        apply: function () {
+                            throw typeErr("Constructor requires 'new' operator");
+                        },
+                    });
+                    try { __maskNative(out, 'RTCPeerConnection', null, true); } catch (e) {}
+                    try {
+                        Object.defineProperty(out, 'length',
+                                              { value: C.length, configurable: true });
+                    } catch (e) {}
+                    try {
+                        Object.defineProperty(proto, 'constructor', {
+                            value: out, writable: true, enumerable: false,
+                            configurable: true,
+                        });
+                    } catch (e) {}
+                    try {
+                        Object.defineProperty(window, 'RTCPeerConnection', {
+                            value: out, writable: true, enumerable: false,
+                            configurable: true,
+                        });
+                    } catch (e) {}
+                })();
                 // AbstractRange：真机把 startContainer/endContainer 放在
                 // AbstractRange.prototype 上（Range → AbstractRange → Object）；
                 // Blink 把它们留在内部 NodeRange.prototype。复制描述符即可让

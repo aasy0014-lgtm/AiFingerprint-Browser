@@ -3386,6 +3386,140 @@ STATE_JS = """async () => {
                 }
                 return out;
             })();
+            const wcRtc = (() => {
+                // RTCPeerConnection 的字典转换 / ICE URL 校验链 / 反射面
+                // （F-232）。真机是 JSC 绑定 + libwebrtc：成员按字母序读、
+                // 文案一律裸句、URL 先整表过滤再逐条校验。Blink 这几层全
+                // 不同，整层由注入器接管。整表逐行来自 WebKit 26.5 实测
+                // （/tmp/wcacc/js_rtc{27,28,29,30,31}.js）。
+                const out = {};
+                const t = (k, fn) => {
+                    try {
+                        const r = fn();
+                        out[k] = (r === undefined || r === null)
+                            ? 'ok'
+                            : (typeof r === 'object' ? 'ok:obj' : 'ok:' + r);
+                    } catch (e) { out[k] = e.name + '|' + e.message; }
+                };
+                if (typeof self.RTCPeerConnection !== 'function') {
+                    return 'absent';
+                }
+                const C = self.RTCPeerConnection;
+                const mk = (cfg) => {
+                    const pc = new C(cfg);
+                    const r = JSON.stringify(pc.getConfiguration().iceServers);
+                    pc.close();
+                    return r;
+                };
+                const srv = (u, extra) => mk({iceServers: [
+                    Object.assign({urls: u}, extra || {})]});
+                // 构造参数：非对象一律裸 `Type error`；null/undefined/数组/
+                // 函数/Date 都当空字典；不带 new 是独立一句。
+                t('ctorNum', () => { new C(4); });
+                t('ctorStr', () => { new C('x'); });
+                t('ctorBig', () => { new C(4n); });
+                t('ctorNull', () => { new C(null); });
+                t('ctorArr', () => { new C([]); });
+                t('ctorBare', () => { C(); });
+                // [EnforceRange] octet：向零截断，报截断后的值。
+                t('poolBig', () => { new C({iceCandidatePoolSize: 4n}); });
+                t('poolSym', () => { new C({iceCandidatePoolSize: Symbol('q')}); });
+                t('poolNeg', () => { new C({iceCandidatePoolSize: -1.5}); });
+                t('poolOver', () => { new C({iceCandidatePoolSize: 256.7}); });
+                t('poolNaN', () => { new C({iceCandidatePoolSize: NaN}); });
+                t('poolNegHalf', () => new C({iceCandidatePoolSize: -0.5})
+                    .getConfiguration().iceCandidatePoolSize);
+                t('poolRound', () => new C({iceCandidatePoolSize: 255.9})
+                    .getConfiguration().iceCandidatePoolSize);
+                // 枚举：大小写不符也是裸 `Type error`；targetLatency 的
+                // `standard` 只有 Blink 认。
+                t('tlStandard', () => { new C({targetLatency: 'standard'}); });
+                t('tlNone', () => new C({targetLatency: 'none'})
+                    .getConfiguration().targetLatency);
+                t('tlNum', () => { new C({targetLatency: 1}); });
+                t('bpBad', () => { new C({bundlePolicy: 'max'}); });
+                t('vpBig', () => { new C({iceTransportPolicy: 4n}); });
+                // 序列层：非对象 → `Value is not a sequence`；对象无可调用
+                // @@iterator → `Type error`；urls 的联合多一句 callable。
+                t('seqSym', () => { new C({iceServers: Symbol()}); });
+                t('seqStr', () => { new C({certificates: 'x'}); });
+                t('iterNoncall', () => srv({[Symbol.iterator]: 5}));
+                t('iterUndef', () => srv({[Symbol.iterator]: undefined}));
+                t('elNull', () => mk({iceServers: [null]}));
+                t('elNum', () => mk({iceServers: [4]}));
+                t('elNoUrls', () => mk({iceServers: [{}]}));
+                t('urlsSym', () => srv(Symbol()));
+                // ICE URL 校验链。
+                t('uRel', () => srv('abc'));
+                t('uEmpty', () => srv(''));
+                t('uMailto', () => srv('mailto:x'));
+                t('uHttp', () => srv('http://x'));
+                t('uSlash', () => srv('stun:x/'));
+                t('uLocal', () => srv('stun:x.local'));
+                t('uLocalPort', () => srv('stun:x.local:3478'));
+                t('uZero', () => srv('stun://0.0.0.0:3478'));
+                t('uPort6000', () => srv('stun:x:6000'));
+                t('uPortBig', () => srv('stun:x:99999'));
+                t('uStunQ', () => srv('stun:x?y'));
+                t('uTurnQ', () => srv('turn:x?transport=udp', {
+                    username: 'u', credential: 'c'}));
+                t('uTurnNoCred', () => srv('turn:x'));
+                t('uTurnOk', () => srv('turn:x', {username: 'u', credential: 'c'}));
+                t('uArr0', () => srv([]));
+                t('uArr', () => srv([' stun:a ', 'stun:b.local', 'stun:c']));
+                // 反射面：7 个键、字母序、每次新造、URL 原样回显。
+                t('reflKeys', () => {
+                    const pc = new C();
+                    const r = Object.keys(pc.getConfiguration()).join(',');
+                    pc.close();
+                    return r;
+                });
+                t('reflFresh', () => {
+                    const pc = new C();
+                    const a = pc.getConfiguration();
+                    const b = pc.getConfiguration();
+                    const r = (a === b) + '|'
+                        + (a.iceServers === b.iceServers) + '|'
+                        + (Object.getPrototypeOf(a) === Object.prototype);
+                    pc.close();
+                    return r;
+                });
+                t('reflRaw', () => {
+                    const pc = new C({iceServers: [{urls: ' STUN:b '}]});
+                    const r = JSON.stringify(pc.getConfiguration());
+                    pc.close();
+                    return r;
+                });
+                t('reflOmit', () => {
+                    const pc = new C({iceServers: [{urls: 'stun:a',
+                        username: undefined}]});
+                    const r = JSON.stringify(pc.getConfiguration().iceServers[0]);
+                    pc.close();
+                    return r;
+                });
+                // 关闭态：getConfiguration 仍可读，setConfiguration 报
+                // InvalidStateError（close() 幂等）。
+                t('closedGet', () => {
+                    const pc = new C();
+                    pc.close();
+                    return Object.keys(pc.getConfiguration()).length;
+                });
+                t('closedSet', () => {
+                    const pc = new C();
+                    pc.close();
+                    pc.setConfiguration({});
+                });
+                t('closedClose', () => {
+                    const pc = new C();
+                    pc.close();
+                    pc.close();
+                    return 'ok';
+                });
+                // 接收者校验在字典转换之前。
+                t('brandGet', () => C.prototype.getConfiguration.call({}));
+                t('brandSet', () => C.prototype.setConfiguration.call({}, 5));
+                return out;
+            })();
             const c2d = document.createElement('canvas').getContext('2d');
             const m = new MouseEvent('click');
             const w = new WheelEvent('wheel');
@@ -3598,6 +3732,7 @@ STATE_JS = """async () => {
                 wcInit: wcInit,
                 wcData: wcData,
                 wcVal: wcVal,
+                wcRtc: wcRtc,
                 wcCfg: wcCfg,
                 staticAdd: {dvbpe: 'BYTES_PER_ELEMENT' in DataView,
                             regMultiline: 'multiline' in RegExp,
@@ -9222,6 +9357,73 @@ async def main() -> int:
                     return False
             return True
 
+        # 第九十四轮（F-232）：RTCPeerConnection 的字典转换 / ICE URL 校验链 /
+        # 反射面。整表逐行来自 WebKit 26.5 实测：构造参数、[EnforceRange]
+        # octet 的向零截断、枚举的裸句、序列三档、ICE URL 的先过滤后校验、
+        # 7 键反射与原始串回显。Blink 每一层都不同，注入器整层接管。
+        _WC_RTC_ROWS = {
+            "ctorNum": "TypeError|Type error",
+            "ctorStr": "TypeError|Type error",
+            "ctorBig": "TypeError|Type error",
+            "ctorNull": "ok",
+            "ctorArr": "ok",
+            "ctorBare": "TypeError|Constructor requires 'new' operator",
+            "poolBig": "TypeError|Conversion from 'BigInt' to 'number' is not allowed.",
+            "poolSym": "TypeError|Cannot convert a symbol to a number",
+            "poolNeg": "TypeError|Value -1 is outside the range [0, 255]",
+            "poolOver": "TypeError|Value 256 is outside the range [0, 255]",
+            "poolNaN": "TypeError|Value NaN is outside the range [0, 255]",
+            "poolNegHalf": "ok:0",
+            "poolRound": "ok:255",
+            "tlStandard": "TypeError|Type error",
+            "tlNone": "ok:none",
+            "tlNum": "TypeError|Type error",
+            "bpBad": "TypeError|Type error",
+            "vpBig": "TypeError|Type error",
+            "seqSym": "TypeError|Value is not a sequence",
+            "seqStr": "TypeError|Value is not a sequence",
+            "iterNoncall": "TypeError|Symbol.iterator property should be callable",
+            "iterUndef": "SyntaxError|STUN/TURN URL should be opaque-path",
+            "elNull": "TypeError|Member RTCIceServer.urls is required and must be "
+                      "an instance of (DOMString or sequence)",
+            "elNum": "TypeError|Type error",
+            "elNoUrls": "TypeError|Member RTCIceServer.urls is required and must be "
+                        "an instance of (DOMString or sequence)",
+            "urlsSym": "TypeError|Cannot convert a symbol to a string",
+            "uRel": "SyntaxError|STUN/TURN URL should be opaque-path",
+            "uEmpty": "SyntaxError|STUN/TURN URL should be opaque-path",
+            "uMailto": "SyntaxError|ICE server protocol not supported",
+            "uHttp": "SyntaxError|STUN/TURN URL should be opaque-path",
+            "uSlash": "InvalidAccessError|Bad Configuration Parameters",
+            "uLocal": "SyntaxError|Empty ICE servers list",
+            "uLocalPort": 'ok:[{"urls":["stun:x.local:3478"]}]',
+            "uZero": "SyntaxError|Empty ICE servers list",
+            "uPort6000": 'ok:[{"urls":["stun:x:6000"]}]',
+            "uPortBig": "InvalidAccessError|Bad Configuration Parameters",
+            "uStunQ": "SyntaxError|Invalid STUN URL",
+            "uTurnQ": "SyntaxError|Invalid TURN URL query string",
+            "uTurnNoCred": ("InvalidAccessError|TURN/TURNS server requires both "
+                            "username and credential"),
+            "uTurnOk": 'ok:[{"credential":"c","urls":["turn:x"],"username":"u"}]',
+            "uArr0": "SyntaxError|Empty ICE servers list",
+            "uArr": 'ok:[{"urls":[" stun:a ","stun:c"]}]',
+            "reflKeys": ("ok:bundlePolicy,certificates,iceCandidatePoolSize,"
+                         "iceServers,iceTransportPolicy,rtcpMuxPolicy,"
+                         "targetLatency"),
+            "reflFresh": "ok:false|false|true",
+            "reflRaw": ('ok:{"bundlePolicy":"balanced","certificates":[],'
+                        '"iceCandidatePoolSize":0,"iceServers":[{"urls":'
+                        '[" STUN:b "]}],"iceTransportPolicy":"all",'
+                        '"rtcpMuxPolicy":"require","targetLatency":"lowest"}'),
+            "reflOmit": 'ok:{"urls":["stun:a"]}',
+            "closedGet": "ok:7",
+            "closedSet": "InvalidStateError|The object is in an invalid state.",
+            "closedClose": "ok:ok",
+            "brandGet": ("TypeError|Can only call RTCPeerConnection.getConfiguration "
+                         "on instances of RTCPeerConnection"),
+            "brandSet": ("TypeError|Can only call RTCPeerConnection.setConfiguration "
+                         "on instances of RTCPeerConnection"),
+        }
         _f98_items = (['color']
                       + (['-webkit-backdrop-filter'] if _css_backdrop else [])
                       + (['margin-trim'] if _css_margin else [])
@@ -9595,6 +9797,11 @@ async def main() -> int:
                 isinstance(wk_main.get("wkVal"), dict)
                 and wk_main["wkVal"].get("At")
                 == (_WC_VAL_ROWS["At"] if _ios_at_least(26) else "absent")),
+            # 第九十四轮（F-232）：RTCPeerConnection 的字典转换、ICE URL 校验
+            # 链与 getConfiguration 反射。Worker 里 RTCPeerConnection 整个不
+            # 存在（页面专属接口），故只有页面一行。
+            "页面：RTCPeerConnection 字典/URL/反射 == WebKit（F-232）": (
+                (state.get("addMembers") or {}).get("wcRtc") == _WC_RTC_ROWS),
             # 成员表里 `name:arity` 是「方法的 length」，不是成员名。页面补建
             # 过去没解析这段后缀，把 configure:1 / decode:1 / encode:1 /
             # setHeaderValue:1 当成字面键装上了原型——WebKit 44 个原型普查 0
