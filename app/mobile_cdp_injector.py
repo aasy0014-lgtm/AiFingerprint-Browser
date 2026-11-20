@@ -22138,6 +22138,13 @@ __SVG_SRC__
                         return s;
                     };
                     // [EnforceRange] octet：向零截断（不是 floor），报的是截断后的值。
+                    // 另有一条 JSC 的实现分岔（JSDOMConvertNumbers.cpp 的
+                    // toSmallerUInt）：JSValue 是**非负 int32 立即数**时走快速
+                    // 路径，越界直接报裸 `Type error`，不带范围文案。分岔看的是
+                    // 表示形态不是数值——整数字面量、parseInt、JSON.parse、
+                    // 整数算术都落 int32，而字符串、`65536.0` 这种浮点字面量、
+                    // 混有浮点的数组元素都落堆上的 double，走范围文案。
+                    // JS 侧只能按 typeof 近似：数字类型 + 整值 + 在 int32 内。
                     var toOctet = function (v, dflt) {
                         if (v === undefined) { return dflt; }
                         if (typeof v === 'symbol') {
@@ -22147,6 +22154,11 @@ __SVG_SRC__
                             throw typeErr("Conversion from 'BigInt' to 'number' is not allowed.");
                         }
                         var n = Number(v);
+                        if (typeof v === 'number' && n >= 0 && n <= 2147483647
+                                && Math.floor(n) === n) {
+                            if (n <= 255) { return n; }
+                            throw typeErr('Type error');
+                        }
                         var t = (n < 0) ? Math.ceil(n) : Math.floor(n);
                         if (t === 0) { t = 0; }
                         if (!(t >= 0 && t <= 255)) {
@@ -22565,6 +22577,408 @@ __SVG_SRC__
                             configurable: true,
                         });
                     } catch (e) {}
+                })();
+                // RTCSessionDescription / RTCIceCandidate / createDataChannel（F-233）。
+                // 字典成员的读取顺序、报错文案、反射键序与属性可写性在 JSC 与
+                // Blink 上全不同：JSC 按 IDL 字母序读成员、报错一律裸文案或
+                // WebKit 自己的整句；Blink 则按 IDL 声明序读、每句都带
+                // `Failed to ...` 前缀。这里整层接管转换与校验，实例仍由 Blink
+                // 构造（原型、instanceof、内部槽都保持原生）。
+                (function () {
+                    var isObj = function (v) {
+                        return (typeof v === 'object' && v !== null)
+                            || typeof v === 'function';
+                    };
+                    var dom = function (msg, name) {
+                        return new DOMException(msg, name);
+                    };
+                    var typeErr = function (msg) { return new TypeError(msg); };
+                    var toStr = function (v) {
+                        if (typeof v === 'symbol') {
+                            throw typeErr('Cannot convert a symbol to a string');
+                        }
+                        return String(v);
+                    };
+                    var toNum = function (v) {
+                        if (typeof v === 'symbol') {
+                            throw typeErr('Cannot convert a symbol to a number');
+                        }
+                        if (typeof v === 'bigint') {
+                            throw typeErr("Conversion from 'BigInt' to "
+                                + "'number' is not allowed.");
+                        }
+                        return Number(v);
+                    };
+                    // [EnforceRange] unsigned short。JSC 的 toSmallerUInt 对
+                    // 非负 int32 立即数走快速路径，越界报裸 `Type error`；其余
+                    // （负数、浮点、NaN/Infinity、超出 int32）落 enforceRange，
+                    // 带 `Value N is outside the range [0, 65535]` 文案。
+                    // 分岔看的是 JSValue 表示形态：字符串（哪怕内容是 '65536'）
+                    // 和浮点字面量都落堆上的 double，走范围文案。JS 侧只能按
+                    // typeof 近似——数字类型 + 整值 + 在 int32 内。
+                    var toU16 = function (v, dflt) {
+                        if (v === undefined) { return dflt; }
+                        var n = toNum(v);
+                        if (typeof v === 'number' && n >= 0 && n <= 2147483647
+                                && Math.floor(n) === n) {
+                            if (n <= 65535) { return n; }
+                            throw typeErr('Type error');
+                        }
+                        var t = (n < 0) ? Math.ceil(n) : Math.floor(n);
+                        if (!(t >= 0 && t <= 65535)) {
+                            throw typeErr('Value ' + String(t)
+                                + ' is outside the range [0, 65535]');
+                        }
+                        return t;
+                    };
+                    // unsigned short?：普通 ToUint16（模 65536），不是 EnforceRange。
+                    var toU16OrNull = function (v) {
+                        if (v === undefined || v === null) { return null; }
+                        var n = toNum(v);
+                        if (!isFinite(n)) { return 0; }
+                        var t = (n < 0) ? -Math.floor(-n) : Math.floor(n);
+                        var m = t % 65536;
+                        if (m < 0) { m += 65536; }
+                        return m;
+                    };
+                    var toStrOrNull = function (v) {
+                        return (v === undefined || v === null) ? null : toStr(v);
+                    };
+                    // USVString 的字节长度：孤立代理项按 U+FFFD 计 3 字节。
+                    var enc = null;
+                    try { enc = new TextEncoder(); } catch (e0) {}
+                    var byteLen = function (s) {
+                        if (enc) { return enc.encode(s).length; }
+                        var n = 0;
+                        for (var i = 0; i < s.length; i++) {
+                            var c = s.charCodeAt(i);
+                            if (c >= 0xd800 && c <= 0xdbff
+                                    && i + 1 < s.length) {
+                                var d2 = s.charCodeAt(i + 1);
+                                if (d2 >= 0xdc00 && d2 <= 0xdfff) {
+                                    n += 4; i++; continue;
+                                }
+                            }
+                            if (c < 0x80) { n += 1; }
+                            else if (c < 0x800) { n += 2; }
+                            else if (c >= 0xd800 && c <= 0xdfff) { n += 3; }
+                            else { n += 3; }
+                        }
+                        return n;
+                    };
+
+                    // ---- RTCSessionDescription ----
+                    var SD = window.RTCSessionDescription;
+                    if (SD && typeof SD === 'function' && SD.prototype) {
+                        var sp = SD.prototype;
+                        var dTy = null;
+                        var dSdp = null;
+                        try { dTy = Object.getOwnPropertyDescriptor(sp, 'type'); }
+                        catch (e1) {}
+                        try { dSdp = Object.getOwnPropertyDescriptor(sp, 'sdp'); }
+                        catch (e2) {}
+                        if (dTy && dTy.get && dSdp && dSdp.get) {
+                            var sdGets = { type: dTy.get, sdp: dSdp.get };
+                            var REQ = 'Member RTCSessionDescriptionInit.type is '
+                                + 'required and must be an instance of RTCSdpType';
+                            var TYPES = ['offer', 'answer', 'pranswer', 'rollback'];
+                            // 读序是字母序：先 sdp 后 type。sdp 的转换先于
+                            // type 的必填判定——sdp 抛错时连 required 都不报。
+                            var toDesc = function (v) {
+                                var o;
+                                if (v === undefined || v === null) { o = {}; }
+                                else if (!isObj(v)) { throw typeErr('Type error'); }
+                                else { o = v; }
+                                var sdp = o.sdp;
+                                sdp = (sdp === undefined) ? '' : toStr(sdp);
+                                var ty = o.type;
+                                if (ty === undefined) { throw typeErr(REQ); }
+                                ty = toStr(ty);
+                                if (TYPES.indexOf(ty) < 0) {
+                                    throw typeErr('Type error');
+                                }
+                                return { type: ty, sdp: sdp };
+                            };
+                            var sdOut = new Proxy(SD, {
+                                construct: function (t, args) {
+                                    if (args.length < 1) {
+                                        throw typeErr('Not enough arguments');
+                                    }
+                                    return Reflect.construct(SD,
+                                        [toDesc(args[0])], t);
+                                },
+                                apply: function () {
+                                    throw typeErr("Constructor requires "
+                                        + "'new' operator");
+                                },
+                            });
+                            ['type', 'sdp'].forEach(function (nm) {
+                                var orig = sdGets[nm];
+                                try {
+                                    // 真机两个成员都只有 getter：写值被静默忽略。
+                                    // 必须显式 `set: undefined`——部分描述符重定义
+                                    // 访问器时缺失的 set 会**保留**原有 setter。
+                                    Object.defineProperty(sp, nm, {
+                                        get: __maskNative(function () {
+                                            if (!__slotHas(sp, this)) {
+                                                throw __wkBrandErr(
+                                                    'RTCSessionDescription',
+                                                    nm, 'getter');
+                                            }
+                                            return orig.call(this);
+                                        }, 'get ' + nm),
+                                        set: undefined,
+                                        enumerable: true, configurable: true,
+                                    });
+                                } catch (e3) {}
+                            });
+                            try {
+                                Object.defineProperty(sp, 'toJSON', {
+                                    value: __maskNative(function () {
+                                        if (!__slotHas(sp, this)) {
+                                            throw __wkBrandErr(
+                                                'RTCSessionDescription',
+                                                'toJSON', 'method');
+                                        }
+                                        return { type: this.type,
+                                                 sdp: this.sdp };
+                                    }, 'toJSON'),
+                                    writable: true, enumerable: true,
+                                    configurable: true,
+                                });
+                            } catch (e4) {}
+                            try {
+                                __maskNative(sdOut, 'RTCSessionDescription',
+                                             null, true);
+                            } catch (e5) {}
+                            try {
+                                Object.defineProperty(sdOut, 'length',
+                                    { value: 1, configurable: true });
+                            } catch (e6) {}
+                            try {
+                                Object.defineProperty(sp, 'constructor', {
+                                    value: sdOut, writable: true,
+                                    enumerable: false, configurable: true,
+                                });
+                            } catch (e7) {}
+                            try {
+                                Object.defineProperty(window,
+                                    'RTCSessionDescription', {
+                                        value: sdOut, writable: true,
+                                        enumerable: false, configurable: true,
+                                    });
+                            } catch (e8) {}
+                        }
+                    }
+
+                    // ---- RTCIceCandidate ----
+                    var IC = window.RTCIceCandidate;
+                    if (IC && typeof IC === 'function' && IC.prototype) {
+                        var ip = IC.prototype;
+                        var ICG = ['candidate', 'sdpMid', 'sdpMLineIndex',
+                            'foundation', 'component', 'priority', 'address',
+                            'protocol', 'port', 'type', 'tcpType',
+                            'relatedAddress', 'relatedPort', 'usernameFragment'];
+                        var icGets = {};
+                        for (var gi = 0; gi < ICG.length; gi++) {
+                            var gd = null;
+                            try {
+                                gd = Object.getOwnPropertyDescriptor(
+                                    ip, ICG[gi]);
+                            } catch (e9) {}
+                            if (gd && gd.get) { icGets[ICG[gi]] = gd.get; }
+                        }
+                        // 读序是字母序：candidate → sdpMLineIndex → sdpMid →
+                        // usernameFragment。两边都为 null 时报 WebKit 的整句。
+                        var toCand = function (v) {
+                            var o;
+                            if (v === undefined || v === null) { o = {}; }
+                            else if (!isObj(v)) { throw typeErr('Type error'); }
+                            else { o = v; }
+                            var cand = o.candidate;
+                            cand = (cand === undefined) ? '' : toStr(cand);
+                            var ml = toU16OrNull(o.sdpMLineIndex);
+                            var mid = toStrOrNull(o.sdpMid);
+                            var uf = toStrOrNull(o.usernameFragment);
+                            if (mid === null && ml === null) {
+                                throw typeErr('Candidate must not have both '
+                                    + 'null sdpMid and sdpMLineIndex');
+                            }
+                            return { candidate: cand, sdpMLineIndex: ml,
+                                     sdpMid: mid, usernameFragment: uf };
+                        };
+                        var icOut = new Proxy(IC, {
+                            construct: function (t, args) {
+                                return Reflect.construct(IC,
+                                    [toCand(args.length ? args[0] : undefined)],
+                                    t);
+                            },
+                            apply: function () {
+                                throw typeErr("Constructor requires "
+                                    + "'new' operator");
+                            },
+                        });
+                        for (var gj = 0; gj < ICG.length; gj++) {
+                            var nm = ICG[gj];
+                            if (!icGets[nm]) { continue; }
+                            var desc = {
+                                enumerable: true, configurable: true,
+                            };
+                            if (nm === 'component') {
+                                // 真机把 component 折成枚举：只有 1 是 rtp，
+                                // 其余（含 0、3、超界）一律 rtcp；解析失败时
+                                // foundation 也是 null，此时 component 为 null。
+                                desc.get = (function (orig) {
+                                    return __maskNative(function () {
+                                        if (!__slotHas(ip, this)) {
+                                            throw __wkBrandErr('RTCIceCandidate',
+                                                'component', 'getter');
+                                        }
+                                        var cv = orig.call(this);
+                                        if (cv !== null) { return cv; }
+                                        var f = null;
+                                        try {
+                                            f = icGets.foundation.call(this);
+                                        } catch (e10) { return cv; }
+                                        return (f === null) ? null : 'rtcp';
+                                    }, 'get component');
+                                }(icGets.component));
+                            } else {
+                                desc.get = (function (orig, name) {
+                                    return __maskNative(function () {
+                                        if (!__slotHas(ip, this)) {
+                                            throw __wkBrandErr('RTCIceCandidate',
+                                                name, 'getter');
+                                        }
+                                        return orig.call(this);
+                                    }, 'get ' + name);
+                                }(icGets[nm], nm));
+                            }
+                            try { Object.defineProperty(ip, nm, desc); }
+                            catch (e11) {}
+                        }
+                        try {
+                            Object.defineProperty(ip, 'toJSON', {
+                                value: __maskNative(function () {
+                                    if (!__slotHas(ip, this)) {
+                                        throw __wkBrandErr('RTCIceCandidate',
+                                            'toJSON', 'method');
+                                    }
+                                    return { candidate: this.candidate,
+                                             sdpMLineIndex: this.sdpMLineIndex,
+                                             sdpMid: this.sdpMid,
+                                             usernameFragment:
+                                                 this.usernameFragment };
+                                }, 'toJSON'),
+                                writable: true, enumerable: true,
+                                configurable: true,
+                            });
+                        } catch (e12) {}
+                        try {
+                            __maskNative(icOut, 'RTCIceCandidate', null, true);
+                        } catch (e13) {}
+                        try {
+                            Object.defineProperty(icOut, 'length',
+                                { value: 0, configurable: true });
+                        } catch (e14) {}
+                        try {
+                            Object.defineProperty(ip, 'constructor', {
+                                value: icOut, writable: true,
+                                enumerable: false, configurable: true,
+                            });
+                        } catch (e15) {}
+                        try {
+                            Object.defineProperty(window, 'RTCIceCandidate', {
+                                value: icOut, writable: true,
+                                enumerable: false, configurable: true,
+                            });
+                        } catch (e16) {}
+                    }
+
+                    // ---- RTCPeerConnection.prototype.createDataChannel ----
+                    var PCP = window.RTCPeerConnection;
+                    if (PCP && typeof PCP === 'function' && PCP.prototype) {
+                        var pproto = PCP.prototype;
+                        var nativeDC = pproto.createDataChannel;
+                        if (typeof nativeDC === 'function') {
+                            // RTCDataChannelInit 的成员按字母序读：
+                            // id, maxPacketLifeTime, maxRetransmits,
+                            // negotiated, ordered, protocol。
+                            var toDcInit = function (v) {
+                                var o;
+                                if (v === undefined || v === null) { o = {}; }
+                                else if (!isObj(v)) { throw typeErr('Type error'); }
+                                else { o = v; }
+                                var id = toU16(o.id, null);
+                                var life = toU16(o.maxPacketLifeTime, null);
+                                var retr = toU16(o.maxRetransmits, null);
+                                var neg = (o.negotiated === undefined)
+                                    ? false : Boolean(o.negotiated);
+                                var ord = (o.ordered === undefined)
+                                    ? true : Boolean(o.ordered);
+                                var proto = (o.protocol === undefined)
+                                    ? '' : toStr(o.protocol);
+                                return { id: id, life: life, retr: retr,
+                                         neg: neg, ord: ord, proto: proto };
+                            };
+                            Object.defineProperty(pproto, 'createDataChannel', {
+                                value: __maskNative(function (label, options) {
+                                    if (!__slotHas(pproto, this)) {
+                                        throw __wkBrandErr('RTCPeerConnection',
+                                            'createDataChannel', 'method');
+                                    }
+                                    if (arguments.length < 1) {
+                                        throw typeErr('Not enough arguments');
+                                    }
+                                    var lab = toStr(label);
+                                    var o = toDcInit(options);
+                                    // 以下是 RTCPeerConnection.cpp 的校验链：
+                                    // 关闭态 → label 字节 → protocol 字节 →
+                                    // negotiated/id → 互斥 → id 上限。
+                                    if (this.signalingState === 'closed') {
+                                        throw dom('The object is in an invalid '
+                                            + 'state.', 'InvalidStateError');
+                                    }
+                                    if (byteLen(lab) > 65535) {
+                                        throw typeErr('label is too long');
+                                    }
+                                    if (byteLen(o.proto) > 65535) {
+                                        throw typeErr('protocol is too long');
+                                    }
+                                    var id = o.id;
+                                    if (!o.neg) { id = null; }
+                                    else if (id === null) {
+                                        throw typeErr('negotiated is true but '
+                                            + 'id is null or undefined');
+                                    }
+                                    if (o.life !== null && o.retr !== null) {
+                                        throw typeErr('Cannot set both '
+                                            + 'maxPacketLifeTime and '
+                                            + 'maxRetransmits');
+                                    }
+                                    if (id !== null && id > 65534) {
+                                        throw typeErr('id is too big');
+                                    }
+                                    var init = { ordered: o.ord,
+                                                 protocol: o.proto,
+                                                 negotiated: o.neg };
+                                    if (o.retr !== null) { init.maxRetransmits = o.retr; }
+                                    if (o.life !== null) { init.maxPacketLifeTime = o.life; }
+                                    if (id !== null) { init.id = id; }
+                                    return Reflect.apply(nativeDC, this,
+                                                         [lab, init]);
+                                }, 'createDataChannel'),
+                                writable: true, enumerable: true,
+                                configurable: true,
+                            });
+                            // 包装函数自己带两个形参，length 会是 2；真机是 1。
+                            try {
+                                Object.defineProperty(
+                                    pproto.createDataChannel, 'length',
+                                    { value: 1, configurable: true });
+                            } catch (e9) {}
+                        }
+                    }
                 })();
                 // AbstractRange：真机把 startContainer/endContainer 放在
                 // AbstractRange.prototype 上（Range → AbstractRange → Object）；

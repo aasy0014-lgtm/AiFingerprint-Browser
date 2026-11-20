@@ -3520,6 +3520,109 @@ STATE_JS = """async () => {
                 t('brandSet', () => C.prototype.setConfiguration.call({}, 5));
                 return out;
             })();
+            const wcRtc2 = (() => {
+                // RTCSessionDescription / RTCIceCandidate / createDataChannel
+                // （F-233）。真机是 JSC 绑定：字典成员按字母序读、报错裸句、
+                // 只读成员没有 setter；Blink 按 IDL 声明序读且每句都带
+                // `Failed to ...` 前缀。整表逐行来自 WebKit 26.5 实测
+                // （/tmp/wcacc/js_rtc4{1..9}.js）。
+                const out = {};
+                const t = (k, fn) => {
+                    try {
+                        const r = fn();
+                        out[k] = (r === undefined || r === null)
+                            ? 'ok'
+                            : (typeof r === 'object' ? 'ok:obj' : 'ok:' + r);
+                    } catch (e) { out[k] = e.name + '|' + e.message; }
+                };
+                if (typeof self.RTCSessionDescription !== 'function'
+                        || typeof self.RTCIceCandidate !== 'function'
+                        || typeof self.RTCPeerConnection !== 'function') {
+                    return 'absent';
+                }
+                const SD = self.RTCSessionDescription;
+                const IC = self.RTCIceCandidate;
+                const C = self.RTCPeerConnection;
+                const pc = () => new C();
+                const closed = () => { const p = pc(); p.close(); return p; };
+                // 构造函数：length、零参、非对象、type 必填、读序 sdp→type。
+                t('sdLen', () => SD.length);
+                t('icLen', () => IC.length);
+                t('dcLen', () => C.prototype.createDataChannel.length);
+                t('sdNoArg', () => { new SD(); });
+                t('sdNum', () => { new SD(5); });
+                t('sdMissingType', () => { new SD({}); });
+                t('sdBadType', () => { new SD({type: 'x'}); });
+                t('sdSdpSym', () => { new SD({sdp: Symbol('q')}); });
+                t('sdReadOrder', () => { const o = {sdp: 'v'};
+                    Object.defineProperty(o, 'type',
+                        {get() { throw new RangeError('b'); }});
+                    return new SD(o); });
+                // 只读成员：没有 setter（写了静默丢弃）。
+                t('sdNoSet', () => {
+                    const d = Object.getOwnPropertyDescriptor(SD.prototype, 'type');
+                    return String(typeof d.set) + ',' + String(d.enumerable)
+                        + ',' + String(d.configurable);
+                });
+                t('sdJson', () => Object.keys(
+                    new SD({type: 'offer', sdp: 'v'}).toJSON()).join(','));
+                t('sdBrand', () => Object.getOwnPropertyDescriptor(
+                    SD.prototype, 'type').get.call({}));
+                t('sdToJsonBrand', () => SD.prototype.toJSON.call({}));
+                t('sdProto', () => Object.getOwnPropertyNames(SD.prototype).join(','));
+                t('icProto', () => Object.getOwnPropertyNames(IC.prototype).join(','));
+                // sdpMLineIndex 是普通 ToUint16（模 65536），不是 EnforceRange。
+                t('icWrap', () => String(new IC({candidate: 'c', sdpMid: '0',
+                    sdpMLineIndex: 65536}).sdpMLineIndex));
+                t('icBothNull', () => { new IC({candidate: 'c'}); });
+                t('icReadOrder', () => { const seen = [];
+                    const o = {};
+                    ['candidate', 'sdpMid', 'sdpMLineIndex', 'usernameFragment']
+                        .forEach((n) => Object.defineProperty(o, n,
+                            {enumerable: true, get() { seen.push(n);
+                                return undefined; }}));
+                    try { new IC(o); } catch (e) {}
+                    return seen.join(','); });
+                t('icJson', () => Object.keys(new IC({candidate: 'c', sdpMid: '0',
+                    sdpMLineIndex: 1, usernameFragment: 'u'}).toJSON()).join(','));
+                t('icComp', () => { const c = new IC({sdpMid: '0',
+                    candidate: 'candidate:1 3 udp 3 1.1.1.1 4 typ host'});
+                    return String(c.foundation) + '|' + String(c.component); });
+                t('icCompBad', () => { const c = new IC({sdpMid: '0',
+                    candidate: 'garbage'});
+                    return String(c.foundation) + '|' + String(c.component); });
+                // createDataChannel：转换 → 零参 → 关闭态 → 字节长 →
+                // negotiated/id → 互斥 → id 上限。
+                t('dcNoArg', () => closed().createDataChannel());
+                t('dcClosed', () => closed().createDataChannel('x'));
+                t('dcLabelLong', () => closed().createDataChannel(
+                    'a'.repeat(65536)));
+                t('dcProtoLong', () => closed().createDataChannel(
+                    'x', {protocol: 'a'.repeat(65536)}));
+                t('dcNegNoId', () => { const p = pc(); try {
+                    return p.createDataChannel('x', {negotiated: true});
+                } finally { p.close(); } });
+                t('dcBoth', () => { const p = pc(); try {
+                    return p.createDataChannel('x', {maxRetransmits: 1,
+                        maxPacketLifeTime: 1});
+                } finally { p.close(); } });
+                t('dcIdBig', () => { const p = pc(); try {
+                    return p.createDataChannel('x',
+                        {negotiated: true, id: 65535});
+                } finally { p.close(); } });
+                t('dcBrand', () => C.prototype.createDataChannel.call({}, 'x'));
+                t('dcReadOrder', () => { const seen = [];
+                    const o = {};
+                    ['id', 'maxPacketLifeTime', 'maxRetransmits', 'negotiated',
+                        'ordered', 'protocol'].forEach((n) =>
+                        Object.defineProperty(o, n, {enumerable: true,
+                            get() { seen.push(n); return undefined; }}));
+                    const p = pc();
+                    try { p.createDataChannel('x', o); } catch (e) {}
+                    finally { p.close(); }
+                    return seen.join(','); });
+                return out;
+            })();
             const c2d = document.createElement('canvas').getContext('2d');
             const m = new MouseEvent('click');
             const w = new WheelEvent('wheel');
@@ -3733,6 +3836,7 @@ STATE_JS = """async () => {
                 wcData: wcData,
                 wcVal: wcVal,
                 wcRtc: wcRtc,
+                wcRtc2: wcRtc2,
                 wcCfg: wcCfg,
                 staticAdd: {dvbpe: 'BYTES_PER_ELEMENT' in DataView,
                             regMultiline: 'multiline' in RegExp,
@@ -9424,6 +9528,49 @@ async def main() -> int:
             "brandSet": ("TypeError|Can only call RTCPeerConnection.setConfiguration "
                          "on instances of RTCPeerConnection"),
         }
+        # 第九十五轮（F-233）：RTCSessionDescription / RTCIceCandidate /
+        # createDataChannel。JSC 的字典按字母序读、报错裸句、只读成员无
+        # setter；Blink 按声明序读且每句带 `Failed to ...` 前缀。
+        _WC_RTC2_ROWS = {
+            "sdLen": "ok:1",
+            "icLen": "ok:0",
+            "dcLen": "ok:1",
+            "sdNoArg": "TypeError|Not enough arguments",
+            "sdNum": "TypeError|Type error",
+            "sdMissingType": ("TypeError|Member RTCSessionDescriptionInit.type "
+                              "is required and must be an instance of RTCSdpType"),
+            "sdBadType": "TypeError|Type error",
+            "sdSdpSym": "TypeError|Cannot convert a symbol to a string",
+            "sdReadOrder": "RangeError|b",
+            "sdNoSet": "ok:undefined,true,true",
+            "sdJson": "ok:type,sdp",
+            "sdBrand": ("TypeError|The RTCSessionDescription.type getter can "
+                        "only be used on instances of RTCSessionDescription"),
+            "sdToJsonBrand": ("TypeError|Can only call RTCSessionDescription.toJSON "
+                              "on instances of RTCSessionDescription"),
+            "sdProto": "ok:constructor,type,sdp,toJSON",
+            "icProto": ("ok:constructor,candidate,sdpMid,sdpMLineIndex,foundation,"
+                        "component,priority,address,protocol,port,type,tcpType,"
+                        "relatedAddress,relatedPort,usernameFragment,toJSON"),
+            "icWrap": "ok:0",
+            "icBothNull": ("TypeError|Candidate must not have both null sdpMid "
+                           "and sdpMLineIndex"),
+            "icReadOrder": "ok:candidate,sdpMLineIndex,sdpMid,usernameFragment",
+            "icJson": "ok:candidate,sdpMLineIndex,sdpMid,usernameFragment",
+            "icComp": "ok:1|rtcp",
+            "icCompBad": "ok:null|null",
+            "dcNoArg": "TypeError|Not enough arguments",
+            "dcClosed": "InvalidStateError|The object is in an invalid state.",
+            "dcLabelLong": "InvalidStateError|The object is in an invalid state.",
+            "dcProtoLong": "InvalidStateError|The object is in an invalid state.",
+            "dcNegNoId": "TypeError|negotiated is true but id is null or undefined",
+            "dcBoth": "TypeError|Cannot set both maxPacketLifeTime and maxRetransmits",
+            "dcIdBig": "TypeError|id is too big",
+            "dcBrand": ("TypeError|Can only call RTCPeerConnection.createDataChannel "
+                        "on instances of RTCPeerConnection"),
+            "dcReadOrder": "ok:id,maxPacketLifeTime,maxRetransmits,negotiated,"
+                           "ordered,protocol",
+        }
         _f98_items = (['color']
                       + (['-webkit-backdrop-filter'] if _css_backdrop else [])
                       + (['margin-trim'] if _css_margin else [])
@@ -9802,6 +9949,11 @@ async def main() -> int:
             # 存在（页面专属接口），故只有页面一行。
             "页面：RTCPeerConnection 字典/URL/反射 == WebKit（F-232）": (
                 (state.get("addMembers") or {}).get("wcRtc") == _WC_RTC_ROWS),
+            # 第九十五轮（F-233）：RTCSessionDescription / RTCIceCandidate /
+            # createDataChannel 的字典转换、只读成员与校验链。同 F-232，页面
+            # 专属接口，Worker 里不存在。
+            "页面：RTC 描述/候选/数据通道 == WebKit（F-233）": (
+                (state.get("addMembers") or {}).get("wcRtc2") == _WC_RTC2_ROWS),
             # 成员表里 `name:arity` 是「方法的 length」，不是成员名。页面补建
             # 过去没解析这段后缀，把 configure:1 / decode:1 / encode:1 /
             # setHeaderValue:1 当成字面键装上了原型——WebKit 44 个原型普查 0
