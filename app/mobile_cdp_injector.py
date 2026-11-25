@@ -17812,27 +17812,143 @@ __SVG_SRC__
         // iPhone 15 Pro 口径）减去固定差值；动态折叠无法静态模拟，但恒等面
         // 已消除。Android Chrome 的 visualViewport 与 innerHeight 本就相等
         // （地址栏在 layout viewport 之外），勿动。
-        if (D.ios && D.viewportHeight && typeof VisualViewport !== 'undefined'
-                && VisualViewport.prototype) {
+        //
+        // F-238：横向溢出时的 shrink-to-fit 分歧（/tmp/vvprobe p30/p33/p37/p39，
+        // 10 组用例 × 双内核）。页面声明了 viewport meta 而内容比 layout
+        // viewport 宽时，Blink 把 layout viewport 撑到内容宽度并施加补偿初始
+        // 缩放（ViewportDescription::Resolve 的 auto-zoom 分支：
+        // `result_zoom = initial_viewport_size.width() / result_width`），于是
+        // innerWidth/innerHeight/visualViewport.{width,height,scale} 全部读到
+        // 内容宽度口径（744 的视口报 829@0.898）；WebKit 的
+        // shrinkToFitContent() 在 `if (!shouldIgnoreMetaViewport()) return;`
+        // 处直接返回——声明了响应式 viewport 的页面永不缩放。
+        //
+        // 实测 WebKit 在每一例（含 quirks、无 meta、width=500、
+        // initial-scale=2/0.5、html{height:200%}）都满足下面这组恒等式，
+        // 且**只由 documentElement.clientWidth 一个读数**决定：
+        //     s   = cssWidth / clientWidth          页面缩放
+        //     iw  = clientWidth
+        //     ih  = viewportHeight / s              （注意**不是** clientHeight：
+        //                                            quirks 下 html{height:200%}
+        //                                            让 clientHeight 翻倍而
+        //                                            innerHeight 不动）
+        //     vvW = clientWidth
+        //     vvS = s
+        // 而 Blink 在每个横向溢出例里都破。
+        //
+        // 这是纯**读数**分歧，不是行为分歧：元素 rect、媒体查询、CSS 100vw、
+        // documentElement.clientWidth 两内核逐项一致（p30/p31/p37），所以把
+        // 这几个读数按上面的恒等式改写，不会与任何内部状态自相矛盾。
+        // 只在 iOS 目标上做——真机 Chrome Android 也是 Blink 口径，改了反而
+        // 与真机不符（本族规则：仿真比真机宽松可以忍，反过来不行）。
+        //
+        // 且只在**顶层文档**做。子帧（iframe）里 Blink 不做这套撑宽：p40 实测
+        // 300x200 的 iframe 内嵌 800 宽内容，两内核都报 iw=300/ih=200/
+        // vv=300x200@1，本来就一致；照顶层公式改写反而会算出 416/2.48。
+        // 这同时修掉 F-48 原实现的一个越界：它无条件改写
+        // VisualViewport.prototype.height，在 200px 高的 iframe 里也返回
+        // 937。`window.top === window` 跨源也成立（只比较 WindowProxy 身份），
+        // 取不到就当作子帧、不补——顶层文档这条恒为真，不会漏。
+        var __vpTop = false;
+        try { __vpTop = (window.top === window); } catch (e) {}
+        if (D.ios && __vpTop && D.cssWidth && D.viewportHeight) {
             var __vvInset = 96;
-            var __vvH = Math.max(1, D.viewportHeight - __vvInset);
-            var __vvOwner = null;
-            var __vvp = VisualViewport.prototype;
-            for (var __vi = 0; __vvp && __vi < 6; __vi++) {
-                var __vd = Object.getOwnPropertyDescriptor(__vvp, 'height');
-                if (__vd && typeof __vd.get === 'function') { __vvOwner = __vvp; break; }
-                __vvp = Object.getPrototypeOf(__vvp);
-            }
-            if (__vvOwner) {
-                Object.defineProperty(__vvOwner, 'height', {
-                    get: __maskNative(function () {
-                        if (!__slotHas(__vvOwner, this)) {
-                            throw new TypeError('Illegal invocation');
+            // 布局视口宽度：取不到（document-start 早期、无根元素、宽度为 0）
+            // 时返回 0，让各 getter 回落到原生值，不吞掉真实状态。
+            var __vpW = function () {
+                try {
+                    var de = document.documentElement;
+                    if (de) {
+                        var w = de.clientWidth;
+                        if (w > 0) { return w; }
+                    }
+                } catch (e) {}
+                return 0;
+            };
+            var __vpNative = function (obj, name) {
+                try {
+                    var d = Object.getOwnPropertyDescriptor(obj, name);
+                    if (d && typeof d.get === 'function') { return d.get; }
+                } catch (e) {}
+                return null;
+            };
+            // window 上的 innerWidth/innerHeight 是 [Replaceable] 自有访问器
+            // （p36：两内核都在 window 上、不在 Window.prototype 上；赋值时
+            // 自我替换成数据属性，p38 实测）。形态照 replaceable 复制。
+            var __vpWin = function (name, pick) {
+                var nativeGet = __vpNative(window, name);
+                if (!nativeGet) { return; }
+                var brand = null;
+                try { brand = Object.getPrototypeOf(window); } catch (e) {}
+                try {
+                    var getter = __maskNative(function () {
+                        if (!__slotHas(brand, this)) {
+                            throw __brandErr(brand, name, 'getter');
                         }
-                        return __vvH;
-                    }, 'get height'),
-                    enumerable: true, configurable: true,
-                });
+                        var w = __vpW();
+                        if (w) { return pick(w); }
+                        return nativeGet.call(this);
+                    }, 'get ' + name);
+                    var setter = __maskNative(function (v) {
+                        if (!__slotHas(brand, this)) {
+                            throw __brandErr(brand, name, 'setter');
+                        }
+                        try {
+                            Object.defineProperty(window, name, {
+                                value: v, writable: true,
+                                enumerable: true, configurable: true,
+                            });
+                        } catch (e) {}
+                    }, 'set ' + name);
+                    Object.defineProperty(window, name, {
+                        get: getter, set: setter,
+                        enumerable: true, configurable: true,
+                    });
+                } catch (e) {}
+            };
+            __vpWin('innerWidth', function (w) { return w; });
+            // innerHeight 真机是整数，且是**向下取整**而不是四舍五入
+            // （p39 quirks 例：1033 / (744/980) = 1360.66，WebKit 报 1360）。
+            __vpWin('innerHeight', function (w) {
+                return Math.floor(D.viewportHeight * w / D.cssWidth);
+            });
+            // VisualViewport 的 width/height/scale 是原型上的只读自有访问器
+            // （p35/p38：getter-only，无 setter，own 于 VisualViewport.prototype）。
+            if (typeof VisualViewport !== 'undefined' && VisualViewport.prototype) {
+                var __vvOwner = null;
+                var __vvp = VisualViewport.prototype;
+                for (var __vi = 0; __vvp && __vi < 6; __vi++) {
+                    var __vd = Object.getOwnPropertyDescriptor(__vvp, 'height');
+                    if (__vd && typeof __vd.get === 'function') { __vvOwner = __vvp; break; }
+                    __vvp = Object.getPrototypeOf(__vvp);
+                }
+                var __vpVV = function (name, pick, fallback) {
+                    var nativeGet = __vpNative(__vvOwner, name);
+                    if (!nativeGet) { return; }
+                    try {
+                        Object.defineProperty(__vvOwner, name, {
+                            get: __maskNative(function () {
+                                if (!__slotHas(__vvOwner, this)) {
+                                    throw __brandErr(__vvOwner, name, 'getter');
+                                }
+                                var w = __vpW();
+                                if (w) { return pick(w); }
+                                return fallback !== undefined ? fallback : nativeGet.call(this);
+                            }, 'get ' + name),
+                            enumerable: true, configurable: true,
+                        });
+                    } catch (e) {}
+                };
+                if (__vvOwner) {
+                    __vpVV('width', function (w) { return w; });
+                    // 工具栏 inset 按**屏幕** CSS px 计，换算到页面 CSS px 要
+                    // 除以页面缩放；scale=1 时退化为原来的固定 96。
+                    __vpVV('height', function (w) {
+                        return Math.max(1, (D.viewportHeight - __vvInset)
+                                            * w / D.cssWidth);
+                    }, Math.max(1, D.viewportHeight - __vvInset));
+                    __vpVV('scale', function (w) { return D.cssWidth / w; });
+                }
             }
         }
         if (typeof ScreenOrientation !== 'undefined' && ScreenOrientation.prototype) {

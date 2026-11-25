@@ -7015,6 +7015,38 @@ SAFE_AREA_JS = """() => {
 }"""
 
 
+# F-238：横向溢出页的视口读数面。
+# 真机 iOS（WebKit）在声明 `width=device-width` 的页面上**不做**
+# shrink-to-fit——内容比布局视口宽时，`innerWidth` 仍等于布局视口宽。
+# Blink 会把 layout viewport 撑到内容宽度并施加补偿初始缩放，于是
+# `innerWidth` / `innerHeight` / `visualViewport.width|height|scale` 全部偏离
+# （744×1033 的 iPad mini 上 1200px 宽的内容：WebKit 报 744/1033/744@1，
+# 裸 Blink 报 1200/1667/1200@0.62）。纯**读数**分歧：元素 rect、媒体查询、
+# CSS 100vw、`documentElement.clientWidth` 两内核一致。
+VP_OVERFLOW_JS = """() => {
+  const de = document.documentElement, v = window.visualViewport;
+  return {
+    innerW: innerWidth, innerH: innerHeight,
+    clientW: de.clientWidth, clientH: de.clientHeight,
+    scrollW: de.scrollWidth,
+    vvW: v ? Math.round(v.width * 1000) / 1000 : null,
+    vvH: v ? Math.round(v.height * 1000) / 1000 : null,
+    vvS: v ? Math.round(v.scale * 1000) / 1000 : null
+  };
+}"""
+
+
+async def viewport_overflow_probe(page, port: int) -> dict:
+    """F-238：横向溢出页上的顶层文档视口读数。"""
+    try:
+        await page.goto(f"http://127.0.0.1:{port}/vp-overflow",
+                        wait_until="domcontentloaded", timeout=15000)
+        await asyncio.sleep(0.25)
+        return await page.evaluate(VP_OVERFLOW_JS)
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"{type(exc).__name__}: {exc}"[:120]}
+
+
 async def safe_area_probe(page, port: int) -> dict:
     """安全区：cover 页面按机型取真机口径，普通页面为 0，跨导航不残留。"""
     out: dict = {}
@@ -7564,6 +7596,7 @@ async def main() -> int:
     sensor_state: dict = {}
     autoplay_state: dict = {}
     safe_area_state: dict = {}
+    vp_overflow_state: dict = {}
     post_state: dict = {}
     heal_state: dict = {}
 
@@ -7689,6 +7722,14 @@ async def main() -> int:
                     body = ('<!doctype html><html><head><meta name="viewport" '
                             'content="width=device-width,initial-scale=1">'
                             '</head><body>plain</body></html>')
+                elif self.path.startswith("/vp-overflow"):
+                    # F-238：内容比任何机型的布局视口都宽，触发 shrink-to-fit
+                    # 分歧。固定 2400px 覆盖全部手机/平板 CSS 宽度。
+                    body = ('<!doctype html><html><head><meta name="viewport" '
+                            'content="width=device-width,initial-scale=1">'
+                            '</head><body style="margin:0">'
+                            '<div style="width:2400px;height:10px"></div>'
+                            '</body></html>')
                 elif self.path.startswith("/post-form"):
                     body = POST_FORM_HTML
                 else:
@@ -7832,6 +7873,12 @@ async def main() -> int:
             safe_area_state = await safe_area_probe(page, oopif_state["port"])
             print("\n== 安全区（cover / 普通页面 / 二次 cover）==")
             print(json.dumps(safe_area_state, ensure_ascii=False))
+
+            # ---- F-238：横向溢出页的视口读数（shrink-to-fit 分歧）----
+            vp_overflow_state = await viewport_overflow_probe(
+                page, oopif_state["port"])
+            print("\n== 横向溢出页的视口读数（F-238）==")
+            print(json.dumps(vp_overflow_state, ensure_ascii=False))
 
             # ---- 表单 POST 导航（B1-7）：对比 GET / POST 文档的 CriOS 重放面 ----
             post_state: dict = {}
@@ -8247,6 +8294,8 @@ async def main() -> int:
     sa_plain = sa.get("plain") or {}
     sa_again = sa.get("coverAgain") or {}
     sa_spec = derive_spec(fpd, target_os).get("safeArea") or {}
+    # ---- F-238：横向溢出页的视口读数 ----
+    vpo = vp_overflow_state if isinstance(vp_overflow_state, dict) else {}
     # ---- 引擎面「一行判假」信号（iOS 批次）----
     eng = state.get("engine") or {}
     ns = eng.get("ns") or {}
@@ -10049,6 +10098,28 @@ async def main() -> int:
                 and sa_again.get("bottom") == sa_cover.get("bottom")),
             "安全区：max-inset 同步下发（与 inset 同值）": (
                 sa_cover.get("topMax") == sa_cover.get("top")),
+            # ---- F-238：横向溢出页的视口读数 ----
+            # 溢出页**本身**要真的溢出，否则这一组断言空转（页面没加载成功时
+            # scrollW 会是上一页的值，断言也会在这里先失败）。
+            "横向溢出页：内容确实溢出（scrollW > clientW）": (
+                isinstance(vpo.get("scrollW"), int)
+                and isinstance(vpo.get("clientW"), int)
+                and vpo["scrollW"] > vpo["clientW"]),
+            # 真机 WebKit 在 `width=device-width` 页面上不 shrink-to-fit：
+            # innerWidth 恒等于布局视口宽（= documentElement.clientWidth）。
+            # 裸 Blink 会撑到内容宽度并缩到 0.62，三个读数一起错。
+            "横向溢出页：innerWidth == clientWidth（WebKit 不 shrink-to-fit）": (
+                vpo.get("innerW") == vpo.get("clientW")),
+            "横向溢出页：visualViewport.width == clientWidth": (
+                vpo.get("vvW") == vpo.get("clientW")),
+            "横向溢出页：visualViewport.scale == 1（不施加补偿缩放）": (
+                vpo.get("vvS") == 1),
+            "横向溢出页：innerHeight == 首屏视口高（与不溢出页一致）": (
+                vpo.get("innerH") == vp_h),
+            # F-48 的工具栏 inset 在溢出页上同样成立（scale=1，故与普通页同值）。
+            "横向溢出页：工具栏 inset 仍在（innerH - vvH ≥ 40）": (
+                isinstance(vpo.get("vvH"), (int, float))
+                and vpo.get("innerH") - vpo.get("vvH") >= 40),
             # ---- P1-3：iOS 真机口径（HEVC 仅 hvc1）----
             # F-199 / 18.4：WebM 是 iOS 17.4 起（AVFoundation 带 WebM 解码器），
             # Ogg 容器是 iOS 18.4 起（WebKit 自家 Safari 18.4 发布说明逐字点名
