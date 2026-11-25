@@ -162,8 +162,13 @@ def verify_fp_consistency(fp: dict, target_os: str, devices: dict) -> None:
     rec = devices.get(data["deviceModel"])
     check(f"[{tag}] 机型在库中", rec is not None)
     if rec:
-        check(f"[{tag}] 硬件并发 == 档案", nav["hardwareConcurrency"] == rec["cpu_cores"],
-              f"{nav['hardwareConcurrency']} vs {rec['cpu_cores']}")
+        # iOS 的 hardwareConcurrency 不是 SoC 标称核数：WebKit 硬钳成 4/8
+        # （NavigatorBase.cpp `numberOfProcessorCores() < 8 ? 4 : 8`），见
+        # mobile_fingerprints._webkit_hardware_concurrency。Android 无此钳位，
+        # Blink 直接返回真实逻辑核数，仍按档案对拍。
+        _hw_expected = (8 if rec["cpu_cores"] >= 8 else 4) if target_os == "ios" else rec["cpu_cores"]
+        check(f"[{tag}] 硬件并发 == 档案口径", nav["hardwareConcurrency"] == _hw_expected,
+              f"{nav['hardwareConcurrency']} vs {_hw_expected}（档案 cpu_cores={rec['cpu_cores']}）")
         check(f"[{tag}] 物理屏幕/DPR == 档案",
               (screen["width"], screen["height"], dpr) ==
               (rec["screen"]["w"], rec["screen"]["h"], rec["screen"]["dpr"]))
