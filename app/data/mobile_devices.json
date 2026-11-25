@@ -1,7 +1,7 @@
 {
-  "version": "2026.10",
-  "updated": "2026-10-30",
-  "notes": "移动端真实机型指纹库。屏幕/DPR/CSS 视口取自 Chrome DevTools 设备库实测值（Playwright deviceDescriptors）与厂商公开规格；GPU 字符串为对应 SoC 在 Chrome(ANGLE) / Safari 下的真实 WebGL 上报格式；系统版本分布为 2026-10 各机型的在网份额近似值。新增机型时按同结构追加即可。android_browsers 仅是没有安装 fp-chromium 内核时的回退版本池；已安装内核时 Android Chrome 版本自动跟随内核真实引擎版本（UA 与引擎 feature 必须一致）。",
+  "version": "2026.11",
+  "updated": "2026-11-24",
+  "notes": "移动端真实机型指纹库。屏幕/DPR/CSS 视口取自 Chrome DevTools 设备库实测值（Playwright deviceDescriptors）与厂商公开规格；GPU 字符串为对应 SoC 在 Chrome(ANGLE) / Safari 下的真实 WebGL 上报格式；系统版本分布为 2026-10 各机型的在网份额近似值。新增机型时按同结构追加即可。model 字段必须是 ro.product.model 的真实取值（即 UA-CH Sec-CH-UA-Model 上报串），不是营销名：Xiaomi/Redmi/OPPO/vivo 报型号代码（2312DRA50G），Samsung 报 SM-xxx，Google Pixel 报营销名（Pixel 8）。取值以 Google Play supported_devices.csv 的 Model 列为准，2026-11 已按该表校正 Redmi Note 13/14/15 系列与 Redmi K80 Pro。android_browsers 仅是没有安装 fp-chromium 内核时的回退版本池；已安装内核时 Android Chrome 版本自动跟随内核真实引擎版本（UA 与引擎 feature 必须一致）。",
   "android_browsers": [
     {"major": "156", "full": "156.0.8078.35", "weight": 40},
     {"major": "156", "full": "156.0.8078.36", "weight": 10},
@@ -147,7 +147,7 @@
     },
     {
       "brand": "Xiaomi", "platform": "android", "type": "phone",
-      "model": "Redmi Note 13 Pro", "market_name": "Redmi Note 13 Pro", "released": "2023-09",
+      "model": "2312DRA50G", "market_name": "Redmi Note 13 Pro", "released": "2023-09",
       "weight": 10,
       "screen": {"w": 1220, "h": 2712, "dpr": 2.75, "css_w": 444, "css_h": 986, "viewport_h": 910},
       "gpu": {"vendor": "Qualcomm", "renderer": "ANGLE (Qualcomm, Adreno (TM) 710, OpenGL ES 3.2)"},
@@ -156,7 +156,7 @@
     },
     {
       "brand": "Xiaomi", "platform": "android", "type": "phone",
-      "model": "Redmi Note 13 Pro+", "market_name": "Redmi Note 13 Pro+", "released": "2023-09",
+      "model": "23090RA98G", "market_name": "Redmi Note 13 Pro+", "released": "2023-09",
       "weight": 5,
       "screen": {"w": 1220, "h": 2712, "dpr": 2.75, "css_w": 444, "css_h": 986, "viewport_h": 910},
       "gpu": {"vendor": "ARM", "renderer": "ANGLE (ARM, Mali-G610 MC4, OpenGL ES 3.2)"},
@@ -165,7 +165,7 @@
     },
     {
       "brand": "Xiaomi", "platform": "android", "type": "phone",
-      "model": "Redmi Note 14 Pro", "market_name": "Redmi Note 14 Pro", "released": "2024-09",
+      "model": "24090RA29G", "market_name": "Redmi Note 14 Pro", "released": "2024-09",
       "weight": 8,
       "screen": {"w": 1220, "h": 2712, "dpr": 2.75, "css_w": 444, "css_h": 986, "viewport_h": 910},
       "gpu": {"vendor": "ARM", "renderer": "ANGLE (ARM, Mali-G615 MC2, OpenGL ES 3.2)"},
@@ -174,7 +174,7 @@
     },
     {
       "brand": "Xiaomi", "platform": "android", "type": "phone",
-      "model": "Redmi Note 14 Pro+", "market_name": "Redmi Note 14 Pro+", "released": "2024-09",
+      "model": "24115RA8EG", "market_name": "Redmi Note 14 Pro+", "released": "2024-09",
       "weight": 7,
       "screen": {"w": 1220, "h": 2712, "dpr": 2.75, "css_w": 444, "css_h": 986, "viewport_h": 910},
       "gpu": {"vendor": "Qualcomm", "renderer": "ANGLE (Qualcomm, Adreno (TM) 810, OpenGL ES 3.2)"},
@@ -183,7 +183,7 @@
     },
     {
       "brand": "Xiaomi", "platform": "android", "type": "phone",
-      "model": "Redmi Note 15 Pro+", "market_name": "Redmi Note 15 Pro+", "released": "2025-08",
+      "model": "2510ERA8BG", "market_name": "Redmi Note 15 Pro+", "released": "2025-08",
       "weight": 5,
       "screen": {"w": 1280, "h": 2772, "dpr": 2.75, "css_w": 465, "css_h": 1008, "viewport_h": 932},
       "gpu": {"vendor": "Qualcomm", "renderer": "ANGLE (Qualcomm, Adreno (TM) 810, OpenGL ES 3.2)"},
@@ -219,7 +219,7 @@
     },
     {
       "brand": "Xiaomi", "platform": "android", "type": "phone",
-      "model": "24117RK2CC", "market_name": "Redmi K80 Pro", "released": "2024-11",
+      "model": "24122RKC7C", "market_name": "Redmi K80 Pro", "released": "2024-11",
       "weight": 4,
       "screen": {"w": 1440, "h": 3200, "dpr": 3.5, "css_w": 411, "css_h": 914, "viewport_h": 838},
       "gpu": {"vendor": "Qualcomm", "renderer": "ANGLE (Qualcomm, Adreno (TM) 830, OpenGL ES 3.2)"},
