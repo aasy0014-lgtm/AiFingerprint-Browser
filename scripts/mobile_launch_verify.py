@@ -64,6 +64,7 @@ from app.mobile_cdp_injector import (
 from app.mobile_fingerprints import (
     _add_members, _ios_av1_capable, _IOS_PROTO_ORDER, _IOS_PROTO_ORDER_IPAD,
     _IOS_SW_GLOBAL_DROPS, _IOS_WORKER_NAV_PROTO, _worker_proto_order,
+    find_device,
 )
 
 
@@ -1500,7 +1501,20 @@ STATE_JS = """async () => {
                         // 默认值在 iOS 恒 false（仅 PLATFORM(MAC) 有
                         // HAVE_WIDE_GAMECONTROLLER_SUPPORT），类名与
                         // Gamepad.prototype.vibrationActuator 应双双缺席。
-                        'GamepadHapticActuator']),
+                        'GamepadHapticActuator',
+                        // F-50：Window Management 族。IDL 带 [SecureContext]
+                        // （Blink window_screen_details.idl / screen_details.idl），
+                        // 只有安全上下文才暴露——本探针固定跑在路由拦截的
+                        // https://probe.test/ 上，故两侧都应读到真实值。
+                        // 真机口径由 WPT 决定，不由 BCD 的 chrome_android
+                        // "mirror" 决定（见台账 §109）：
+                        //   chrome_android 159 的 /screen-details/getScreenDetails
+                        //   "getScreenDetails() is present" PASS；
+                        //   /screen-details/isExtended + /permission 在 stable
+                        //   153 上也全 PASS。故 Android 必须 function、
+                        //   iOS 必须 undefined，两个方向都要锁。
+                        'getScreenDetails', 'ScreenDetails', 'ScreenDetailed',
+                        'CookieStoreManager']),
                     doc: read(document, ['browsingTopics']),
                     nav: read(navigator, ['xr', 'virtualKeyboard', 'ink',
                         'runAdAuction', 'joinAdInterestGroup', 'leaveAdInterestGroup',
@@ -4377,6 +4391,11 @@ try {
     + ' , wkAdd: (function () { var ns = ["FontFaceSet","CSSUnitValue","CSSMathSum","CSSTransformValue","CSSStyleValue","AudioDecoder","VideoDecoder","AudioEncoder","VideoEncoder","ManagedMediaSource","MediaStreamTrack","NavigationPreloadManager","Report","StylePropertyMapReadOnly","BufferedChangeEvent","VideoTrackGenerator","CSSSkewX","CSSTransformComponent","ServiceWorker","ServiceWorkerContainer","ServiceWorkerRegistration"];'
     + ' var o = {}; for (var i = 0; i < ns.length; i++) { try { o[ns[i]] = typeof self[ns[i]]; } catch (e) { o[ns[i]] = "ERR"; } } return o; })()'
     + ' , wkNav: (function () { try { return Object.getOwnPropertyNames(WorkerNavigator.prototype); } catch (e) { return "ERR"; } })()'
+    // F-237：Worker 侧的 hardwareConcurrency 值。真机 WKWebView 的 Worker
+    // 读到的是**同一个** NavigatorBase::hardwareConcurrency 结果（4/8），
+    // 与页面逐值相同；宿主内核若未覆盖，Worker 会读回宿主真实核数，形成
+    // 同环境下「页面 4 / Worker 8」的自相矛盾——这正是检测方的对拍点。
+    + ' , wkHw: (function () { try { return navigator.hardwareConcurrency; } catch (e) { return "ERR"; } })()'
     // F-92：Worker 作用域的量。真机 32px sans-serif 的 emHeight 与页面逐值
     // 相同（29.640625 / 7.359375），Chromium 侧两名缺席、hangingBaseline 取
     // 整数 intAscent、且接收者/缺参文案是 Blink 口径。
@@ -5430,6 +5449,11 @@ try {
     + ' , wkAdd: (function () { var ns = ["FontFaceSet","CSSUnitValue","CSSMathSum","CSSTransformValue","CSSStyleValue","AudioDecoder","VideoDecoder","AudioEncoder","VideoEncoder","ManagedMediaSource","MediaStreamTrack","NavigationPreloadManager","Report","StylePropertyMapReadOnly","BufferedChangeEvent","VideoTrackGenerator","CSSSkewX","CSSTransformComponent","ServiceWorker","ServiceWorkerContainer","ServiceWorkerRegistration"];'
     + ' var o = {}; for (var i = 0; i < ns.length; i++) { try { o[ns[i]] = typeof self[ns[i]]; } catch (e) { o[ns[i]] = "ERR"; } } return o; })()'
     + ' , wkNav: (function () { try { return Object.getOwnPropertyNames(WorkerNavigator.prototype); } catch (e) { return "ERR"; } })()'
+    // F-237：Worker 侧的 hardwareConcurrency 值。真机 WKWebView 的 Worker
+    // 读到的是**同一个** NavigatorBase::hardwareConcurrency 结果（4/8），
+    // 与页面逐值相同；宿主内核若未覆盖，Worker 会读回宿主真实核数，形成
+    // 同环境下「页面 4 / Worker 8」的自相矛盾——这正是检测方的对拍点。
+    + ' , wkHw: (function () { try { return navigator.hardwareConcurrency; } catch (e) { return "ERR"; } })()'
     // F-92：Worker 作用域的量。真机 32px sans-serif 的 emHeight 与页面逐值
     // 相同（29.640625 / 7.359375），Chromium 侧两名缺席、hangingBaseline 取
     // 整数 intAscent、且接收者/缺参文案是 Blink 口径。
@@ -7477,6 +7501,12 @@ async def main() -> int:
     vp_h = screen["cssViewportHeight"]
 
     print(f"== 指纹预期（{target_os} / {mode}）==")
+    # F-237：机型标称 SoC 核数（档案 SSOT），用来对拍 WebKit 的 4/8 钳位分档。
+    # 查不到档案时退回指纹里的值——那本身就是钳位后的读数，两条断言仍然成立
+    # （值域 {4,8} 与分档自洽），只是交叉校验退化为自洽校验。
+    _dev_rec = find_device(target_os, fp["device_model"], fp["manufacturer"])
+    _device_cores = int((_dev_rec or {}).get("cpu_cores")
+                        or nav.get("hardwareConcurrency") or 8)
     print("  机型      :", fp["manufacturer"], fp["device_model"])
     print("  系统/浏览器:", extra.get("osVersion"), extra.get("browser"), extra.get("browserVersion"))
     print("  UA        :", nav["userAgent"][:100])
@@ -8143,6 +8173,28 @@ async def main() -> int:
     state["wkIcs"] = wk_main.get("wcIcs")
     state["wcCodecs"] = wk_main.get("wcCodecs")
     state["wkSw"] = wk_main.get("wkSw")
+    if not is_android:
+        # ---- F-237：iOS hardwareConcurrency 的两档钳位 ----
+        # WebKit 不暴露真实核数，只报 4 或 8（NavigatorBase.cpp 自
+        # wpewebkit-2.40 起：`numberOfProcessorCores() < 8 ? 4 : 8`，
+        # Darwin 取 sysctl(HW_AVAILCPU) 的**在线逻辑核**）。任何其它取值
+        # ——包括机型 SoC 的标称核数 6/9——都是真机不可能出现的读数。
+        # **只对 iOS 生效**：Blink 直接返回 NumberOfProcessors()，Android
+        # 的 9 核 Pixel 8 报 9 才是对的，不能套这条钳位。
+        checks["F-237：hardwareConcurrency ∈ {4, 8}（WebKit 硬钳位，非 SoC 核数）"] = (
+            state.get("hardwareConcurrency") in (4, 8))
+        # 与机型标称核数交叉：档案 cpu_cores 是 SoC 规格（6/8/9），WebKit 读数
+        # 必须是它压成两档后的值。这条能抓住「值域恰好落在 4/8 但分档搞反」
+        # 的情形（例如 9 核 M4 报 4）。
+        checks["F-237：hardwareConcurrency 与机型标称核数分档一致（<8→4，>=8→8）"] = (
+            state.get("hardwareConcurrency")
+            == (8 if int(_device_cores) >= 8 else 4))
+        # Worker 作用域读的是同一个 NavigatorBase::hardwareConcurrency，
+        # 必须与页面逐值相同。宿主内核若未覆盖 Worker 侧，会读回真实核数
+        # （本机 8、仿真页面 4），同环境页面↔Worker 对拍立刻暴露。
+        if wk_main:
+            checks["F-237：Worker 侧 hardwareConcurrency 与页面一致"] = (
+                wk_main.get("wkHw") == state.get("hardwareConcurrency"))
     # ---- Accept-CH：声明后同源请求实际收到的头（真机 Chrome 补高熵）----
     ac_first = (accept_ch_state or {}).get("first") or {}
     ac_second = (accept_ch_state or {}).get("second") or {}
@@ -8619,6 +8671,19 @@ async def main() -> int:
                 and all((plat.get("nav") or {}).get(n) == ["object", True]
                         for n in ("xr", "virtualKeyboard", "ink"))
                 and (plat.get("nav") or {}).get("protectedAudience") == ["object", True]),
+            # F-50 反向项：真机 Chrome Android **确实有** Window Management 族。
+            # 依据：WPT chrome_android 159（2026-11-08）"getScreenDetails() is
+            # present" PASS；stable 153 的 /screen-details/ 三个文件全 PASS。
+            # chromestatus 该 feature 的 android 字段为 null 不是反证——它只记
+            # 「有没有开过 Android 专项发布」，不代表 Blink 没编译该模块：
+            # modules/BUILD.gn:143 无条件收录 screen_details，两个 IDL 都只有
+            # [SecureContext]、没有 RuntimeEnabled 门控。
+            # 断言方向：仿真比真机**窄**是不可接受的（台账 §74 第 6 条：反过来
+            # 才行）。真机有而仿真没有 = 我们凭空造出一次「真机不会失败的失败」，
+            # 检测方一测就露。故这一族必须可用。
+            "平台API：Android getScreenDetails 族可用（与真机 Chrome 同宽）": (
+                all((plat.get("win") or {}).get(n) == ["function", True]
+                    for n in ("getScreenDetails", "ScreenDetails", "ScreenDetailed"))),
             "平台API：Worker 侧同名差集（FileSystemObserver 缺席、其余保持）": (
                 (wk_main.get("platW") or {}).get("FileSystemObserver") == "undefined"
                 and all((wk_main.get("platW") or {}).get(n) == "function"
@@ -11145,6 +11210,20 @@ async def main() -> int:
             "平台API：F-92 Gamepad 震动面缺席（iOS 开关默认 false，类名 + 原型成员同删）": (
                 (plat.get("win") or {}).get("GamepadHapticActuator") == ["undefined", False]
                 and state.get("gamepadVibActuator") is False),
+            # F-50 / F-109 反向面：Window Management 在 WebKit 侧是**整族缺席**，
+            # 不是「入口删了类名还在」。三相证据：
+            #   ① BCD api/Window.getScreenDetails: safari=false、safari_ios=mirror；
+            #      api/Screen.isExtended: safari=false。
+            #   ② WebKit 源码无 Window Management 实现（LayoutTests 无
+            #      window-management 目录；Source/WebCore 无 ScreenDetails）。
+            #   ③ 本机 WebKit 26.5 实测 `typeof window.getScreenDetails ===
+            #      "undefined"`，Screen.isExtended / Screen.onchange 均缺席。
+            # CookieStoreManager 一并锁：它在同一行删除表里，但也是独立的
+            # Chromium 专有面（BCD safari=false）。
+            "平台API：Window Management 族在 iOS 整族缺席（BCD+源码+实测三相）": (
+                all((plat.get("win") or {}).get(n) == ["undefined", False]
+                    for n in ("getScreenDetails", "ScreenDetails", "ScreenDetailed",
+                              "CookieStoreManager"))),
             "平台API：document.browsingTopics 与 navigator 广告/XR/VirtualKeyboard 面缺席": (
                 (plat.get("doc") or {}).get("browsingTopics") == ["undefined", False]
                 and all((plat.get("nav") or {}).get(n) == ["undefined", False]

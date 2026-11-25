@@ -142,6 +142,26 @@ def _android_display_gamut(device: Dict[str, Any]) -> str:
     return "p3" if name in _ANDROID_P3_DISPLAY_MODELS else "srgb"
 
 
+def _webkit_hardware_concurrency(device: Dict[str, Any]) -> int:
+    """iOS 真机的 ``navigator.hardwareConcurrency``（WebKit 硬钳位口径）。
+
+    WebKit 不暴露真实核数，而是把在线逻辑核数压成两档（NavigatorBase.cpp，
+    自 wpewebkit-2.40 起未变）::
+
+        static int numberOfCores = WTF::numberOfProcessorCores() < 8 ? 4 : 8;
+
+    ``WTF::numberOfProcessorCores()`` 在 Darwin 走 ``sysctl(CTL_HW,
+    HW_AVAILCPU)``，即**在线逻辑核**；< 8 报 4、>= 8 报 8。A17 Pro（6 核）
+    iPhone 16 / iPhone 15 / iPad mini 7 报 4；M3/M4（8/9 核）iPad Air 13" /
+    iPad Pro 报 8。因此这里只按「标称核数是否达到 8」分档，机型标称核数本身
+    不能直接下发——那是 SoC 规格，不是真机读数。
+
+    Android 无此钳位（Blink 直接返回 ``NumberOfProcessors()``），不走本函数。
+    """
+    cores = int(device.get("cpu_cores") or 8)
+    return 8 if cores >= 8 else 4
+
+
 def _pick_os_version(device: Dict[str, Any], mode: str) -> str:
     versions = device.get("os_versions") or device.get("ios_versions") or {}
     if not versions:
@@ -4119,7 +4139,22 @@ def generate_mobile_fingerprint(
         "language": "zh-CN",
         "languages": ["zh-CN", "zh", "en-US", "en"],
         "platform": nav_platform,
-        "hardwareConcurrency": int(device.get("cpu_cores") or 8),
+        # F-237：iOS 不能照抄 SoC 标称核数。WebKit 把 hardwareConcurrency
+        # 硬钳成 4 或 8，与机型无关——源码（NavigatorBase.cpp，自 2023 年
+        # wpewebkit-2.40 起一字未改）：
+        #
+        #   static int numberOfCores = WTF::numberOfProcessorCores() < 8 ? 4 : 8;
+        #
+        # WTF::numberOfProcessorCores() 在 Darwin 走 sysctl(CTL_HW, HW_AVAILCPU)
+        # （NumberOfCores.cpp），即**在线逻辑核**；< 8 报 4、>= 8 报 8。
+        # 所以 A17 Pro（6 核）真机报 4、M4（9 核）报 8，都不等于标称核数。
+        # 旧口径 `int(device["cpu_cores"])` 会让 16 台 iOS 机型全报错值
+        # （6/8/9），CreepJS/BrowserLeaks/BrowserScan 六站一次读穿。
+        # Android 无此钳位：Blink navigator_concurrent_hardware.cc 直接返回
+        # base::SysInfo::NumberOfProcessors()，故仍用标称核数。
+        "hardwareConcurrency": (_webkit_hardware_concurrency(device)
+                                if target_os == "ios"
+                                else int(device.get("cpu_cores") or 8)),
         "deviceMemory": device_memory,
         "product": "Gecko",
         "productSub": "20030107",
