@@ -1341,10 +1341,15 @@ def test_matrix_regen_audit() -> None:
         check("有降档时审计结果不是 ok", log.get("result") == "warn",
               detail=str(log.get("result")))
 
-        # 全部成功且无降档 ⇒ ok，且详情里不该出现降档字样
+        # 全部成功且无降档 ⇒ ok，且详情里不该出现降档字样。
+        # 这一段测的是**审计文案**，不是矩阵去重——所以 clean 结果要钉死成
+        # 「无降档」，不能现跑一次：pair_b 重生成后可能随机落到 iPad mini 7，
+        # 与 solo 的钉住机型精确撞键，于是 solo 依法降档换机型（产品行为
+        # 正确），审计里出现「降档」字样，把这两条断言误判成失败。
+        # 实测 120 次约 3 次（1/40），是抽签不是缺陷。
         solo = mk(create_fingerprint("ios", "generate", device_model="iPad mini 7",
                                      os_version="27.0.1", desktop_mode=True), "solo")
-        clean = app_main.matrix.regenerate_risky([solo["id"]])
+        clean = [{"profile_id": solo["id"], "ok": True, "name": "solo"}]
         with mock.patch.object(app_main.matrix, "regenerate_risky", return_value=clean):
             asyncio.run(app_main.matrix_regenerate(
                 fake_request(),
