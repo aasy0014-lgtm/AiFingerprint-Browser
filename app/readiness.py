@@ -742,7 +742,13 @@ async def run_readiness(manager: LaunchManager, profile: dict) -> dict:
             ua_issues.append(f"真实内核主版本 {engine_major} ≠ UA 主版本 {page_major}")
         declared_os = _ua_os(ua)
         if target_os and declared_os != target_os:
-            ua_issues.append(f"UA 平台 {declared_os} ≠ 目标 {target_os}")
+            # F-235：iPadOS 桌面模式的真机 UA 就是 Macintosh，此时
+            # target_os=ios 而 _ua_os 报 macos 属正确形态；只在档案确实
+            # 标了 desktopMode 时放行。
+            desktop_mode = (bool(spec_extra.get("desktopMode"))
+                            and target_os == "ios" and declared_os == "macos")
+            if not desktop_mode:
+                ua_issues.append(f"UA 平台 {declared_os} ≠ 目标 {target_os}")
         if target_os not in ("android", "ios"):
             expected_platforms = {
                 "windows": {"Win32"}, "macos": {"MacIntel"},

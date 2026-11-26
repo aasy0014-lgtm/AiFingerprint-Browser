@@ -438,6 +438,7 @@
       "model": "iPad Pro 11", "market_name": "iPad Pro 11\" (M4)", "released": "2024-05",
       "weight": 2,
       "screen": {"w": 1668, "h": 2420, "dpr": 2.0, "css_w": 834, "css_h": 1210, "viewport_h": 1110},
+      "viewport_h_desktop": 1078,
       "gpu": {"vendor": "Apple Inc.", "renderer": "Apple GPU"},
       "cpu_cores": 9, "ram_gb": 8, "max_touch_points": 5,
       "ios_versions": {"26.6": 40, "26.5": 25, "27.2.1": 20, "27.0.1": 15, "27.0": 10, "18.6": 10}

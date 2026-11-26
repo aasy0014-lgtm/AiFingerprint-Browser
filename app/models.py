@@ -89,6 +89,9 @@ class ProfileCreate(BaseModel):
     browser: Optional[MobileBrowser] = None
     # 移动端系统版本钉住（android/ios 专用；留空=按机型版本池的 preset/generate 取）
     os_version: Optional[str] = Field(default=None, max_length=24)
+    # iPadOS 桌面模式身份（F-235；仅 iOS 平板有效。留空=按机型取默认：
+    # 平板启用、手机不启用。启用后 UA 为 Macintosh、platform 为 MacIntel）
+    desktop_mode: Optional[bool] = None
     proxy: Optional[ProxyConfig] = None
     launch: LaunchConfig = Field(default_factory=LaunchConfig)
 
@@ -129,6 +132,8 @@ class ProfileUpdate(BaseModel):
     browser: Optional[MobileBrowser] = None
     # 移动端系统版本钉住（改版本会重新生成指纹；须在该机型版本池内）
     os_version: Optional[str] = Field(default=None, max_length=24)
+    # iPadOS 桌面模式身份（F-235；改动会重新生成指纹）
+    desktop_mode: Optional[bool] = None
     proxy: Optional[ProxyConfig] = None
     launch: Optional[LaunchConfig] = None
     # 指纹重新生成开关：更新时传 regen_fingerprint=true 会为该环境换一套新指纹

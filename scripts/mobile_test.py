@@ -23,12 +23,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from app.fingerprint_engine import create_fingerprint, summarize
+from app.fingerprint_engine import check_health, create_fingerprint, summarize
 from app.mobile_cdp_injector import (
     _BLANK_AVIF_8X8_B64,
     _android_webgpu,
     _locale_languages,
     _normalize_locale,
+    _parse_ios_version,
     _ua_ios_version,
     build_mobile_patch,
     build_worker_patch,
@@ -68,10 +69,23 @@ def section(title: str) -> None:
 
 
 def _set_ios_version(fp: dict, ver: str) -> None:
-    """把 profile 的 osVersion 与 UA 一起改成 ver（F-140 后 UA 是权威来源）。"""
+    """把 profile 的 osVersion 与 UA 一起改成 ver（F-140 后 UA 是权威来源）。
+
+    F-235：桌面模式的 UA 是 Macintosh 串，既没有 `CPU OS` 段也没有 `Mobile/`，
+    系统版本只体现在 `Version/<主次>`；那种形态走另一条替换。
+    """
     fp.setdefault("mobileExtra", {})["osVersion"] = ver
     nav = fp.get("navigator") or {}
     ua = str(nav.get("userAgent") or "")
+    if fp["mobileExtra"].get("desktopMode"):
+        m = re.search(r"Version/\d+\.\d+", ua)
+        if not m:
+            return
+        nav["userAgent"] = (ua[:m.start()]
+                            + f"Version/{'.'.join(ver.split('.')[:2])}"
+                            + ua[m.end():])
+        fp["navigator"] = nav
+        return
     m = re.search(r"CPU (?:iPhone )?OS [\d_]+ like Mac OS X|CPU OS [\d_]+ ", ua)
     if not m:
         return
@@ -99,6 +113,13 @@ _RE_ANDROID_UA = re.compile(
 _RE_IOS_UA = re.compile(
     r"^Mozilla/5\.0 \((?P<dev>iPhone|iPad); CPU (?P<prefix>iPhone )?OS (?P<os>[\d_]+) like Mac OS X\) "
     r"AppleWebKit/605\.1\.15 \(KHTML, like Gecko\) Version/(?P<ver>\d+\.\d+) Mobile/15E148 Safari/604\.1$"
+)
+# F-235：iPadOS 桌面模式（「请求桌面网站」）的 UA 是 Macintosh 串，**无** Mobile/
+# 段、无 CPU OS 段——系统版本只能从 `Version/<主次>` 反推（生成侧由 osVersion
+# 前两段派生）。真机 iPad Pro 11 / iPadOS 27.2 Safari 实测即此形态。
+_RE_IOS_DESKTOP_UA = re.compile(
+    r"^Mozilla/5\.0 \(Macintosh; Intel Mac OS X 10_15_7\) "
+    r"AppleWebKit/605\.1\.15 \(KHTML, like Gecko\) Version/(?P<ver>\d+\.\d+) Safari/605\.1\.15$"
 )
 _RE_IOS_CHROME_UA = re.compile(
     r"^Mozilla/5\.0 \((?P<dev>iPhone|iPad); CPU (?P<prefix>iPhone )?OS (?P<os>[\d_]+) like Mac OS X\) "
@@ -132,9 +153,29 @@ def verify_fp_consistency(fp: dict, target_os: str, devices: dict) -> None:
                   (m.group("mobile") is not None) == (extra["deviceType"] == "phone"))
     else:
         is_crios = extra.get("browser") == "chrome_ios"
-        m = (_RE_IOS_CHROME_UA if is_crios else _RE_IOS_UA).match(ua)
+        is_desktop = bool(extra.get("desktopMode"))
+        check(f"[{tag}] 桌面模式只与 Safari 口径共存",
+              (not is_desktop) or (not is_crios))
+        # F-235：桌面模式身份是「Macintosh UA + MacIntel + 触控 >1」三项一体，
+        # UA 形态先在这里核，三者的运行期读数由门禁
+        # （mobile_launch_verify.py）在真实浏览器里核。
+        if is_desktop:
+            md = _RE_IOS_DESKTOP_UA.match(ua)
+            check(f"[{tag}] 桌面模式 UA 为 Macintosh 串（无 Mobile/ 段）",
+                  md is not None, ua[:110])
+            if md:
+                check(f"[{tag}] 桌面模式 Version 取系统版本前两段",
+                      md.group("ver") == ".".join(extra["osVersion"].split(".")[:2]))
+            check(f"[{tag}] 桌面模式 platform == MacIntel", nav["platform"] == "MacIntel",
+                  nav["platform"])
+            check(f"[{tag}] 桌面模式仍是平板机型",
+                  extra["deviceType"] == "tablet"
+                  and int(nav["maxTouchPoints"]) > 1)
+            m = None
+        else:
+            m = (_RE_IOS_CHROME_UA if is_crios else _RE_IOS_UA).match(ua)
         check(f"[{tag}] iOS {'Chrome（CriOS）' if is_crios else 'Safari'} UA 格式",
-              m is not None, ua[:110])
+              is_desktop or m is not None, ua[:110])
         if m:
             check(f"[{tag}] UA 设备类型匹配",
                   (m.group("dev") == "iPad") == (extra["deviceType"] == "tablet"))
@@ -172,9 +213,14 @@ def verify_fp_consistency(fp: dict, target_os: str, devices: dict) -> None:
         check(f"[{tag}] 物理屏幕/DPR == 档案",
               (screen["width"], screen["height"], dpr) ==
               (rec["screen"]["w"], rec["screen"]["h"], rec["screen"]["dpr"]))
+        # F-235：档案里的 viewport_h 是**移动身份**的读数（iPad 为屏幕高减
+        # 100 的固定工具栏）。桌面模式是 Safari 桌面标签栏的形态，首屏视口高
+        # 按屏幕高的比例另算，两者不是同一个值；其余三项仍必须逐字相等。
         check(f"[{tag}] CSS/视口 == 档案",
-              (screen["cssWidth"], screen["cssHeight"], screen["cssViewportHeight"]) ==
-              (rec["screen"]["css_w"], rec["screen"]["css_h"], rec["screen"]["viewport_h"]))
+              (screen["cssWidth"], screen["cssHeight"]) ==
+              (rec["screen"]["css_w"], rec["screen"]["css_h"])
+              and (extra.get("desktopMode")
+                   or screen["cssViewportHeight"] == rec["screen"]["viewport_h"]))
         check(f"[{tag}] GPU == 档案", data["videoCard"]["renderer"] == rec["gpu"]["renderer"])
         check(f"[{tag}] 触控点 == 档案", nav["maxTouchPoints"] == rec["max_touch_points"])
         check(f"[{tag}] 系统版本 ∈ 档案版本池",
@@ -244,7 +290,14 @@ def verify_fp_consistency(fp: dict, target_os: str, devices: dict) -> None:
               set(extra.get("codecCapability") or {})
               == {'video/mp4; codecs="hvc1"', 'video/mp4; codecs="hvc1.1.6.l93.b0"'})
     else:
-        check(f"[{tag}] platform == iPhone/iPad", nav["platform"] in ("iPhone", "iPad"))
+        # F-235：桌面模式下 platform 是 MacIntel（真机 iPad 请求桌面网站时
+        # 即此）；移动身份下必须是 iPhone/iPad。UA 形态已在上面按 desktopMode
+        # 分口径核过，这里只核 platform 与身份是否配套。
+        check(f"[{tag}] platform 与身份配套（桌面模式 MacIntel / 移动 iPhone·iPad）",
+              nav["platform"] == ("MacIntel" if extra.get("desktopMode")
+                                  else ("iPad" if extra["deviceType"] == "tablet"
+                                        else "iPhone")),
+              nav["platform"])
         check(f"[{tag}] vendor == Apple Computer, Inc.", nav["vendor"] == "Apple Computer, Inc.")
         check(f"[{tag}] GPU == Apple GPU", data["videoCard"]["renderer"] == "Apple GPU")
         check(f"[{tag}] GPU 厂商 == Apple Inc.", data["videoCard"]["vendor"] == "Apple Inc.")
@@ -272,7 +325,9 @@ def verify_fp_consistency(fp: dict, target_os: str, devices: dict) -> None:
         # 空串：WebM 自 iOS 17.4 起落地，Ogg 自 iOS 18.4 起落地。若把旧的
         # 空串覆盖层留在这里，会压过新版本的运行期门控，造成假阴性。
         ios_spec = derive_spec(fp["fingerprint"], "ios")
-        ios_ver = _ua_ios_version(ua) or ()
+        # F-235：桌面模式的 UA 没有 `CPU OS` 段，`_ua_ios_version` 返回 None，
+        # 版本只能取档案（运行期 derive_spec 同样读档案来放行这条 UA）。
+        ios_ver = _ua_ios_version(ua) or _parse_ios_version(extra.get("osVersion")) or ()
         webm_expected = ios_ver >= (17, 4)
         ogg_expected = ios_ver >= (18, 4)
         dynamic_families = {
@@ -368,10 +423,35 @@ def test_android(devices: dict) -> None:
 
 def test_ios(devices: dict) -> None:
     section("3. iOS 指纹（preset / generate × Safari / Chrome）")
+    # F-235：iPad 的默认形态是桌面身份（Macintosh UA + MacIntel），所以平板
+    # 只要随机抽到 iPad 就自动走这条；手机恒为移动身份。两条路径的断言都在
+    # verify_fp_consistency 里按 desktopMode 分口径，这里只需覆盖两端。
     for mode in ("preset", "generate"):
+        for dm in (None, False, True):
+            try:
+                fp = create_mobile_fingerprint("ios", mode, "Apple",
+                                               device_model='iPad Pro 11" (M4)',
+                                               desktop_mode=dm)
+            except ValueError as e:
+                check(f'[{mode}] iPad Pro 11" (M4) / desktop_mode={dm} 可生成', False, str(e))
+                continue
+            ne = fp["fingerprint"]["mobileExtra"]
+            check(f'[{mode}] iPad Pro 11" (M4) / desktop_mode={dm} → 实际 desktopMode='
+                  f"{ne.get('desktopMode')}",
+                  ne.get("desktopMode") is (dm if dm is not None else True))
+            verify_fp_consistency(fp, "ios", devices)
+        # F-235：缺省的桌面模式跟着浏览器口径走——iPadOS 上的 Chrome（CriOS）
+        # 没有桌面形态，所以 iPad + Chrome 的缺省必须是移动身份。这条断言就是
+        # 防止「平板缺省 = 桌面」被写死进生成器而漏掉 Chrome 这条分支。
+        fp_ipad = create_mobile_fingerprint("ios", mode, "Apple", browser="chrome_ios",
+                                            device_model='iPad Pro 11" (M4)')
+        check(f"[{mode}] iPad + chrome_ios 缺省不是桌面模式",
+              bool(fp_ipad["fingerprint"]["mobileExtra"].get("desktopMode")) is False
+              and fp_ipad["fingerprint"]["navigator"]["platform"] == "iPad")
         fp = create_mobile_fingerprint("ios", mode, "Apple")
         print(f"\n[{mode}] {fp['manufacturer']} {fp['device_model']} | "
-              f"iOS {fp['fingerprint']['mobileExtra']['osVersion']}")
+              f"iOS {fp['fingerprint']['mobileExtra']['osVersion']} | "
+              f"桌面模式 {bool(fp['fingerprint']['mobileExtra'].get('desktopMode'))}")
         verify_fp_consistency(fp, "ios", devices)
     for mode in ("preset", "generate"):
         fp = create_mobile_fingerprint("ios", mode, "Apple", browser="chrome_ios")
@@ -386,6 +466,40 @@ def test_ios(devices: dict) -> None:
         check("iOS Chrome：注入层识别 iosChrome", bool(spec.get("iosChrome")))
         check("iOS Chrome：仍无 UA-CH / Battery",
               spec["uaCh"] is None and spec["battery"] is None)
+
+    # ---- F-235：桌面模式的形态边界 ----
+    # 手机不能借 desktop_mode 变成桌面身份（iPadOS 的桌面模式是 iPad 专属
+    # 行为，iPhone Safari 没有「请求桌面网站」到 Macintosh UA 的通路）。
+    try:
+        create_mobile_fingerprint("ios", "generate", "Apple", desktop_mode=True,
+                                  device_model="iPhone 17 Pro Max")
+        check("F-235：iPhone 拒绝桌面模式", False, "未抛错")
+    except ValueError:
+        check("F-235：iPhone 拒绝桌面模式", True)
+    # iPadOS 上的 Chrome（CriOS）是 WKWebView 壳，不发桌面身份。
+    try:
+        create_mobile_fingerprint("ios", "generate", "Apple", browser="chrome_ios",
+                                  device_model='iPad Pro 11" (M4)', desktop_mode=True)
+        check("F-235：iPad + chrome_ios 拒绝桌面模式", False, "未抛错")
+    except ValueError:
+        check("F-235：iPad + chrome_ios 拒绝桌面模式", True)
+    # 体检必须能只凭档案本身认出「桌面模式版 Safari 版本不符」——检查项的
+    # 判据不能来自档案自己的声明（见 check_health 的 docstring）。传整个
+    # 创建结果（含 seeds），否则「噪声种子缺失」会干扰断言的可读性。
+    _dm_fp = create_mobile_fingerprint("ios", "preset", "Apple",
+                                       device_model='iPad Pro 11" (M4)', desktop_mode=True)
+    _dm_bad = json.loads(json.dumps(_dm_fp))
+    check("F-235：桌面模式档案本身体检无告警",
+          _dm_bad["health"]["score"] == 100 and not _dm_bad["health"]["warnings"],
+          str(_dm_bad["health"]))
+    _dm_bad["fingerprint"]["navigator"]["userAgent"] = re.sub(
+        r"Version/\d+\.\d+", "Version/9.9",
+        _dm_bad["fingerprint"]["navigator"]["userAgent"])
+    _dm_warn = check_health(_dm_bad, "ios",
+                            desktop_mode=_dm_bad["fingerprint"]["mobileExtra"]
+                            .get("desktopMode"))["warnings"]
+    check("F-235：体检认出桌面模式 UA 的 Safari 版本不符",
+          any("桌面模式" in w for w in _dm_warn), str(_dm_warn))
 
     # Android 口径互斥
     try:
@@ -549,9 +663,14 @@ def test_engines_compat() -> None:
 
     # F-94：AVIF 的窄能力探针只对 iOS 17+ 开启，且内嵌 payload 必须是
     # 真正的 AVIF 容器；非空画布仍由运行期包装器回退 PNG，避免 MIME 伪造。
-    _avif17 = create_fingerprint("ios", "generate")["fingerprint"]
+    # F-235：iPad 默认是桌面身份，其 UA 不带 `CPU OS` 段，版本只能经
+    # `Version/`——所以这里钉住 iPhone（移动身份）来测版本门控，避免把
+    # 桌面模式的 UA 形态混进门控用例。
+    _avif17 = create_fingerprint("ios", "generate",
+                                 device_model="iPhone 17 Pro Max")["fingerprint"]
     _set_ios_version(_avif17, "17.5")
-    _avif16 = create_fingerprint("ios", "generate")["fingerprint"]
+    _avif16 = create_fingerprint("ios", "generate",
+                                 device_model="iPhone 17 Pro Max")["fingerprint"]
     _set_ios_version(_avif16, "16.4")
     _avif17_spec = derive_spec(_avif17, "ios")
     _avif16_spec = derive_spec(_avif16, "ios")
@@ -578,7 +697,10 @@ def test_engines_compat() -> None:
 
     # ---- F-89：CSS.supports 白名单按 profile 版本门控 ----
     def _ios_spec_at(ver: str) -> dict:
-        base = create_fingerprint("ios", "generate")
+        # F-235：钉 iPhone（移动身份），UA 带 `CPU iPhone OS <ver>` 段，
+        # `_set_ios_version` 与 F-140 的「UA 为准」回推才是同一个口径。
+        base = create_fingerprint("ios", "generate",
+                                  device_model="iPhone 17 Pro Max")
         # F-140：UA 是门控的权威来源，只改 osVersion 会被 UA 覆盖回去，
         # 所以这里连 UA 一起改成同版本（模拟「一致的 profile」）。
         _set_ios_version(base["fingerprint"], ver)

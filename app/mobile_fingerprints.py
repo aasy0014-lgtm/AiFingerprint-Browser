@@ -4020,6 +4020,7 @@ def generate_mobile_fingerprint(
     browser: Optional[str] = None,
     device_model: Optional[str] = None,
     os_version: Optional[str] = None,
+    desktop_mode: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """生成一套移动端指纹（基于真实机型库）。
 
@@ -4035,6 +4036,11 @@ def generate_mobile_fingerprint(
         os_version: 可选，钉住系统版本（如真机采集到的 27.2.1）。必须落在该机型的
                     版本池内；留空则按 mode 从池中取。iOS 下 UA 与 Safari 版本号
                     都由它派生，运行期注入层的版本基线也随之对齐（F-140）。
+        desktop_mode: 仅 iOS 平板有效。None 按机型取默认（平板 True、手机 False）；
+                    True 发 iPadOS「请求桌面网站」身份——Macintosh UA、
+                    platform=MacIntel，其余读数（触控面、屏幕、GPU）不变。
+                    传 True 给手机机型直接报错（iPhone 没有桌面模式）。
+                    详见 F-235。
     """
     if target_os not in ("android", "ios"):
         raise ValueError(f"不支持的移动端目标 OS: {target_os}")
@@ -4105,7 +4111,49 @@ def generate_mobile_fingerprint(
         else:
             browser_version = safari_version
             ua_segment = f"Version/{safari_version}"
-        if is_tablet:
+        # F-235：iPadOS 13 起，iPad 默认按「桌面级网站」身份请求——UA 是
+        # Macintosh、navigator.platform 是 MacIntel，但 maxTouchPoints 仍 >1
+        # （真 Mac 恒 0）。2026-11 真机 iPad Pro 11 / iPadOS 27.2 Safari 实测：
+        #   UA        Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)
+        #             AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2
+        #             Safari/605.1.15       ← 无 Mobile/ 段
+        #   platform  MacIntel
+        #   触控面    pointer:coarse、hover:none、ontouchstart、gesturestart
+        #             全部照旧为真（桌面模式只换身份，不换设备类别）
+        #   screen    834×1210@2、outerHeight 1210 == 屏幕高、innerHeight 1078
+        # 所以桌面模式必须**整组**处理：只改 UA 而留 iPad 屏，就是
+        # 「Mac 装 iPad 屏」的异常组合，一行 screen.width 即可判假。
+        if desktop_mode is None:
+            # 显式口径下按口径取缺省：桌面的默认形态是桌面模式（真机默认如此），
+            # 但 iPadOS 上的 Chrome（CriOS）没有桌面形态——它缺省必须是移动。
+            desktop_mode = is_tablet and browser_choice != "chrome_ios"
+        if desktop_mode and not is_tablet:
+            raise ValueError(
+                f"手机机型不支持桌面模式：{device.get('model')}（只有 iPad 有 F-235 形态）")
+        if desktop_mode:
+            if browser_choice == "chrome_ios":
+                # iPadOS 桌面模式是 Safari 请求桌面网站的行为，iPadOS 上的
+                # Chrome 仍是 WKWebView 壳 + 移动 UA，没有对应形态。
+                raise ValueError(
+                    "桌面模式（Macintosh UA）只用于 Safari 口径："
+                    "iPadOS 上的 Chrome iOS 不发桌面身份")
+            # "Intel Mac OS X 10_15_7" 是 macOS 对站点一律上报的冻结串，
+            # 与真实 macOS 版本无关（Safari 同此），故不随 os_version 变。
+            user_agent = (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                f"AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{safari_version} "
+                "Safari/605.1.15"
+            )
+            nav_platform = "MacIntel"
+            # 首屏视口高：档案若带实测值（`viewport_h_desktop`）就用它，否则按
+            # iPad Pro 11 的真机锚点外推——screen 高 1210、innerHeight 1078，
+            # 差 132（Safari 标签栏 + 地址栏）。浏览器 chrome 是**固定点数**，
+            # 不随屏幕缩放，所以用实测常量而不是比例（比例只是把这一台的点数
+            # 摊成百分比，换机型照样是猜，且在唯一锚点上差 1px）。
+            _vp_desktop = device.get("viewport_h_desktop")
+            viewport_h = (int(_vp_desktop) if _vp_desktop
+                          else max(int(css_h * 0.5), css_h - 132))
+        elif is_tablet:
             user_agent = (
                 f"Mozilla/5.0 (iPad; CPU OS {os_token} like Mac OS X) "
                 f"AppleWebKit/605.1.15 (KHTML, like Gecko) {ua_segment} "
@@ -4257,6 +4305,10 @@ def generate_mobile_fingerprint(
             "hasBattery": battery is not None,
             "displayGamut": display_gamut,
             "emptyPlugins": empty_plugins,
+            # F-235：iPadOS 桌面模式身份是否启用。True 时 UA 为 Macintosh、
+            # platform 为 MacIntel，其余读数不变。运行期注入层据此区分
+            # 「iPad 屏 + 桌面 UA」这一组合，check_health 也据此放宽 platform。
+            "desktopMode": bool(desktop_mode),
             "connectionType": connection_type,
             "downlinkMax": downlink_max,
             # F-123：机型能力位随档案落库（与 derive_spec 同口径），否则 A17
@@ -4294,6 +4346,7 @@ def create_mobile_fingerprint(
     browser: Optional[str] = None,
     device_model: Optional[str] = None,
     os_version: Optional[str] = None,
+    desktop_mode: Optional[bool] = None,
 ) -> dict:
     """创建移动端环境指纹（与桌面端 create_fingerprint 接口一致）。
 
@@ -4302,6 +4355,8 @@ def create_mobile_fingerprint(
     - browser: Android 恒为 chrome；iOS 可选 safari（默认）/ chrome_ios
     - device_model: 可选具体机型名或型号代码；指定后固定该机型
     - os_version: 可选，钉住系统版本（须在该机型版本池内）
+    - desktop_mode: 仅 iOS 平板；None 按机型默认（平板 True、手机 False），
+                    见 F-235
     """
     if target_os not in ("android", "ios"):
         raise ValueError(f"不支持的移动端目标 OS: {target_os}")
@@ -4326,7 +4381,7 @@ def create_mobile_fingerprint(
 
     raw_fp = generate_mobile_fingerprint(
         target_os, manufacturer, mode, browser, device_model=device_model,
-        os_version=os_version)
+        os_version=os_version, desktop_mode=desktop_mode)
     data["fingerprint"] = raw_fp
 
     # 厂商 / 机型以实际机型库配对结果为准（未指定 manufacturer 时为按权重抽取结果）
@@ -4337,7 +4392,11 @@ def create_mobile_fingerprint(
     data["fonts"] = list(raw_fp.get("fonts") or [])
 
     from app.fingerprint_engine import check_health
-    data["health"] = check_health(data, target_os)
+    # F-235：把桌面模式身份作为可选参数传给体检，避免它去猜档案里的人设。
+    # 原两参数调用仍可用（既有测试替身依赖它），缺省即非桌面模式。
+    data["health"] = check_health(data, target_os,
+                                  desktop_mode=raw_fp.get("mobileExtra", {})
+                                  .get("desktopMode"))
 
     return data
 

@@ -1473,6 +1473,9 @@ def derive_spec(fingerprint: dict, target_os: str,
         # platform/UA，与 deviceType 脱钩时（存量档案迁移、DB 手工编辑）
         # 会把 iPad 误判成 iPhone 而整块抹掉。
         "deviceType": _device_type,
+        # F-235：iPadOS 桌面模式身份（Macintosh UA + MacIntel），决定运行期
+        # 是否按「有桌面类别的设备」调整读数。缺省 False，存量档案无需重建。
+        "desktopMode": bool(extra.get("desktopMode")),
         # F-142：MSE 真值表的运行期开关。`ios` 决定 WebM 的 VP9 分支（iOS
         # 只有硬件 VP9），`av1` 决定 av01-in-webm 的机型门控，`ogg` 决定
         # Ogg 容器分支（18.4 阈值）；其余分支与平台无关。不能复用
@@ -17825,7 +17828,11 @@ __SVG_SRC__
         }
         if (D.dpr) {
             replaceable(window, 'devicePixelRatio', D.dpr);
-            if (D.viewportHeight) { replaceable(window, 'outerHeight', D.viewportHeight); }
+            // F-235：outerHeight 是**窗口外沿**，真机等于整块屏幕的 CSS 高
+            // （iPad Pro 11 桌面模式实测 outerHeight 1210 == cssHeight，
+            // innerHeight 1078）。此前把它设成 viewportHeight，等于窗口外沿
+            // 比可视区还矮，`outerHeight - innerHeight <= 0` 一行即可判假。
+            if (D.cssHeight) { replaceable(window, 'outerHeight', D.cssHeight); }
             replaceable(window, 'outerWidth', D.cssWidth);
         }
         // F-48：真机 iOS 的 visualViewport 被浏览器 UI（地址栏/底部工具栏）

@@ -287,6 +287,7 @@ STATE_JS = """async () => {
         screenW: screen.width, screenH: screen.height,
         colorDepth: screen.colorDepth, pixelDepth: screen.pixelDepth,
         innerW: innerWidth, innerH: innerHeight,
+        outerW: outerWidth, outerH: outerHeight,
         touchEvents: 'ontouchstart' in window,
         // ---- 平台属性面：桌面 Chromium 独有 API 的保留/抹除校验 ----
         hasSerial: 'serial' in nav,
@@ -7363,8 +7364,10 @@ async def race_test(ws_endpoint: str) -> dict:
 
 HEAL_PROBE_JS = (
     "(() => ({ touch: navigator.maxTouchPoints,"
-    # iPad 的 UA 既不含 Android 也不含 iPhone——漏掉会让 iPad 机型误判
-    " uaMobile: /Android|iPhone|iPad/.test(navigator.userAgent),"
+    # F-235：桌面模式下 iPad 的 UA 是 Macintosh，`uaMobile` 走 UA 判会漏成
+    # false；触控位数是与身份无关的设备类别判据（真 Mac 恒 0）。
+    " uaMobile: /Android|iPhone|iPad/.test(navigator.userAgent)"
+    " || navigator.maxTouchPoints > 1,"
     " coarse: matchMedia('(pointer: coarse)').matches,"
     " plat: (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform }))()"
 )
@@ -7534,8 +7537,13 @@ async def main() -> int:
     db.init_db()
 
     # VERIFY_DEVICE 可固定机型：随机抽机会漏掉 iPad 这类分支路径。
+    # VERIFY_DESKTOP_MODE 可显式钉住 F-235 形态（1=桌面模式身份 / 0=移动身份）；
+    # 缺省交给生成器按机型取默认，验证脚本不替它做决定。
+    _dm_env = (os.environ.get("VERIFY_DESKTOP_MODE") or "").strip()
+    _dm = None if _dm_env == "" else _dm_env not in ("0", "false", "False")
     fp = create_fingerprint(target_os, mode, browser=browser,
-                            device_model=os.environ.get("VERIFY_DEVICE") or None)
+                            device_model=os.environ.get("VERIFY_DEVICE") or None,
+                            desktop_mode=_dm)
     fpd = fp["fingerprint"]
     nav = fpd["navigator"]
     screen = fpd["screen"]
@@ -7557,7 +7565,9 @@ async def main() -> int:
     print("  系统/浏览器:", extra.get("osVersion"), extra.get("browser"), extra.get("browserVersion"))
     print("  UA        :", nav["userAgent"][:100])
     print("  platform  :", nav.get("platform"), " touch:", nav.get("maxTouchPoints"),
-          " hw:", nav.get("hardwareConcurrency"), " mem:", nav.get("deviceMemory"))
+          " hw:", nav.get("hardwareConcurrency"), " mem:", nav.get("deviceMemory"),
+          # F-235：桌面模式身份的最强判据就是「桌面 platform + 触控 >1」
+          " 桌面模式:", bool(extra.get("desktopMode")))
     print("  物理屏幕   :", screen.get("width"), "x", screen.get("height"), "@", dpr,
           " 色深:", screen.get("colorDepth"))
     print("  CSS 屏幕  :", f"{css_w}x{css_h}", " 首屏视口高:", vp_h)
@@ -8080,6 +8090,16 @@ async def main() -> int:
         "screen 为 CSS 尺寸": state["screenW"] == css_w and state["screenH"] == css_h,
         "innerWidth == CSS 宽度": state["innerW"] == css_w,
         "innerHeight == 首屏视口高（非屏幕全高）": state["innerH"] == vp_h,
+        # F-235：outerWidth/outerHeight 是**窗口外沿**（含浏览器 chrome），
+        # 真机 iPad 桌面模式实测 outerHeight 1210 == 屏幕 CSS 高，innerHeight
+        # 1078。此前 outerHeight 被设成 viewportHeight，窗口外沿比可视区还矮，
+        # `outerHeight - innerHeight <= 0` 一行判假。上界同时挡住「外沿比屏幕
+        # 还高」——窗口不可能大于屏幕。
+        "outerWidth == CSS 宽度": state["outerW"] == css_w,
+        "outerHeight == 屏幕 CSS 高（窗口外沿，≥ innerHeight）": (
+            state["outerH"] == css_h
+            and isinstance(state["innerH"], (int, float))
+            and state["outerH"] >= state["innerH"]),
         "触控事件可用": state["touchEvents"] is True,
         # ---- WebAuthn 平台认证器（同设备验证能力）----
         # 真机手机有屏幕锁（指纹/面容/PIN）即被视作「有用户验证的平台认证器」，
@@ -8199,6 +8219,27 @@ async def main() -> int:
         "F-86：UA 与 platform 自洽（iPad 不得出现 iPhone 形态）": (
             not ("iPhone" in (state.get("userAgent") or "")
                  and state.get("platform") == "iPad")),
+        # ---- F-235：iPadOS 桌面模式身份 ----
+        # 真机 iPad 在「请求桌面网站」下的完整签名是**三个读数一起看**：
+        # UA 是 Macintosh（无 Mobile/ 段）、platform 是 MacIntel、而
+        # maxTouchPoints 仍 >1。真 Mac 的 maxTouchPoints 恒 0，所以单看
+        # UA/platform 分不出「真 Mac」与「桌面模式 iPad」——触控位数才是区分项。
+        # 缺一项都不是该形态，因此三项合并成一条断言（拆开会让「只对两项」
+        # 的半成品悄悄通过）。Android 不适用，恒真。
+        "F-235：桌面模式三项签名齐备（Macintosh UA + MacIntel + 触控 >1）": (
+            True if not (target_os == "ios" and extra.get("desktopMode")) else (
+                not re.search(r"Mobile/", state.get("userAgent") or "")
+                and (state.get("platform") or "") == "MacIntel"
+                and int(state.get("maxTouchPoints") or 0) > 1)),
+        "F-235：桌面模式仍保持触控设备语义（pointer:coarse / hover:none）": (
+            True if not (target_os == "ios" and extra.get("desktopMode")) else (
+                (state.get("mediaQueries") or {}).get("pointerCoarse") is True
+                and (state.get("mediaQueries") or {}).get("hoverNone") is True)),
+        # 反向：移动身份下不得漏出 MacIntel。存量档案与显式 desktop_mode=False
+        # 走这条，检出「桌面模式改动把移动身份一起带跑」。
+        "F-235：移动身份 platform 为 iPhone/iPad（未被桌面模式带跑）": (
+            True if not (target_os == "ios" and not extra.get("desktopMode")) else (
+                (state.get("platform") or "") in ("iPhone", "iPad"))),
         # ---- 补丁函数原生性（BrowserScan「Canvas Tampering」的触发点）----
         "补丁函数 toString 呈原生": all([
             (state.get("integrity") or {}).get("webglGetParameterNative") is True,
@@ -9736,7 +9777,11 @@ async def main() -> int:
             "splitNames": ["margin-top", "margin-right", "margin-bottom",
                            "margin-left"],
         })
-        _is_ipad = (nav.get("platform") == "iPad"
+        # F-235：桌面模式下 UA/platform 都不再含 iPad 字样，只能由档案的
+        # deviceType 判设备类别——这里若靠 UA 推断，iPad 桌面模式会被当成
+        # iPhone，元素级全屏断言就会对着真机 iPad 期望「整块缺席」。
+        _is_ipad = (str((extra or {}).get("deviceType") or "") == "tablet"
+                    or nav.get("platform") == "iPad"
                     or "iPad" in (nav.get("userAgent") or ""))
         _av1 = _ios_av1_capable(str((extra or {}).get("model") or ""),
                                 str((extra or {}).get("marketName") or ""))

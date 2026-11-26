@@ -380,8 +380,35 @@ def _check_mobile_os_version(target_os: str, os_version: Optional[str],
             f"（可选: {', '.join(sorted(pool, key=_version_key))}）")
 
 
-# ---------------------------------------------------------------- 系统 / 认证 / 成员
+def _check_mobile_desktop_mode(target_os: str, desktop_mode: Optional[bool],
+                               device_model: Optional[str],
+                               browser: Optional[str] = None,
+                               manufacturer: Optional[str] = None) -> None:
+    """iPadOS 桌面模式（F-235）的开关校验。
 
+    桌面模式是设备形态，不是 UA 开关：它要求「iPad 屏幕 + MacIntel 身份」
+    这一整组读数。所以只能用在 iOS 平板上，且只在 Safari 口径下有真机形态
+    （iPadOS 上的 Chrome 仍是 WKWebView 壳 + 移动 UA）。
+    """
+    if desktop_mode is None or target_os != "ios" or not desktop_mode:
+        return
+    if not device_model:
+        raise ApiError(400, "启用桌面模式时需同时指定具体 iPad 机型")
+    from .mobile_fingerprints import find_device
+    device = find_device(target_os, device_model, manufacturer)
+    if device is None:
+        raise ApiError(400, f"机型库中不存在具体机型 {device_model}（{target_os}）")
+    if device.get("type") != "tablet":
+        raise ApiError(
+            400,
+            f"桌面模式只适用于 iPad：{device['market_name']} 是手机形态"
+            "（iPhone 没有 iPadOS 桌面模式）")
+    if browser and str(browser) != "safari":
+        raise ApiError(
+            400, "桌面模式只用于 Safari 口径：iPadOS 上的 Chrome 不发 Macintosh UA")
+
+
+# ---------------------------------------------------------------- 系统 / 认证 / 成员
 @app.get("/api/v1/status")
 async def status() -> dict:
     cf_ok, cf_path = camoufox_kernel.is_available()
@@ -711,10 +738,13 @@ async def create_profile(request: Request, body: ProfileCreate) -> dict:
     _check_mobile_browser(body.target_os, body.browser)
     _check_mobile_os_version(body.target_os, body.os_version, body.device_model,
                              body.manufacturer)
+    _check_mobile_desktop_mode(body.target_os, body.desktop_mode, body.device_model,
+                               body.browser, body.manufacturer)
     fingerprint = create_fingerprint(body.target_os, body.fingerprint_mode,
                                      body.manufacturer, browser=body.browser,
                                      device_model=body.device_model,
-                                     os_version=body.os_version)
+                                     os_version=body.os_version,
+                                     desktop_mode=body.desktop_mode)
     p = db.create_profile(
         name=body.name,
         group_name=body.group_name,
@@ -741,6 +771,9 @@ async def create_profiles_batch(request: Request, body: ProfileBatchCreate) -> d
     _check_mobile_browser(body.template.target_os, body.template.browser)
     _check_mobile_os_version(body.template.target_os, body.template.os_version,
                              body.template.device_model, body.template.manufacturer)
+    _check_mobile_desktop_mode(
+        body.template.target_os, body.template.desktop_mode,
+        body.template.device_model, body.template.browser, body.template.manufacturer)
     created = []
     for i in range(body.count):
         proxy = None
@@ -755,6 +788,7 @@ async def create_profiles_batch(request: Request, body: ProfileBatchCreate) -> d
             body.template.manufacturer, browser=body.template.browser,
             device_model=body.template.device_model,
             os_version=body.template.os_version,
+            desktop_mode=body.template.desktop_mode,
         )
         p = db.create_profile(
             name=f"{body.template.name}-{i + 1}",
@@ -823,6 +857,22 @@ async def update_profile(request: Request, profile_id: str, body: ProfileUpdate)
     _check_mobile_os_version(effective_os, effective_os_version,
                              effective_device_model, model_brand)
 
+    stored_desktop_mode = bool(stored_mobile_extra.get("desktopMode"))
+    effective_desktop_mode = (
+        body.desktop_mode if body.desktop_mode is not None
+        else (stored_desktop_mode if os_unchanged else None)
+    )
+    # 浏览器口径同样按「改后的生效值」：只翻 desktop_mode 时 body.browser 是
+    # None，若照传 None 就跳过了「桌面模式只能配 Safari」这条，把已存的
+    # chrome_ios 档案改成桌面模式会被放行。
+    _stored_browser = stored_mobile_extra.get("browser")
+    effective_browser = (
+        body.browser if body.browser is not None
+        else (_stored_browser if os_unchanged else None)
+    )
+    _check_mobile_desktop_mode(effective_os, effective_desktop_mode,
+                               effective_device_model, effective_browser, model_brand)
+
     updates: dict[str, Any] = {}
     if body.name is not None:
         updates["name"] = body.name
@@ -861,6 +911,9 @@ async def update_profile(request: Request, profile_id: str, body: ProfileUpdate)
     if (body.os_version is not None and effective_os in ("android", "ios")
             and _version_key(body.os_version) != _version_key(stored_os_version or "")):
         regen = True  # 移动端换系统版本必须重生成指纹（UA 与版本门控基线随之变化）
+    if (body.desktop_mode is not None and effective_os in ("android", "ios")
+            and bool(body.desktop_mode) != stored_desktop_mode):
+        regen = True  # 切换桌面模式必须重生成指纹（UA/platform/视口高整组变化）
     if regen:
         import json as _json
 
@@ -899,10 +952,18 @@ async def update_profile(request: Request, profile_id: str, body: ProfileUpdate)
             selected_os_version = stored_os_version
         else:
             selected_os_version = None
+        # 桌面模式同理：显式给了就用；否则在同机型同 OS 时沿用已存选择
+        if body.desktop_mode is not None:
+            selected_desktop_mode = body.desktop_mode
+        elif (not target_os_changed and os_ in ("android", "ios")
+              and selected_device_model == stored_device_model):
+            selected_desktop_mode = stored_desktop_mode
+        else:
+            selected_desktop_mode = None
         updates["fingerprint_json"] = _json.dumps(
             create_fingerprint(
                 os_, mode, brand, browser=browser, device_model=selected_device_model,
-                os_version=selected_os_version,
+                os_version=selected_os_version, desktop_mode=selected_desktop_mode,
             ), ensure_ascii=False
         )
 

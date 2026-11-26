@@ -43,20 +43,22 @@ _GPU_OS_HINTS = {
 def create_fingerprint(target_os: str, mode: str = "generate", manufacturer: Optional[str] = None,
                        browser: Optional[str] = None,
                        device_model: Optional[str] = None,
-                       os_version: Optional[str] = None) -> dict[str, Any]:
+                       os_version: Optional[str] = None,
+                       desktop_mode: Optional[bool] = None) -> dict[str, Any]:
     """创建一套环境指纹（生成模式或真实预设模式）。
 
     manufacturer 仅移动端使用（机型库品牌筛选，留空则按权重随机）。
     browser 仅 iOS 移动端使用（"safari" 默认 / "chrome_ios"，见 mobile_fingerprints）。
     device_model 仅移动端使用（固定具体机型，支持市场名或型号代码）。
     os_version 仅移动端使用（钉住系统版本，须落在该机型版本池内）。
+    desktop_mode 仅 iOS 平板使用（iPadOS 桌面模式身份，见 F-235）。
     """
     # 移动端指纹使用专用引擎
     if target_os in ("android", "ios"):
         from .mobile_fingerprints import create_mobile_fingerprint
         return create_mobile_fingerprint(
             target_os, mode, manufacturer, browser=browser, device_model=device_model,
-            os_version=os_version)
+            os_version=os_version, desktop_mode=desktop_mode)
     
     data: dict[str, Any] = {
         "mode": mode,
@@ -198,8 +200,14 @@ def build_launch_kwargs(fingerprint_data: dict[str, Any]) -> dict[str, Any]:
 
 # ---------------------------------------------------------------- 一致性体检
 
-def check_health(fingerprint_data: dict[str, Any], target_os: str) -> dict[str, Any]:
-    """静态一致性体检：跨信号矛盾是反检测的头号破绽，创建/更新时检查并落库。"""
+def check_health(fingerprint_data: dict[str, Any], target_os: str,
+                 desktop_mode: Optional[bool] = None) -> dict[str, Any]:
+    """静态一致性体检：跨信号矛盾是反检测的头号破绽，创建/更新时检查并落库。
+
+    desktop_mode: 仅 iOS 平板有意义（F-235）。由调用方显式传入而不是从档案
+    里反推——否则「该不该报警」就取决于档案自己的声明，等于让被检对象
+    自证清白。缺省按档案 mobileExtra 的标记读取，供旧两参数调用方过渡。
+    """
     warnings: list[str] = []
     is_mobile = target_os in ("android", "ios")
 
@@ -213,6 +221,8 @@ def check_health(fingerprint_data: dict[str, Any], target_os: str) -> dict[str, 
         ua, platform = nav.get("userAgent", ""), nav.get("platform", "")
         renderer = str(vc.get("renderer", ""))
         hw = nav.get("hardwareConcurrency")
+        if desktop_mode is None:
+            desktop_mode = bool(extra.get("desktopMode"))
     elif fingerprint_data.get("mode") == "preset" and (fingerprint_data.get("preset") or {}):
         nav = (fingerprint_data.get("preset") or {}).get("navigator") or {}
         screen = (fingerprint_data.get("preset") or {}).get("screen") or {}
@@ -229,6 +239,11 @@ def check_health(fingerprint_data: dict[str, Any], target_os: str) -> dict[str, 
         renderer = str(vc.get("renderer", ""))
         hw = nav.get("hardwareConcurrency")
 
+    # F-235：iPadOS 桌面模式的 UA 故意是 Macintosh（真机实测如此），
+    # 与 target_os=ios 的「UA 与目标不符」规则天然冲突。只在这枚档案确实
+    # 标了 desktopMode 时放行，避免成为把 Mac UA 塞进 iOS 档案的旁路。
+    desktop_mode = bool(desktop_mode) and target_os == "ios"
+
     # UA 与 platform 与目标 OS 三方一致
     # 注意：iPad UA 含 "like Mac OS X"，必须先判移动端标记再判 macOS
     if "Android" in ua:
@@ -244,7 +259,9 @@ def check_health(fingerprint_data: dict[str, Any], target_os: str) -> dict[str, 
     else:
         ua_os = "unknown"
     if ua_os != "unknown" and ua_os != target_os:
-        warnings.append(f"UA 声称 {ua_os} 但目标是 {target_os}")
+        # 桌面模式是唯一例外：真机 iPad 桌面模式的 UA 就是 Macintosh。
+        if not (desktop_mode and ua_os == "macos" and target_os == "ios"):
+            warnings.append(f"UA 声称 {ua_os} 但目标是 {target_os}")
     expected_platform = {
         "windows": {"Win32"},
         "macos": {"MacIntel"},
@@ -254,7 +271,7 @@ def check_health(fingerprint_data: dict[str, Any], target_os: str) -> dict[str, 
         # （navigator_base.cc GetReducedNavigatorPlatform()），不按 ABI 报
         # aarch64/armv8l——只有 Android desktop/XR 才可能是 "Linux x86_64"。
         "android": {"Linux armv81"},
-        "ios": {"iPhone", "iPad", "iPod"},
+        "ios": {"iPhone", "iPad", "iPod", "MacIntel"},
     }
     if platform and platform not in expected_platform.get(target_os, {platform}):
         warnings.append(f"platform={platform} 与目标 OS {target_os} 不匹配")
@@ -318,7 +335,14 @@ def check_health(fingerprint_data: dict[str, Any], target_os: str) -> dict[str, 
             if "Android 10; K)" not in ua:
                 warnings.append("Android UA 未取缩减形态（应为 `Android 10; K`）")
         if os_version:
-            if target_os == "ios" and f"OS {os_version.replace('.', '_')}" not in ua:
+            if desktop_mode:
+                # 桌面模式的 Macintosh UA 不带 "OS x_y" 段，版本只出现在
+                # `Version/<Safari 主次>`（由系统版本前两段派生，F-140）。
+                want_ver = ".".join(os_version.split(".")[:2])
+                if f"Version/{want_ver}" not in ua:
+                    warnings.append(
+                        f"桌面模式 Safari 版本与档案不一致（应为 Version/{want_ver}）")
+            elif target_os == "ios" and f"OS {os_version.replace('.', '_')}" not in ua:
                 warnings.append(f"UA 中 iOS 版本与档案不一致（应为 {os_version}）")
 
         # UA-CH 语义：Android Chrome 必有，iOS Safari 必无
