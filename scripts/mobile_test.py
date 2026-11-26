@@ -1384,6 +1384,90 @@ def test_matrix_regen_audit() -> None:
         tmp.cleanup()
 
 
+def test_probe_sensor_guards() -> None:
+    """探针在「传感器构造器缺席」的内核上不许整份读数崩掉。
+
+    `scripts/mobile_probe_js.py` 的 `readEngine` 早先直接写
+    `DeviceOrientationEvent.prototype`。真机 iOS 未授权、或内核按机型裁剪
+    这两个全局时，裸标识符会抛 ReferenceError，把**整份** readEngine 读数
+    一起炸掉——现场表现是「探针崩了」，不是「这项缺席」，对拍会误判成
+    环境差异。用 Node 起一个最小 DOM 桩，在删掉两个构造器的前提下跑
+    readEngine：必须拿到完整结构，缺的那几项落在 ABSENT/false。
+    """
+    import shutil
+    import subprocess
+    import tempfile
+
+    section("13. 探针的传感器构造器守卫（缺席时不许整份读数崩溃）")
+
+    node = shutil.which("node")
+    if not node:  # 没装 Node 就跳过，不判假
+        print("  ⏭️  未安装 node，跳过")
+        return
+
+    # 用 ''' 而不是 """ 包：JS 里要匹配 `PROBE_FN_JS = r"""`，三引号会提前
+    # 结束 Python 字符串。r''' 保持 `\n` 字面量，正是 JS 源码需要的。
+    harness = r'''
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const m = src.match(/PROBE_FN_JS = r"""(.*?)"""/s);
+if (!m) { console.log(JSON.stringify({error: 'no PROBE_FN_JS'})); process.exit(0); }
+const probe = new Function(m[1] + '\nreturn fpwbProbe;')();
+const style = new Proxy({ removeProperty: () => {} },
+  { get: (t, k) => (k in t ? t[k] : undefined), set: () => true });
+globalThis.window = globalThis;
+globalThis.document = {
+  body: { style }, documentElement: {},
+  createElement: () => ({ webkitEnterFullscreen: undefined }),
+  createEvent: (k) => ({ type: k }),
+};
+globalThis.CSS = { supports: () => false };
+globalThis.Element = function () {}; Element.prototype = {};
+globalThis.Document = function () {}; Document.prototype = {};
+if (process.argv[3] === 'delete') {
+  delete globalThis.DeviceOrientationEvent;
+  delete globalThis.DeviceMotionEvent;
+}
+Promise.resolve(probe({ part: 'engine' }))
+  .then((r) => console.log(JSON.stringify({sensors: r.parts.engine.sensors})))
+  .catch((e) => console.log(JSON.stringify({error: e.name + ': ' + e.message})));
+'''
+
+    probe_path = Path(__file__).parent / "mobile_probe_js.py"
+    with tempfile.TemporaryDirectory() as td:
+        script = Path(td) / "probe_check.cjs"
+        script.write_text(harness, encoding="utf-8")
+
+        def run(extra: str) -> dict:
+            out = subprocess.run([node, str(script), str(probe_path), extra],
+                                 capture_output=True, text=True, timeout=60)
+            return json.loads(out.stdout.strip() or "{}")
+
+        present = run("keep")
+        absent = run("delete")
+
+    check("构造器在场时 readEngine 能跑完",
+          "sensors" in present, detail=str(present)[:200])
+    check("构造器缺席时 readEngine 不崩（拿到完整结构）",
+          "sensors" in absent, detail=str(absent)[:200])
+    sen = absent.get("sensors") or {}
+    # 缺席时这几项必须是假值而不是异常打断；三态写成 'ABSENT' 供对拍区分
+    # 「没有这个成员」与「成员存在但类型不同」。
+    check("缺席时 compassHeadingIn 为 false", sen.get("compassHeadingIn") is False,
+          detail=str(sen))
+    check("缺席时 absoluteInProto 为 false", sen.get("absoluteInProto") is False,
+          detail=str(sen))
+    check("缺席时 initDOE/initDME 记 ABSENT",
+          sen.get("initDOE") == "ABSENT" and sen.get("initDME") == "ABSENT",
+          detail=str(sen))
+    check("缺席时 chain 读到 no-init 而不是抛异常",
+          sen.get("doeChain") == "no-init" and sen.get("dmeChain") == "no-init",
+          detail=str(sen))
+    # 在场时（Node 也没有这两个构造器）应给出同一套值，不能一边崩一边不崩
+    check("在场/缺席两轮结构一致",
+          set((present.get("sensors") or {})) == set(sen), detail=str(present)[:200])
+
+
 def main() -> None:
     print("移动端真实机型指纹库 —— 数据层测试")
     devices = test_library()
@@ -1395,6 +1479,7 @@ def main() -> None:
     test_api_model()
     test_mobile_identity_preserved()
     test_matrix_regen_audit()
+    test_probe_sensor_guards()
 
     section(f"结果：{_PASS} 通过 / {_FAIL} 失败")
     if _FAIL:

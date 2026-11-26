@@ -370,16 +370,26 @@ function readEngine() {
       overflowScrollingInStyle: oscInStyle,
       styleRoundtrip: styleRoundtrip,
     },
-    sensors: {
-      dmeCtor: ctor('DeviceMotionEvent'),
-      doeCtor: ctor('DeviceOrientationEvent'),
-      compassHeadingIn: 'webkitCompassHeading' in DeviceOrientationEvent.prototype,
-      absoluteInProto: 'absolute' in DeviceOrientationEvent.prototype,
-      initDOE: typeof DeviceOrientationEvent.prototype.initDeviceOrientationEvent,
-      initDME: typeof DeviceMotionEvent.prototype.initDeviceMotionEvent,
-      doeChain: chain('DeviceOrientationEvent'),
-      dmeChain: chain('DeviceMotionEvent'),
-    },
+    sensors: (() => {
+      // 读原型成员前必须逐个确认构造器存在：真机 iOS 未授权传感器时不一定
+      // 有这两个全局（Android 上也可能被裁剪），裸写 `DeviceOrientationEvent
+      // .prototype` 会抛 ReferenceError，把整份 readEngine 读数一起炸掉——
+      // 现场看到的是「探针崩了」，而不是「这项缺席」。
+      const DME = typeof DeviceMotionEvent === 'function' ? DeviceMotionEvent : null;
+      const DOE = typeof DeviceOrientationEvent === 'function' ? DeviceOrientationEvent : null;
+      const dmeProto = DME && DME.prototype;
+      const doeProto = DOE && DOE.prototype;
+      return {
+        dmeCtor: ctor('DeviceMotionEvent'),
+        doeCtor: ctor('DeviceOrientationEvent'),
+        compassHeadingIn: !!doeProto && 'webkitCompassHeading' in doeProto,
+        absoluteInProto: !!doeProto && 'absolute' in doeProto,
+        initDOE: doeProto ? typeof doeProto.initDeviceOrientationEvent : 'ABSENT',
+        initDME: dmeProto ? typeof dmeProto.initDeviceMotionEvent : 'ABSENT',
+        doeChain: chain('DeviceOrientationEvent'),
+        dmeChain: chain('DeviceMotionEvent'),
+      };
+    })(),
     // Safari 全局面（item 13：WebKitPoint 家族 / WebKitNamespace 家族 /
     // webkitCancelRequestAnimationFrame）。真机 iOS 有、桌面内核无。
     safari: {
