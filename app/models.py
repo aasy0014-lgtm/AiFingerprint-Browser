@@ -87,6 +87,8 @@ class ProfileCreate(BaseModel):
     device_model: Optional[str] = Field(default=None, max_length=96)
     # 移动端浏览器口径（iOS 专用；留空=safari。Android 恒为 chrome）
     browser: Optional[MobileBrowser] = None
+    # 移动端系统版本钉住（android/ios 专用；留空=按机型版本池的 preset/generate 取）
+    os_version: Optional[str] = Field(default=None, max_length=24)
     proxy: Optional[ProxyConfig] = None
     launch: LaunchConfig = Field(default_factory=LaunchConfig)
 
@@ -125,6 +127,8 @@ class ProfileUpdate(BaseModel):
     device_model: Optional[str] = Field(default=None, max_length=96)
     # 移动端浏览器口径（改口径会重新生成指纹；Android 仅 chrome）
     browser: Optional[MobileBrowser] = None
+    # 移动端系统版本钉住（改版本会重新生成指纹；须在该机型版本池内）
+    os_version: Optional[str] = Field(default=None, max_length=24)
     proxy: Optional[ProxyConfig] = None
     launch: Optional[LaunchConfig] = None
     # 指纹重新生成开关：更新时传 regen_fingerprint=true 会为该环境换一套新指纹

@@ -417,19 +417,48 @@ function fillMobileModels(restoreModel) {
   if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
 }
 
-async function syncMobileOptionState(restoreBrand, restoreBrowser, restoreModel) {
+/* 按当前平台、品牌与具体机型填充系统版本池；空值保留机型默认。 */
+function fillMobileVersions(restoreVersion) {
+  const sel = $("#mobileVersionSelect");
+  const os = $("#targetOsSelect").value;
+  const brand = $("#mobileBrandSelect").value;
+  const model = $("#mobileModelSelect").value;
+  const prev = typeof restoreVersion === "string" ? restoreVersion : sel.value;
+  sel.innerHTML = '<option value="">机型默认（按指纹模式取）</option>';
+  if (!mobileLibrary || !["android", "ios"].includes(os)) return;
+  // 版本池按机型定义：未选定具体机型时没有可枚举的版本
+  const dev = (mobileLibrary.devices || []).find(
+    (d) => d.platform === os && d.market_name === model && (!brand || d.brand === brand));
+  if (!dev) {
+    sel.disabled = true;
+    return;
+  }
+  sel.disabled = false;
+  (dev.versions || []).forEach((v) => {
+    const opt = document.createElement("option");
+    opt.value = v;
+    opt.textContent = v;
+    sel.appendChild(opt);
+  });
+  if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+}
+
+async function syncMobileOptionState(restoreBrand, restoreBrowser, restoreModel, restoreVersion) {
   const f = $("#profileForm");
   const mobile = isMobileTargetOs();
   const ios = $("#targetOsSelect").value === "ios";
   $("#mobileHint").style.display = mobile ? "" : "none";
   $("#mobileBrandWrap").style.display = mobile ? "" : "none";
   $("#mobileModelWrap").style.display = mobile ? "" : "none";
+  $("#mobileVersionWrap").style.display = mobile ? "" : "none";
   // 浏览器口径仅 iOS 可选（Android 恒为 Chrome）
   $("#mobileBrowserWrap").style.display = ios ? "" : "none";
   if (!mobile) {
     $("#mobileBrandSelect").value = "";
     $("#mobileModelSelect").value = "";
     $("#mobileBrowserSelect").value = "safari";
+    $("#mobileVersionSelect").value = "";
+    $("#mobileVersionSelect").disabled = true;
     return;
   }
   if (f.kernel.value !== "fp-chromium") f.kernel.value = "fp-chromium";
@@ -449,6 +478,7 @@ async function syncMobileOptionState(restoreBrand, restoreBrowser, restoreModel)
     $("#mobileBrandSelect").value = restoreBrand;
   }
   fillMobileModels(restoreModel);
+  fillMobileVersions(restoreVersion);
 }
 
 function openProfileModal(profile, batchMode = false) {
@@ -492,6 +522,7 @@ function openProfileModal(profile, batchMode = false) {
     profile && !batchMode ? (profile.fingerprint_summary?.manufacturer || "") : "",
     profile && !batchMode ? (profile.fingerprint_summary?.browser_kind || "safari") : "safari",
     profile && !batchMode ? (profile.fingerprint_summary?.device_model || "") : "",
+    profile && !batchMode ? (profile.fingerprint_summary?.os_version || "") : "",
   );
   $("#profileModal").classList.remove("hidden");
 }
@@ -537,6 +568,8 @@ function collectProfileForm() {
       device_model: isMobileTargetOs() ? (fd.get("device_model") || null) : null,
       // 浏览器口径（仅 iOS；Android 恒为 chrome，由后端归一化）
       browser: $("#targetOsSelect").value === "ios" ? (fd.get("browser") || null) : null,
+      // 系统版本钉住（仅 android/ios；空值 = 按机型版本池的 preset/generate 取）
+      os_version: isMobileTargetOs() ? (fd.get("os_version") || null) : null,
       proxy, launch,
     },
     regen: fd.get("regen_fingerprint") === "on",
@@ -549,6 +582,8 @@ $("#btnBatchNew").addEventListener("click", () => openProfileModal(null, true));
 // 移动端目标 OS 的内核/指纹模式联动（选中即自动切换，改回也恢复自由选择）
 $("#targetOsSelect").addEventListener("change", syncMobileOptionState);
 $("#mobileBrandSelect").addEventListener("change", () => fillMobileModels());
+// 机型决定版本池：换机型后旧版本可能已不适用，回到"机型默认"
+$("#mobileModelSelect").addEventListener("change", () => fillMobileVersions(""));
 $("#kernelSelect").addEventListener("change", () => {
   if (isMobileTargetOs() && $("#profileForm").kernel.value !== "fp-chromium") {
     $("#kernelSelect").value = "fp-chromium";

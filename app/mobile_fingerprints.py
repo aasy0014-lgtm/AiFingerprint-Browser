@@ -162,10 +162,26 @@ def _webkit_hardware_concurrency(device: Dict[str, Any]) -> int:
     return 8 if cores >= 8 else 4
 
 
-def _pick_os_version(device: Dict[str, Any], mode: str) -> str:
-    versions = device.get("os_versions") or device.get("ios_versions") or {}
+def device_version_pool(device: Dict[str, Any]) -> Dict[str, Any]:
+    """机型的系统版本池（os_versions / ios_versions 两种键名并存）。"""
+    return device.get("os_versions") or device.get("ios_versions") or {}
+
+
+def _pick_os_version(device: Dict[str, Any], mode: str,
+                     pinned: Optional[str] = None) -> str:
+    versions = device_version_pool(device)
     if not versions:
         raise RuntimeError(f"机型 {device['market_name']} 缺少系统版本池")
+    if pinned:
+        # 显式钉住（真机采集 / 面板指定）：必须落在该机型的版本池内，
+        # 否则会造出一台这个机型从没发布过的系统组合。
+        want = str(pinned).strip()
+        for known in versions:
+            if _version_key(known) == _version_key(want):
+                return known
+        raise ValueError(
+            f"机型 {device['market_name']} 不支持系统版本 {want}"
+            f"（可选: {', '.join(sorted(versions, key=_version_key))}）")
     if mode == "preset":
         # 当前主流：权重最高；同权重取版本号更高者（更新更常见）
         return max(versions.items(), key=lambda kv: (float(kv[1]), _version_key(kv[0])))[0]
@@ -4003,6 +4019,7 @@ def generate_mobile_fingerprint(
     mode: str = "generate",
     browser: Optional[str] = None,
     device_model: Optional[str] = None,
+    os_version: Optional[str] = None,
 ) -> Dict[str, Any]:
     """生成一套移动端指纹（基于真实机型库）。
 
@@ -4015,6 +4032,9 @@ def generate_mobile_fingerprint(
         mode: "generate"（版本随机）/ "preset"（版本取机型当前主流组合）
         browser: 浏览器口径。Android 仅 "chrome"（默认）；iOS 可选
                  "safari"（默认）/"chrome_ios"（Chrome iOS，CriOS）。
+        os_version: 可选，钉住系统版本（如真机采集到的 27.2.1）。必须落在该机型的
+                    版本池内；留空则按 mode 从池中取。iOS 下 UA 与 Safari 版本号
+                    都由它派生，运行期注入层的版本基线也随之对齐（F-140）。
     """
     if target_os not in ("android", "ios"):
         raise ValueError(f"不支持的移动端目标 OS: {target_os}")
@@ -4029,7 +4049,7 @@ def generate_mobile_fingerprint(
     viewport_h = int(screen_meta["viewport_h"])
     dpr = float(screen_meta["dpr"])
 
-    os_version = _pick_os_version(device, mode)
+    os_version = _pick_os_version(device, mode, os_version)
     is_tablet = device["type"] == "tablet"
     max_touch_points = int(device.get("max_touch_points") or 5)
     memory_class = _memory_class(int(device.get("ram_gb") or 4))
@@ -4269,6 +4289,7 @@ def create_mobile_fingerprint(
     manufacturer: Optional[str] = None,
     browser: Optional[str] = None,
     device_model: Optional[str] = None,
+    os_version: Optional[str] = None,
 ) -> dict:
     """创建移动端环境指纹（与桌面端 create_fingerprint 接口一致）。
 
@@ -4276,6 +4297,7 @@ def create_mobile_fingerprint(
     - mode=generate: 基于真实机型库的合成（版本随机）
     - browser: Android 恒为 chrome；iOS 可选 safari（默认）/ chrome_ios
     - device_model: 可选具体机型名或型号代码；指定后固定该机型
+    - os_version: 可选，钉住系统版本（须在该机型版本池内）
     """
     if target_os not in ("android", "ios"):
         raise ValueError(f"不支持的移动端目标 OS: {target_os}")
@@ -4299,7 +4321,8 @@ def create_mobile_fingerprint(
     }
 
     raw_fp = generate_mobile_fingerprint(
-        target_os, manufacturer, mode, browser, device_model=device_model)
+        target_os, manufacturer, mode, browser, device_model=device_model,
+        os_version=os_version)
     data["fingerprint"] = raw_fp
 
     # 厂商 / 机型以实际机型库配对结果为准（未指定 manufacturer 时为按权重抽取结果）
@@ -4334,6 +4357,7 @@ def library_devices(target_os: Optional[str] = None) -> List[Dict[str, Any]]:
     for dev in _DEVICES:
         if target_os and dev["platform"] != target_os:
             continue
+        pool = device_version_pool(dev)
         out.append({
             "brand": dev["brand"],
             "platform": dev["platform"],
@@ -4344,6 +4368,8 @@ def library_devices(target_os: Optional[str] = None) -> List[Dict[str, Any]]:
             "screen": f"{dev['screen']['css_w']}x{dev['screen']['css_h']}@{dev['screen']['dpr']}",
             "gpu": dev["gpu"]["renderer"],
             "weight": dev["weight"],
+            # 版本池按机型定义，面板据此列出可选系统版本（钉住时只能从池内取）
+            "versions": sorted(pool, key=_version_key),
         })
     return out
 

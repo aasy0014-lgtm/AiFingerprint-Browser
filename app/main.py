@@ -354,6 +354,32 @@ def _check_mobile_browser(target_os: str, browser: Optional[str]) -> None:
         raise ApiError(400, str(e)) from e
 
 
+def _check_mobile_os_version(target_os: str, os_version: Optional[str],
+                             device_model: Optional[str],
+                             manufacturer: Optional[str] = None) -> None:
+    """移动端系统版本钉住校验。
+
+    版本必须落在「该具体机型」的版本池内，否则会造出这个机型从没发布过的
+    系统组合（UA 与 UA-CH 都会跟着错）。池是按机型定义的，因此钉版本必须
+    同时钉机型——未指定 device_model 时无从校验，直接拒绝而不是等到生成时 500。
+    """
+    if not os_version or target_os not in ("android", "ios"):
+        return
+    if not device_model:
+        raise ApiError(400, "钉住系统版本时需同时指定具体机型（版本池按机型定义）")
+    from .mobile_fingerprints import device_version_pool, find_device, _version_key
+    device = find_device(target_os, device_model, manufacturer)
+    if device is None:
+        raise ApiError(400, f"机型库中不存在具体机型 {device_model}（{target_os}）")
+    pool = device_version_pool(device)
+    wanted = _version_key(os_version)
+    if not any(_version_key(k) == wanted for k in pool):
+        raise ApiError(
+            400,
+            f"机型 {device['market_name']} 不支持系统版本 {os_version}"
+            f"（可选: {', '.join(sorted(pool, key=_version_key))}）")
+
+
 # ---------------------------------------------------------------- 系统 / 认证 / 成员
 
 @app.get("/api/v1/status")
@@ -683,9 +709,12 @@ async def create_profile(request: Request, body: ProfileCreate) -> dict:
     _check_mobile_manufacturer(body.target_os, body.manufacturer)
     _check_mobile_device_model(body.target_os, body.device_model, body.manufacturer)
     _check_mobile_browser(body.target_os, body.browser)
+    _check_mobile_os_version(body.target_os, body.os_version, body.device_model,
+                             body.manufacturer)
     fingerprint = create_fingerprint(body.target_os, body.fingerprint_mode,
                                      body.manufacturer, browser=body.browser,
-                                     device_model=body.device_model)
+                                     device_model=body.device_model,
+                                     os_version=body.os_version)
     p = db.create_profile(
         name=body.name,
         group_name=body.group_name,
@@ -710,6 +739,8 @@ async def create_profiles_batch(request: Request, body: ProfileBatchCreate) -> d
     _check_mobile_device_model(body.template.target_os, body.template.device_model,
                                body.template.manufacturer)
     _check_mobile_browser(body.template.target_os, body.template.browser)
+    _check_mobile_os_version(body.template.target_os, body.template.os_version,
+                             body.template.device_model, body.template.manufacturer)
     created = []
     for i in range(body.count):
         proxy = None
@@ -723,6 +754,7 @@ async def create_profiles_batch(request: Request, body: ProfileBatchCreate) -> d
             body.template.target_os, body.template.fingerprint_mode,
             body.template.manufacturer, browser=body.template.browser,
             device_model=body.template.device_model,
+            os_version=body.template.os_version,
         )
         p = db.create_profile(
             name=f"{body.template.name}-{i + 1}",
@@ -775,6 +807,21 @@ async def update_profile(request: Request, profile_id: str, body: ProfileUpdate)
         model_brand,
     )
     _check_mobile_browser(body.target_os or p["target_os"], body.browser)
+    # 系统版本钉住按「改后的生效值」校验：只改别的字段时，沿用已存储的机型与版本，
+    # 免得一次无关的编辑把真机版本悄悄退回机型默认值。
+    stored_mobile_extra = (p["fingerprint"].get("fingerprint") or {}).get("mobileExtra") or {}
+    stored_os_version = stored_mobile_extra.get("osVersion")
+    os_unchanged = effective_os == p["target_os"]
+    effective_device_model = (
+        body.device_model if body.device_model is not None
+        else (p["fingerprint"].get("device_model") if os_unchanged else None)
+    )
+    effective_os_version = (
+        body.os_version if body.os_version is not None
+        else (stored_os_version if os_unchanged and body.device_model is None else None)
+    )
+    _check_mobile_os_version(effective_os, effective_os_version,
+                             effective_device_model, model_brand)
 
     updates: dict[str, Any] = {}
     if body.name is not None:
@@ -807,9 +854,13 @@ async def update_profile(request: Request, profile_id: str, body: ProfileUpdate)
             and body.device_model != stored_device_model):
         regen = True  # 移动端换具体机型必须重生成指纹
     stored_browser = ((p["fingerprint"].get("fingerprint") or {}).get("mobileExtra") or {}).get("browser")
+    from .mobile_fingerprints import _version_key
     if (body.browser is not None and effective_os in ("android", "ios")
             and body.browser != stored_browser):
         regen = True  # 移动端换浏览器口径必须重生成指纹（UA/检测面随之变化）
+    if (body.os_version is not None and effective_os in ("android", "ios")
+            and _version_key(body.os_version) != _version_key(stored_os_version or "")):
+        regen = True  # 移动端换系统版本必须重生成指纹（UA 与版本门控基线随之变化）
     if regen:
         import json as _json
 
@@ -839,9 +890,19 @@ async def update_profile(request: Request, profile_id: str, body: ProfileUpdate)
             selected_device_model = stored_device_model
         else:
             selected_device_model = None
+        # 系统版本同理：显式改了就用新的；否则在同机型、同 OS 时沿用已钉住的版本，
+        # 避免一次无关的重生成把真机版本退回机型默认值。
+        if body.os_version is not None:
+            selected_os_version = body.os_version
+        elif (not target_os_changed and os_ in ("android", "ios")
+              and selected_device_model == stored_device_model):
+            selected_os_version = stored_os_version
+        else:
+            selected_os_version = None
         updates["fingerprint_json"] = _json.dumps(
             create_fingerprint(
-                os_, mode, brand, browser=browser, device_model=selected_device_model
+                os_, mode, brand, browser=browser, device_model=selected_device_model,
+                os_version=selected_os_version,
             ), ensure_ascii=False
         )
 
