@@ -14,7 +14,8 @@
      architecture/bitness 恒为空字符串（Chromium 源码的 Android 手机端行为）
   7. Android：navigator.deviceMemory（上报桶）+ Battery API（数值一致）
   8. iOS Safari：navigator.userAgentData / connection 不存在，
-     plugins/mimeTypes 为空、pdfViewerEnabled 为 true（Safari 16.4+），navigator.standalone 存在且为 false，
+     plugins 为 WHATWG 规定的 5 个 PDF 插件（MimeType 为 application/pdf、
+     text/pdf，与 pdfViewerEnabled: true 自洽），navigator.standalone 存在且为 false，
      无 __gCrWeb / webkit.messageHandlers
   8b. iOS Chrome（CriOS）：UA 含 CriOS、__gCrWeb（windowId + 成员族）、
      webkit.messageHandlers、被改写的 history/print/scrollTo（toString 痕迹）
@@ -269,6 +270,19 @@ STATE_JS = """async () => {
         paymentRequest: String(window.PaymentRequest || ''),
         pluginsLen: nav.plugins.length,
         mimeTypesLen: nav.mimeTypes.length,
+        // ---- 插件面细节（WHATWG PDF viewing support 的强制定值）----
+        // 名录、顺序、以及「哪些键在实例上、哪些在原型上」都要原样取回：
+        // 用普通数组冒充 PluginArray 时自有键会多出 name/filename 之类。
+        pluginNames: Array.from(nav.plugins, function (p) { return p.name; }),
+        mimeTypeList: Array.from(nav.mimeTypes, function (m) { return m.type; }),
+        pluginOwnKeys: Object.getOwnPropertyNames(nav.plugins),
+        plugin0OwnKeys: nav.plugins.length
+            ? Object.getOwnPropertyNames(nav.plugins[0]) : null,
+        pluginArrayTag: Object.prototype.toString.call(nav.plugins),
+        plugin0Tag: nav.plugins.length
+            ? Object.prototype.toString.call(nav.plugins[0]) : null,
+        mimeEnabledIsPlugin: nav.mimeTypes.length > 0 && nav.plugins.length > 0
+            ? nav.mimeTypes[0].enabledPlugin === nav.plugins[0] : null,
         dpr: window.devicePixelRatio,
         screenW: screen.width, screenH: screen.height,
         colorDepth: screen.colorDepth, pixelDepth: screen.pixelDepth,
@@ -10924,9 +10938,38 @@ async def main() -> int:
                     is True
                 and (state.get("addMembers") or {}).get("staticAdd", {}).get("regDollar1")
                     is True),
-            "pdfViewerEnabled == true（Safari 16.4+ 真实能力位，与插件为空不矛盾）": (
+            "pdfViewerEnabled == true（Safari 16.4+ 真实能力位）": (
                 state["hasPdfViewer"] is True and state["pdfViewerValue"] is True),
-            "plugins/mimeTypes 为空（WKWebView 行为）": state["pluginsLen"] == 0 and state["mimeTypesLen"] == 0,
+            # WHATWG system-state §PDF viewing support：pdfViewerSupported 为真
+            # 时，每个 Window 的插件列表**必须**是这 5 个 Plugin（该节为兼容
+            # 历史站点而强制），MimeType 必须是这 2 个。名录与顺序都固定，
+            # 所以这里全等断言，而不是只数个数。
+            "plugins == WHATWG 规定的 5 个 PDF 插件（顺序固定）": (
+                state.get("pluginNames") == [
+                    "PDF Viewer", "Chrome PDF Viewer", "Chromium PDF Viewer",
+                    "Microsoft Edge PDF Viewer", "WebKit built-in PDF"]),
+            "mimeTypes == application/pdf, text/pdf": (
+                state.get("mimeTypeList") == ["application/pdf", "text/pdf"]),
+            "插件与能力位一致（有插件 ⇔ pdfViewerEnabled 为真）": (
+                (state["pluginsLen"] > 0) is state["pdfViewerValue"]),
+            # 插件对象的**形状**：WebKit 的 PluginArray 只在原型上放
+            # length/item/namedItem/refresh，实例自有键是数字索引 + 每个
+            # 插件的名字；Plugin 实例自有的是 MIME 索引 + MIME 类型名，
+            # name/filename/description 都在原型上。这是与「用一个普通数组
+            # 冒充」区分开的判据（那种伪造自有键会多出 name/filename）。
+            "PluginArray 自有键 == 索引 + 插件名（length 在原型上）": (
+                state.get("pluginOwnKeys") == [
+                    "0", "1", "2", "3", "4",
+                    "PDF Viewer", "Chrome PDF Viewer", "Chromium PDF Viewer",
+                    "Microsoft Edge PDF Viewer", "WebKit built-in PDF"]),
+            "Plugin 实例自有键 == MIME 索引 + 类型名（name 在原型上）": (
+                state.get("plugin0OwnKeys") == [
+                    "0", "1", "application/pdf", "text/pdf"]),
+            "插件对象的品牌标记为原生（[object PluginArray] / [object Plugin]）": (
+                state.get("pluginArrayTag") == "[object PluginArray]"
+                and state.get("plugin0Tag") == "[object Plugin]"),
+            "mimeTypes.enabledPlugin 指回对应 Plugin 实例": (
+                state.get("mimeEnabledIsPlugin") is True),
             # ---- 桌面 Chromium 独有 API 的抹除（一条 `'serial' in navigator` 即可判假）----
             "Web Serial/USB/WebHID 均不存在（Safari 未实现）": (
                 state["hasSerial"] is False and state["hasUsb"] is False

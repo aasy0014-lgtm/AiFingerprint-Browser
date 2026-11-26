@@ -1254,10 +1254,13 @@ def derive_spec(fingerprint: dict, target_os: str,
         else:
             drop_members.pop("MediaDevices", None)
 
-    # plugins/mimeTypes 恒为空：Android Chrome（构建开关 enable_pdf=!is_android）
-    # 与 iOS WKWebView 都没有内置 PDF 插件体系。旧 Android 指纹里的
-    # emptyPlugins=False 是历史遗留标记，不改变平台事实——运行期按平台收敛，
-    # 存量指纹无需重建即可获得真机 PDF 面。
+    # plugins/mimeTypes：Android Chrome（构建开关 enable_pdf=!is_android）真机
+    # 为空且 pdfViewerEnabled=false；iOS 则相反——WHATWG system-state
+    # §PDF viewing support 强制 pdfViewerSupported 为真时暴露 5 个 PDF 插件
+    # （MimeType 为 application/pdf、text/pdf），真机 iPad 实测一致。故
+    # emptyPlugins 在 iOS 上只表示「不套置空门面」，宿主原生的规范插件表保留；
+    # Android 才真正置空。旧 Android 指纹里的 emptyPlugins=False 是历史遗留
+    # 标记，不改变平台事实——运行期按平台收敛，存量指纹无需重建。
     empty_plugins = True
 
     # NetworkInformation.type：仅 Android 实现（MDN BCD chrome_android=38；
@@ -17271,10 +17274,28 @@ __SVG_SRC__
             try { setTimeout(__dropIntl, 0); } catch (e) {}
         }
 
-        // ---- 无内置 PDF 插件的平台（iOS WKWebView / Android Chrome）----
-        // iOS：Safari 的 plugins/mimeTypes 恒为空（无水印 PDF 插件体系）。
-        // Android：Chrome 构建开关 enable_pdf=!is_android，同样为空。
-        if (D.emptyPlugins && typeof PluginArray !== 'undefined') {
+        // ---- 无内置 PDF 插件的平台（仅 Android Chrome）----
+        // Android：Chrome 构建开关 enable_pdf=!is_android，plugins/mimeTypes
+        // 恒为空，且 pdfViewerEnabled 为 false——「空列表 + false」自洽。
+        //
+        // iOS **不能**套这套门面：WHATWG system-state §PDF viewing support
+        // 强制规定 pdfViewerSupported 为真时，每个 Window 的 PDF 插件对象
+        // 列表必须是五个 Plugin：
+        //   "PDF Viewer" "Chrome PDF Viewer" "Chromium PDF Viewer"
+        //   "Microsoft Edge PDF Viewer" "WebKit built-in PDF"
+        // 外加两个 MimeType（application/pdf、text/pdf）。规范原文：
+        // 「These names were chosen based on evidence of what websites
+        // historically search for」。WebKit 的 PDFPluginBase::pluginInfo()
+        // 只造 "WebKit built-in PDF" 一项，其余四个别名由绑定层按此表补
+        // （源码注释直接引这一节），所以 iPad/Safari 真机读到 5 项。
+        //
+        // 宿主 Blink 原生就报这 5 项 + 2 个 MimeType，且 own-property 形状
+        // （PluginArray 自有索引与命名项、Plugin 自有 MIME 索引与类型名、
+        // 原型上的访问器）与 WebKit 逐字段一致；唯一差别是原型成员枚举序，
+        // 已由 __protoOrder 的 _IOS_PROTO_ORDER 对 PluginArray/Plugin/
+        // MimeTypeArray/MimeType 四个构造器覆盖。故 iOS 侧保留宿主原生即可，
+        // 不合成任何对象——这也避免自造对象被 creepjs 一类探针判假。
+        if (D.emptyPlugins && !D.ios && typeof PluginArray !== 'undefined') {
             try {
                 // 真机的空 PluginArray / MimeTypeArray 是**零自有属性**的宿主
                 // 对象：length 是原型上的访问器，item/namedItem(/refresh) 也
@@ -17334,7 +17355,9 @@ __SVG_SRC__
         }
 
         // ---- iOS：PDF 查看器能力位（BCD safari_ios=16.4，真机恒 true）----
-        // 与「plugins 为空」不矛盾：后者是插件面，前者是独立布尔能力位。
+        // 与上方的插件面**一致**：WHATWG 规定 pdfViewerSupported 为真时
+        // 必有那 5 个 Plugin 对象，所以这里保留宿主原生的真值即可，无需改写。
+        // （Android 走下方 false 分支，同样与空列表自洽。）
         if (D.emptyPlugins && D.ios) {
             defineGet(N, 'pdfViewerEnabled', true);
         }
@@ -17342,7 +17365,7 @@ __SVG_SRC__
         // ---- Android Chrome：PDF 面（构建口径 enable_pdf=!is_android）----
         // 真机 Android Chrome：plugins/mimeTypes 为空（上方已统一置空），
         // pdfViewerEnabled 属性存在且恒为 false（插件面与能力位在此同为
-        // 阴性，与 iOS 的 true 不同）。桌面内核是 5 个 PDF 插件 + true。
+        // 阴性，与 iOS 的 true + 5 个插件不同）。桌面内核是 5 个 PDF 插件 + true。
         if (D.emptyPlugins && !D.ios) {
             defineGet(N, 'pdfViewerEnabled', false);
         }

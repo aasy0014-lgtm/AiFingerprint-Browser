@@ -1051,11 +1051,21 @@ async def run_readiness(manager: LaunchManager, profile: dict) -> dict:
 
         # 插件数量（真 Chrome 有 5 个内置 PDF 插件；0 是精简/自动化信号）
         plugins = int(data.get("plugins") or 0)
-        if mobile and spec_extra.get("emptyPlugins"):
-            # 移动端指纹按规格清空 plugins（Android Chrome 与 iOS Safari 的
-            # 真机插件列表本就随机型/版本不同），空列表是该规格的正确取值。
+        if mobile and spec_extra.get("emptyPlugins") and not spec_extra.get("ios"):
+            # Android Chrome 构建开关 enable_pdf=!is_android：真机 plugins
+            # 为空且 pdfViewerEnabled 为 false，空列表是该规格的正确取值。
             checks.append(_result("plugins_sane", "pass",
                                   f"插件数 {plugins}（该机型规格为空列表）"))
+        elif mobile and spec_extra.get("ios"):
+            # iOS 不是空列表：WHATWG system-state §PDF viewing support 强制
+            # 每个 Window 暴露 5 个 PDF 插件（真机 iPad 实测同为 5）。这里只
+            # 提示「不该是 0」，具体名录与形状由 mobile_launch_verify 断言。
+            checks.append(_result(
+                "plugins_sane", "pass" if plugins == 5 else "warn",
+                f"插件数 {plugins}（iOS 应为 WHATWG 规定的 5 个 PDF 插件）",
+                None if plugins == 5 else
+                "iOS 的 plugins 为 0 是 WHATWG 违规：pdfViewerEnabled 为真时"
+                "必须暴露 5 个 PDF 插件，二者不可矛盾"))
         elif is_chromium and plugins == 0:
             checks.append(_result("plugins_sane", "warn",
                                   "navigator.plugins 为空（真 Chrome 应有 5 个 PDF 插件）",

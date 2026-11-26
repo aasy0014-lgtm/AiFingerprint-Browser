@@ -4125,6 +4125,10 @@ def generate_mobile_fingerprint(
         battery = None  # WKWebView 无 Battery API
         device_memory = None
         remove_props = list(_IOS_REMOVE_NAV_PROPS)
+        # iOS 的 empty_plugins 沿用 True 只为了让运行期走「不套置空门面」这一
+        # 分支：真正下发的是 WHATWG system-state §PDF viewing support 强制的
+        # 5 个 PDF 插件 + 2 个 MimeType（宿主 Blink 原生即此形状，见
+        # mobile_cdp_injector 的注入注释）。Android 分支才是真空列表。
         empty_plugins = True
         connection_type = None  # Safari / CriOS 均无 navigator.connection（含 type）
         downlink_max = None

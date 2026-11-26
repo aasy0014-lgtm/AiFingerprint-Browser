@@ -258,7 +258,10 @@ def verify_fp_consistency(fp: dict, target_os: str, devices: dict) -> None:
                "getInstalledRelatedApps", "vibrate"} <= set(extra["removeNavigatorProps"]))
         check(f"[{tag}] pdfViewerEnabled 不误删（Safari 16.4+ 真实能力位）",
               "pdfViewerEnabled" not in extra["removeNavigatorProps"])
-        check(f"[{tag}] plugins 置空标记", extra["emptyPlugins"] is True)
+        # iOS 的 emptyPlugins 仍是 True，但它只表示「不做置空门面」这一分支——
+        # 运行期对 iOS 走「保留 WHATWG 强制的 5 个 PDF 插件」路径（Android 才真置空）。
+        check(f"[{tag}] 不做置空门面标记（iOS 保留规范插件表）",
+              extra["emptyPlugins"] is True)
         check(f"[{tag}] 无 downlinkMax（Safari 无 NetworkInformation）",
               extra.get("downlinkMax") is None)
         check(f"[{tag}] WebGL 规格额外剔除计时扩展（Apple 物理封禁）",
