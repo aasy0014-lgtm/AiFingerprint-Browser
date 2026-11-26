@@ -1261,6 +1261,129 @@ def test_mobile_identity_preserved() -> None:
         tmp.cleanup()
 
 
+def test_matrix_regen_audit() -> None:
+    """矩阵重生成必须把「降档」与「失败」写进审计详情。
+
+    §118 修了矩阵页的提示，但审计日志仍只记「N 个环境」。降档是**设备身份
+    层面的变更**（机型/版本被放开），事后必须能从审计里查出是哪台、被放开了
+    什么；失败则说明那台档案在库里原样没动，混进成功数里同样是误导。
+    """
+    import asyncio
+    import tempfile
+    from unittest import mock
+
+    from app import config, db
+    from app import main as app_main
+
+    section("12. 矩阵重生成写审计：降档点名、失败带原因（§118 待办）")
+
+    saved = (db._conn, db.DB_PATH, config.DATA_DIR, config.PROFILE_ROOT)
+    tmp = tempfile.TemporaryDirectory()
+    try:
+        if db._conn is not None:
+            db._conn.close()
+        db._conn = None
+        db.DB_PATH = Path(tmp.name) / "data" / "fpworkbench.db"
+        config.DATA_DIR = Path(tmp.name) / "data"
+        config.PROFILE_ROOT = Path(tmp.name) / "profiles"
+        db.init_db()
+
+        def ident(pid):
+            fp = db.get_profile(pid)["fingerprint"]
+            ex = (fp.get("fingerprint") or {}).get("mobileExtra") or {}
+            return {"model": fp.get("device_model"), "version": ex.get("osVersion"),
+                    "type": ex.get("deviceType"), "desktop": ex.get("desktopMode")}
+
+        def mk(fp, name, os_="ios"):
+            return db.create_profile(name=name, group_name="g", notes="",
+                                     kernel="fp-chromium", target_os=os_, proxy=None,
+                                     fingerprint=fp, launch={})
+
+        a = mk(create_fingerprint("ios", "generate",
+                                  device_model='iPad Air 13" (M3)',
+                                  os_version="27.0.1", desktop_mode=True), "pair_a")
+        b = mk(create_fingerprint("ios", "generate",
+                                  device_model='iPad Air 13" (M3)',
+                                  os_version="27.0.1", desktop_mode=True), "pair_b")
+        before = {p["id"]: ident(p["id"]) for p in (a, b)}
+
+        results = app_main.matrix.regenerate_risky([a["id"], b["id"]])
+        ok_count = sum(1 for r in results if r["ok"])
+        # 直接调端点要构造 Request；审计内容只取决于 results，用同一段逻辑
+        # 走 db.audit_log 更能盯住格式，但端点里的详情拼装才是被测对象——
+        # 所以用 Starlette 的 Request + mock 掉鉴权。
+        from starlette.requests import Request
+
+        def fake_request():
+            scope = {"type": "http", "method": "POST", "path": "/api/v1/matrix/regenerate",
+                     "headers": []}
+            req = Request(scope)
+            req.state.member = {"id": "admin", "name": "管理员", "role": "admin"}
+            return req
+
+        # 端点会再跑一次重生成；这里改成把刚才的结果直接喂进去，避免随机性
+        with mock.patch.object(app_main.matrix, "regenerate_risky",
+                               return_value=results):
+            asyncio.run(app_main.matrix_regenerate(
+                fake_request(),
+                app_main.IdsRequest(profile_ids=[a["id"], b["id"]])))
+
+        logs = db.list_audit_logs(action="matrix.regenerate", limit=5)
+        check("重生成写了一条审计", len(logs) == 1, detail=str(logs))
+        log = logs[0] if logs else {}
+        check("审计目标带成功数", str(ok_count) in (log.get("target") or ""),
+              detail=str(log))
+        detail = log.get("detail") or ""
+        check("审计详情点名了降档的档案", "pair_b" in detail or "pair_a" in detail,
+              detail=detail)
+        check("审计详情说明降档是放开机型/版本",
+              "机型" in detail and "版本" in detail, detail=detail)
+        check("有降档时审计结果不是 ok", log.get("result") == "warn",
+              detail=str(log.get("result")))
+
+        # 全部成功且无降档 ⇒ ok，且详情里不该出现降档字样
+        solo = mk(create_fingerprint("ios", "generate", device_model="iPad mini 7",
+                                     os_version="27.0.1", desktop_mode=True), "solo")
+        clean = app_main.matrix.regenerate_risky([solo["id"]])
+        with mock.patch.object(app_main.matrix, "regenerate_risky", return_value=clean):
+            asyncio.run(app_main.matrix_regenerate(
+                fake_request(),
+                app_main.IdsRequest(profile_ids=[solo["id"]])))
+        logs = db.list_audit_logs(action="matrix.regenerate", limit=5)
+        clean_log = logs[0]
+        check("无降档时审计结果 ok", clean_log.get("result") == "ok",
+              detail=str(clean_log))
+        check("无降档时详情不提降档",
+              "降档" not in (clean_log.get("detail") or ""), detail=str(clean_log))
+
+        # 失败要进详情，并且降档 + 失败同时出现时都点名
+        with mock.patch.object(app_main.matrix, "regenerate_risky", return_value=[
+                {"profile_id": a["id"], "ok": True, "name": "pair_a",
+                 "identity": "identity_kept_model_released"},
+                {"profile_id": b["id"], "ok": False, "name": "pair_b",
+                 "error": "钉住机型在库中不可用"}]):
+            asyncio.run(app_main.matrix_regenerate(
+                fake_request(),
+                app_main.IdsRequest(profile_ids=[a["id"], b["id"]])))
+        logs = db.list_audit_logs(action="matrix.regenerate", limit=5)
+        mixed = logs[0].get("detail") or ""
+        check("失败档带错误原因进审计", "pair_b" in mixed and "钉住机型" in mixed,
+              detail=mixed)
+        check("降档与失败同时出现时两者都在详情里",
+              "pair_a" in mixed and "pair_b" in mixed, detail=mixed)
+
+        # 身份没被换：这一组只做一次，用来确认审计改造没动 product 行为
+        after_b = ident(b["id"])
+        check("审计改造没有改变重生成的身份约束",
+              after_b["type"] == before[b["id"]]["type"]
+              and after_b["desktop"] == before[b["id"]]["desktop"])
+    finally:
+        if db._conn is not None:
+            db._conn.close()
+        db._conn, db.DB_PATH, config.DATA_DIR, config.PROFILE_ROOT = saved
+        tmp.cleanup()
+
+
 def main() -> None:
     print("移动端真实机型指纹库 —— 数据层测试")
     devices = test_library()
@@ -1271,6 +1394,7 @@ def main() -> None:
     test_engines_compat()
     test_api_model()
     test_mobile_identity_preserved()
+    test_matrix_regen_audit()
 
     section(f"结果：{_PASS} 通过 / {_FAIL} 失败")
     if _FAIL:

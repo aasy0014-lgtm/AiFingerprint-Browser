@@ -1384,12 +1384,20 @@ async function loadLogs(append = false) {
   const action = $("#logFilter").value.trim();
   const qs = `/audit-logs?limit=50&offset=${logOffset}${action ? `&action=${encodeURIComponent(action)}` : ""}`;
   const logs = await api("GET", qs);
+  // 结果列此前只有「成功 / 非成功」两档，降档审计的 warn 会被画成红色错误，
+  // 与真正的失败（error/denied）混在一起看不出轻重。
+  const RESULT_PILL = { ok: ["ok", "成功"], warn: ["warn", "需注意"] };
+  const RESULT_UNKNOWN = ["err", null];
+  const resultCell = (r) => {
+    const [cls, label] = RESULT_PILL[r] || RESULT_UNKNOWN;
+    return `<span class="pill ${cls}">${esc(label || r)}</span>`;
+  };
   const rows = logs.map((l) => `<tr>
     <td class="mono">${esc(l.ts?.replace("T", " ").slice(0, 19))}</td>
     <td class="mono" style="color:var(--primary)">${esc(l.action)}</td>
     <td>${esc(l.target)}</td>
     <td class="muted">${esc(l.detail)}</td>
-    <td>${l.result === "ok" ? '<span class="pill ok">成功</span>' : `<span class="pill err">${esc(l.result)}</span>`}</td>
+    <td>${resultCell(l.result)}</td>
   </tr>`);
   const tbody = $("#logRows");
   if (append) tbody.insertAdjacentHTML("beforeend", rows.join(""));

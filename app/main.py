@@ -1034,7 +1034,23 @@ async def matrix_report(request: Request) -> dict:
 async def matrix_regenerate(request: Request, body: IdsRequest) -> dict:
     member = require_admin(request)
     results = matrix.regenerate_risky(body.profile_ids)
-    audit("matrix.regenerate", f"{sum(1 for r in results if r['ok'])} 个环境", "重生成风险指纹", member=member)
+    ok_count = sum(1 for r in results if r["ok"])
+    # 降档（放开钉住的机型/版本）与失败都要落审计：前者换了档案的设备身份、
+    # 后者说明它在库里原样没动。此前只记「N 个环境」，事后无从知道哪台被换过。
+    relaxed = [r for r in results if r["ok"] and r.get("identity")]
+    failed = [r for r in results if not r["ok"]]
+    detail = "重生成风险指纹"
+    if relaxed:
+        names = "、".join(str(r["name"] or r["profile_id"]) for r in relaxed[:5])
+        more = f" 等 {len(relaxed)} 台" if len(relaxed) > 5 else ""
+        detail += f"；降档（放开机型/版本）：{names}{more}"
+    if failed:
+        names = "、".join(
+            f"{r['name'] or r['profile_id']}（{r.get('error') or '未知原因'}）"
+            for r in failed[:5])
+        detail += f"；失败 {len(failed)} 台：{names}"
+    audit("matrix.regenerate", f"{ok_count} 个环境", detail,
+          "warn" if (relaxed or failed) else "ok", member=member)
     return ok(results)
 
 
