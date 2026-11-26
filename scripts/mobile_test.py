@@ -1146,6 +1146,39 @@ def test_mobile_identity_preserved() -> None:
                   a["type"] == b["type"] and a["desktop"] == b["desktop"]
                   and a["browser"] == b["browser"] and a["platform"] == b["platform"])
 
+        # 孤立档案：矩阵里没有别人跟它共享键，pinned 档就该命中——不许为了让
+        # 键「变」而换机型。候选指纹的键必然等于自己的旧键（机型+版本决定
+        # 屏幕/GPU/UA），旧键不先撤就是每次都判撞车。
+        solo_model, solo_ver = "iPad mini 7", "27.0.1"
+        solo = mk(create_fingerprint("ios", "generate", device_model=solo_model,
+                                     os_version=solo_ver, desktop_mode=True), "solo")
+        solo_before = ident(solo["id"])
+        solo_res = regenerate_risky([solo["id"]])
+        solo_after = ident(solo["id"])
+        check("孤立档案重生成保留钉住的机型与版本",
+              all(solo_after[k] == solo_before[k] for k in ("model", "type", "version")))
+        check("孤立档案重生成不报降档",
+              bool(solo_res) and solo_res[0]["ok"] and "identity" not in solo_res[0])
+
+        # 反向：两台同键必须真被拆开，且只有一台降档——撤旧键不能让去重失去
+        # 意义。判据是「第一台还看得见第二台」：同批撤离只撤掉本批自己的
+        # 占用，第一台跑完就把新键登记回去，第二台于是必须降档。
+        # 这两组都跑在 crowd 之前：crowd 会把 8 台 iPad 拆到各个屏幕上，
+        # 之后的档案哪怕键完全孤立也可能撞上「这个屏幕已经 ≥3 台」的拥挤阈值，
+        # 那样测到的就不是「撤旧键」而是 `crowd < 3` 的稀疏化，断言会飘。
+        pair = [mk(create_fingerprint("ios", "generate",
+                                      device_model='iPad Air 13" (M3)',
+                                      os_version="27.0.1", desktop_mode=True),
+                   f"pair{i}")["id"] for i in range(2)]
+        pair_res = regenerate_risky(pair)
+        pair_keys = {_feature_key(db.get_profile(i)["fingerprint"], "ios") for i in pair}
+        check("同键两台重生成后键不再相同", len(pair_keys) == 2)
+        check("同键两台仍是平板且只有一台报降档",
+              all(ident(i)["type"] == "tablet" for i in pair)
+              and sum(1 for r in pair_res if r.get("identity")) == 1)
+        check("同键两台的第一台留在 pinned 档",
+              not pair_res[0].get("identity") and pair_res[1].get("identity"))
+
         # 拥挤矩阵：8 台同样钉住的 iPad 必须真被拆开，且一台都不许变成 iPhone
         ids = [mk(create_fingerprint("ios", "generate",
                                      device_model='iPad Pro 11" (M4)',
@@ -1157,6 +1190,10 @@ def test_mobile_identity_preserved() -> None:
         check("拥挤矩阵去重后不再共用同一可见签名", len(keys) == len(ids))
         check("去重过程没有把任何 iPad 换成手机",
               all(a["type"] == "tablet" and a["desktop"] is True for a in after))
+        # 去重不能靠把整批都塞进同一个屏幕：`crowd < 3` 的稀疏化必须生效，
+        # 否则 8 台换完机型仍然聚在同一 (屏幕,GPU) 上，矩阵照样能聚类。
+        per_screen = __import__("collections").Counter((k[1], k[2]) for k in keys)
+        check("拥挤矩阵去重后同屏最多 3 台", max(per_screen.values()) <= 3)
 
         # 导入：导出包丢 seeds 时按原身份重建，不能退化成默认机型
         src = create_fingerprint("ios", "generate", device_model='iPad Pro 11" (M4)',

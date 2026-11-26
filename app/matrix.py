@@ -136,13 +136,32 @@ def regenerate_risky(profile_ids: list[str]) -> list[dict[str, Any]]:
     from .fingerprint_engine import create_fingerprint
 
     profiles = db.list_profiles()
-    all_keys = [_feature_key(p["fingerprint"], p["target_os"]) for p in profiles]
-    existing_keys = set(all_keys)
+    all_keys = [(p["id"], _feature_key(p["fingerprint"], p["target_os"]))
+                for p in profiles]
     from collections import Counter
 
-    # 拥挤度按**档案数**计，不是按唯一键计：同一 (屏幕,GPU) 上有 8 台档案时
-    # 唯一键只有 1 个，用 set 建计数器会把拥挤度算成 1，阈值等于永不触发。
-    crowd = Counter((k[1], k[2]) for k in all_keys)
+    # 占用按**人数**计，不能用一个 set：同一旧键有两台时 set 里只剩一条，
+    # 撤一台就把键整个抹掉，第二台于是把「自己人还站着」误判成空位，
+    # 两台都走 pinned 档、撞回同一个键，去重就白做了。
+    held = Counter(k for _, k in all_keys)
+    # 拥挤度同理按**档案数**计：同一 (屏幕,GPU) 上有 8 台档案时唯一键只有 1 个，
+    # 用 set 建计数器会把拥挤度算成 1，阈值等于永不触发。
+    crowd = Counter((k[1], k[2]) for _, k in all_keys)
+
+    # 本批档案马上就要离开各自的旧键，先按人数撤掉。不撤的话 pinned 档永远
+    # 「自己撞自己」——真机上机型+版本决定屏幕/GPU/UA，换种子不改这三项，
+    # 候选键必然等于旧键——每台档案都会被无谓降档换机型。分批撤（而不是
+    # 只看有没有人占）才能既不误伤自己、又保住「同键多台只许一台不动」。
+    batch = set(profile_ids)
+    departing = Counter()
+    for pid, k in all_keys:
+        if pid in batch:
+            departing[k] += 1
+    held.subtract(departing)
+    depart_screen = Counter()
+    for k, n in departing.items():
+        depart_screen[(k[1], k[2])] += n
+    crowd.subtract(depart_screen)
 
     out = []
     for pid in profile_ids:
@@ -182,6 +201,7 @@ def regenerate_risky(profile_ids: list[str]) -> list[dict[str, Any]]:
                   desktop_mode=desktop, device_type=stored_type)),
         ]
         old_key = _feature_key(p["fingerprint"], p["target_os"])
+        old_screen = (old_key[1], old_key[2])
         candidate, used_tier = None, None
         for _ in range(8):  # 有界重试：先保证不与现有矩阵精确撞车
             for name, pinned in tiers:
@@ -192,23 +212,24 @@ def regenerate_risky(profile_ids: list[str]) -> list[dict[str, Any]]:
                 if candidate is None:
                     candidate, used_tier = cand, name  # 兜底：至少用第一档结果
                 key = _feature_key(cand, p["target_os"])
-                if key not in existing_keys and crowd[(key[1], key[2])] < 3:
+                if held[key] == 0 and crowd[(key[1], key[2])] < 3:
                     candidate, used_tier = cand, name
                     break
             else:
                 continue
             break
         if candidate is None:
+            # 失败要说实话：旧指纹原样留在库里，计数也得原样还回去。
+            held[old_key] += 1
+            crowd[old_screen] += 1
             out.append({"profile_id": pid, "ok": False,
                         "error": "无法为该环境重生成指纹（钉住机型在库中不可用）"})
             continue
         db.update_profile(pid, {
             "fingerprint_json": json.dumps(candidate, ensure_ascii=False),
         })
-        existing_keys.discard(old_key)
-        crowd[(old_key[1], old_key[2])] -= 1
         new_key = _feature_key(candidate, p["target_os"])
-        existing_keys.add(new_key)
+        held[new_key] += 1
         crowd[(new_key[1], new_key[2])] += 1
         entry = {"profile_id": pid, "ok": True, "name": p["name"]}
         if used_tier != "pinned":

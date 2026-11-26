@@ -1763,7 +1763,20 @@ async function regenFingerprints(ids) {
   try {
     const r = await api("POST", "/matrix/regenerate", { profile_ids: ids });
     const okCount = r.filter((x) => x.ok).length;
-    toast(`已重生成 ${okCount}/${ids.length} 个环境指纹`);
+    // 去重时若钉住的机型/版本在原机型池里找不到不撞车的组合，服务端会放开
+    // 这两项（形态与桌面模式不动），并在 identity 字段回报。这是身份层面的
+    // 变更，不能混在「已重生成 N 个」里悄悄过去。
+    const relaxed = r.filter((x) => x.ok && x.identity);
+    const failed = r.filter((x) => !x.ok);
+    const parts = [`已重生成 ${okCount}/${ids.length} 个环境指纹`];
+    if (relaxed.length) {
+      const who = relaxed.slice(0, 3).map((x) => x.name || x.profile_id).join("、");
+      parts.push(`${relaxed.length} 个为避开撞车放开了机型/版本（${who}${relaxed.length > 3 ? " 等" : ""}），形态与桌面模式未动——请确认机型是否仍合适`);
+    }
+    if (failed.length) {
+      parts.push(`${failed.length} 个失败：${failed.map((x) => `${x.name || x.profile_id}（${x.error || "未知原因"}）`).join("；")}`);
+    }
+    toast(parts.join("；"), relaxed.length || failed.length ? "err" : undefined);
     await Promise.all([loadMatrix(), loadProfiles()]);
   } catch (e) { toast(e.message, "err"); }
 }
