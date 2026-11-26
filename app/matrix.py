@@ -136,10 +136,13 @@ def regenerate_risky(profile_ids: list[str]) -> list[dict[str, Any]]:
     from .fingerprint_engine import create_fingerprint
 
     profiles = db.list_profiles()
-    existing_keys = {_feature_key(p["fingerprint"], p["target_os"]) for p in profiles}
+    all_keys = [_feature_key(p["fingerprint"], p["target_os"]) for p in profiles]
+    existing_keys = set(all_keys)
     from collections import Counter
 
-    crowd = Counter((k[1], k[2]) for k in existing_keys)
+    # 拥挤度按**档案数**计，不是按唯一键计：同一 (屏幕,GPU) 上有 8 台档案时
+    # 唯一键只有 1 个，用 set 建计数器会把拥挤度算成 1，阈值等于永不触发。
+    crowd = Counter((k[1], k[2]) for k in all_keys)
 
     out = []
     for pid in profile_ids:
@@ -150,24 +153,66 @@ def regenerate_risky(profile_ids: list[str]) -> list[dict[str, Any]]:
         import json
 
         mode = (p["fingerprint"] or {}).get("mode", "generate")
+        stored_extra = (((p["fingerprint"] or {}).get("fingerprint") or {})
+                        .get("mobileExtra") or {})
         # 沿用环境的移动端浏览器口径（如 iOS Chrome），否则重生成会静默回退 Safari
-        stored_browser = (((p["fingerprint"] or {}).get("fingerprint") or {})
-                          .get("mobileExtra") or {}).get("browser")
+        stored_browser = stored_extra.get("browser")
+        # 设备形态（phone/tablet）是身份不是皮肤：它决定触控面数与 iOS 桌面
+        # 模式是否成立（F-235），任何降级都不许丢。
+        stored_type = stored_extra.get("deviceType")
+        if not stored_type and (p["fingerprint"] or {}).get("device_model"):
+            from .mobile_fingerprints import find_device
+            _dev = find_device(p["target_os"], p["fingerprint"]["device_model"], None)
+            stored_type = _dev.get("type") if _dev else None
+
+        # 钉住值按「先保身份、再保皮肤」分两档。iOS 平板的 UA/屏幕/GPU 全由
+        # 机型+版本派生，钉死这两项等于去重变成空操作——8 台同样钉住的 iPad
+        # 重生成后仍是同一个键。所以「只管重生成」这个动作必须在「机型是
+        # 皮肤」与「机型是身份」之间明说取舍，而不是悄悄把第 8 台换成 iPhone。
+        # 形态（phone/tablet）与桌面模式永远保留；机型/版本在第二档放开。
+        model = (p["fingerprint"] or {}).get("device_model")
+        version = stored_extra.get("osVersion")
+        desktop = stored_extra.get("desktopMode")
+        tiers = [
+            ("pinned", dict(browser=stored_browser, device_model=model,
+                            os_version=version, desktop_mode=desktop,
+                            device_type=stored_type)),
+            ("identity_kept_model_released",
+             dict(browser=stored_browser, device_model=None, os_version=None,
+                  desktop_mode=desktop, device_type=stored_type)),
+        ]
         old_key = _feature_key(p["fingerprint"], p["target_os"])
-        candidate = None
+        candidate, used_tier = None, None
         for _ in range(8):  # 有界重试：先保证不与现有矩阵精确撞车
-            cand = create_fingerprint(p["target_os"], mode, browser=stored_browser)
-            key = _feature_key(cand, p["target_os"])
-            if key not in existing_keys and crowd[(key[1], key[2])] < 3:
-                candidate = cand
-                existing_keys.add(key)
-                crowd[(key[1], key[2])] += 1
-                break
-            candidate = candidate or cand  # 兜底：至少用第一次的结果
+            for name, pinned in tiers:
+                try:
+                    cand = create_fingerprint(p["target_os"], mode, **pinned)
+                except ValueError:
+                    continue  # 钉住值在原机型池外（换形态/下架）→ 试下一档
+                if candidate is None:
+                    candidate, used_tier = cand, name  # 兜底：至少用第一档结果
+                key = _feature_key(cand, p["target_os"])
+                if key not in existing_keys and crowd[(key[1], key[2])] < 3:
+                    candidate, used_tier = cand, name
+                    break
+            else:
+                continue
+            break
+        if candidate is None:
+            out.append({"profile_id": pid, "ok": False,
+                        "error": "无法为该环境重生成指纹（钉住机型在库中不可用）"})
+            continue
         db.update_profile(pid, {
             "fingerprint_json": json.dumps(candidate, ensure_ascii=False),
         })
         existing_keys.discard(old_key)
         crowd[(old_key[1], old_key[2])] -= 1
-        out.append({"profile_id": pid, "ok": True, "name": p["name"]})
+        new_key = _feature_key(candidate, p["target_os"])
+        existing_keys.add(new_key)
+        crowd[(new_key[1], new_key[2])] += 1
+        entry = {"profile_id": pid, "ok": True, "name": p["name"]}
+        if used_tier != "pinned":
+            # 明确告知调用方：这次去重放开了钉住的机型/版本，形态与桌面模式没动。
+            entry["identity"] = used_tier
+        out.append(entry)
     return out

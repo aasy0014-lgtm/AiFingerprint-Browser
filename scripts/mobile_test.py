@@ -1089,6 +1089,123 @@ def test_api_model() -> None:
           not err(kernel="camoufox", target_os="windows"))
 
 
+def test_mobile_identity_preserved() -> None:
+    """F-235 补漏：重生成/导入只换皮肤，不换设备身份。
+
+    矩阵重生成此前只沿用浏览器口径，机型/系统版本/桌面模式三项全丢——
+    一台钉住「iPad Pro 11 + 27.2.1 + 桌面模式」的档案会被换成 iPhone。
+    桌面模式是 iPad 独有的真机形态，丢了就是整组 UA/platform/视口读数失真。
+    """
+    import tempfile
+    from pathlib import Path
+
+    from app import config, db
+    from app.matrix import _feature_key, regenerate_risky
+    from app.transfer import import_profile
+
+    section("11. 设备身份在重生成 / 导入 / 去重中保持不变（F-235 补漏）")
+
+    # db.py 在**导入时**就把 DB_PATH 绑成本地名，改 config.DATA_DIR 不管用，
+    # 所以必须同时替换 db 模块里的 DB_PATH 与 config 的目录常量。漏一处就会
+    # 往真实 data/fpworkbench.db 里灌测试档案。
+    saved = (db._conn, db.DB_PATH, config.DATA_DIR, config.PROFILE_ROOT)
+    tmp = tempfile.TemporaryDirectory()
+    try:
+        if db._conn is not None:
+            db._conn.close()
+        db._conn = None
+        db.DB_PATH = Path(tmp.name) / "data" / "fpworkbench.db"
+        config.DATA_DIR = Path(tmp.name) / "data"
+        config.PROFILE_ROOT = Path(tmp.name) / "profiles"
+        db.init_db()
+
+        def mk(fp, name, os_="ios"):
+            return db.create_profile(name=name, group_name="g", notes="",
+                                     kernel="fp-chromium", target_os=os_, proxy=None,
+                                     fingerprint=fp, launch={})
+
+        def ident(pid):
+            fp = db.get_profile(pid)["fingerprint"]
+            ex = (fp.get("fingerprint") or {}).get("mobileExtra") or {}
+            nav = (fp.get("fingerprint") or {}).get("navigator") or {}
+            return {"model": fp.get("device_model"), "type": ex.get("deviceType"),
+                    "version": ex.get("osVersion"), "desktop": ex.get("desktopMode"),
+                    "browser": ex.get("browser"), "platform": nav.get("platform")}
+
+        ipad = mk(create_fingerprint("ios", "generate", device_model='iPad Pro 11" (M4)',
+                                     os_version="27.2.1", desktop_mode=True), "iPad")
+        iphone = mk(create_fingerprint("ios", "generate", device_model="iPhone 16",
+                                       browser="chrome_ios"), "iPhone")
+        before = {p["id"]: ident(p["id"]) for p in (ipad, iphone)}
+
+        results = regenerate_risky([ipad["id"], iphone["id"]])
+        check("重生成全部成功", all(r["ok"] for r in results))
+        for pid, b in before.items():
+            a = ident(pid)
+            check(f"重生成保留设备形态与桌面模式（{b['model']}）",
+                  a["type"] == b["type"] and a["desktop"] == b["desktop"]
+                  and a["browser"] == b["browser"] and a["platform"] == b["platform"])
+
+        # 拥挤矩阵：8 台同样钉住的 iPad 必须真被拆开，且一台都不许变成 iPhone
+        ids = [mk(create_fingerprint("ios", "generate",
+                                     device_model='iPad Pro 11" (M4)',
+                                     os_version="27.2.1", desktop_mode=True),
+                  f"crowd{i}")["id"] for i in range(8)]
+        regenerate_risky(ids)
+        after = [ident(i) for i in ids]
+        keys = {_feature_key(db.get_profile(i)["fingerprint"], "ios") for i in ids}
+        check("拥挤矩阵去重后不再共用同一可见签名", len(keys) == len(ids))
+        check("去重过程没有把任何 iPad 换成手机",
+              all(a["type"] == "tablet" and a["desktop"] is True for a in after))
+
+        # 导入：导出包丢 seeds 时按原身份重建，不能退化成默认机型
+        src = create_fingerprint("ios", "generate", device_model='iPad Pro 11" (M4)',
+                                 os_version="27.2.1", desktop_mode=True)
+        broken = {k: v for k, v in src.items() if k != "seeds"}
+        got = import_profile({"profile": {"name": "imp", "kernel": "fp-chromium",
+                                          "target_os": "ios", "fingerprint": broken}})
+        gex = got["fingerprint"]["fingerprint"]["mobileExtra"]
+        check("导入重建保留机型/版本/桌面模式",
+              got["fingerprint"]["device_model"] == 'iPad Pro 11" (M4)'
+              and gex.get("osVersion") == "27.2.1" and gex.get("desktopMode") is True)
+
+        # 坏包：说了桌面模式却没带图形态。桌面模式只对平板成立，若随机抽到
+        # iPhone 会 ValueError 让整个导入炸掉——必须按「桌面模式 ⇒ 平板」兜底。
+        bad = {"mode": "generate",
+               "fingerprint": {"mobileExtra": {"desktopMode": True, "browser": "safari"}}}
+        try:
+            ok_bad = all(
+                import_profile({"profile": {"name": f"bad{i}", "kernel": "fp-chromium",
+                                            "target_os": "ios", "fingerprint": bad}
+                                })["fingerprint"]["fingerprint"]["mobileExtra"]
+                .get("deviceType") == "tablet"
+                for i in range(10))
+        except ValueError:
+            ok_bad = False
+        check("导入缺形态的桌面模式包不报错，并按平板重建", ok_bad)
+
+        # 探针脚本（worker_global_probe / mobile_bigtech_probe）用
+        # `lambda target_os, manufacturer:` 替换 _pick_device。不带 device_model
+        # 的普通生成必须仍然只传两个位置参数，否则那些脚本会 TypeError。
+        import app.mobile_fingerprints as mf_mod
+        _orig_pick = mf_mod._pick_device
+        _dev_fixed = _orig_pick("ios", None, "iPhone 16")
+        mf_mod._pick_device = lambda target_os, manufacturer: dict(_dev_fixed)
+        try:
+            mf_mod.create_mobile_fingerprint("android", "generate", browser="chrome")
+            probe_ok = True
+        except TypeError:
+            probe_ok = False
+        finally:
+            mf_mod._pick_device = _orig_pick
+        check("两参数 _pick_device 替换（探针脚本写法）仍然可用", probe_ok)
+    finally:
+        if db._conn is not None:
+            db._conn.close()
+        db._conn, db.DB_PATH, config.DATA_DIR, config.PROFILE_ROOT = saved
+        tmp.cleanup()
+
+
 def main() -> None:
     print("移动端真实机型指纹库 —— 数据层测试")
     devices = test_library()
@@ -1098,6 +1215,7 @@ def main() -> None:
     test_generate_randomness(devices)
     test_engines_compat()
     test_api_model()
+    test_mobile_identity_preserved()
 
     section(f"结果：{_PASS} 通过 / {_FAIL} 失败")
     if _FAIL:

@@ -44,7 +44,8 @@ def create_fingerprint(target_os: str, mode: str = "generate", manufacturer: Opt
                        browser: Optional[str] = None,
                        device_model: Optional[str] = None,
                        os_version: Optional[str] = None,
-                       desktop_mode: Optional[bool] = None) -> dict[str, Any]:
+                       desktop_mode: Optional[bool] = None,
+                       device_type: Optional[str] = None) -> dict[str, Any]:
     """创建一套环境指纹（生成模式或真实预设模式）。
 
     manufacturer 仅移动端使用（机型库品牌筛选，留空则按权重随机）。
@@ -52,13 +53,14 @@ def create_fingerprint(target_os: str, mode: str = "generate", manufacturer: Opt
     device_model 仅移动端使用（固定具体机型，支持市场名或型号代码）。
     os_version 仅移动端使用（钉住系统版本，须落在该机型版本池内）。
     desktop_mode 仅 iOS 平板使用（iPadOS 桌面模式身份，见 F-235）。
+    device_type 仅移动端重生成路径使用（锁住 phone/tablet 形态，见 F-235 补漏）。
     """
     # 移动端指纹使用专用引擎
     if target_os in ("android", "ios"):
         from .mobile_fingerprints import create_mobile_fingerprint
         return create_mobile_fingerprint(
             target_os, mode, manufacturer, browser=browser, device_model=device_model,
-            os_version=os_version, desktop_mode=desktop_mode)
+            os_version=os_version, desktop_mode=desktop_mode, device_type=device_type)
     
     data: dict[str, Any] = {
         "mode": mode,

@@ -104,11 +104,21 @@ def find_device(target_os: str, device_model: str,
 
 
 def _pick_device(target_os: str, manufacturer: Optional[str],
-                 device_model: Optional[str] = None) -> Dict[str, Any]:
-    """按平台/品牌/具体机型筛选；未指定具体机型时按权重抽取。"""
+                 device_model: Optional[str] = None,
+                 device_type: Optional[str] = None) -> Dict[str, Any]:
+    """按平台/品牌/具体机型筛选；未指定具体机型时按权重抽取。
+
+    device_type（"phone" / "tablet"）只约束随机抽取。机型的 deviceType 直接
+    决定触控面数、UA 的 Mobile 标记与 iOS 桌面模式是否可用（F-235），是设备
+    **形态**而不是可换的皮肤，所以矩阵重生成、导入这类路径要按它锁住。
+    """
     pool = [d for d in _DEVICES if d["platform"] == target_os]
     if not pool:
         raise ValueError(f"机型库中没有平台 {target_os} 的设备")
+    if device_type in ("phone", "tablet"):
+        typed = [d for d in pool if d.get("type") == device_type]
+        if typed:
+            pool = typed
     if manufacturer:
         matched = [d for d in pool if str(d["brand"]).lower() == manufacturer.lower()]
         if matched:
@@ -4021,6 +4031,7 @@ def generate_mobile_fingerprint(
     device_model: Optional[str] = None,
     os_version: Optional[str] = None,
     desktop_mode: Optional[bool] = None,
+    device_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     """生成一套移动端指纹（基于真实机型库）。
 
@@ -4041,6 +4052,10 @@ def generate_mobile_fingerprint(
                     platform=MacIntel，其余读数（触控面、屏幕、GPU）不变。
                     传 True 给手机机型直接报错（iPhone 没有桌面模式）。
                     详见 F-235。
+        device_type: 可选，仅用于**重生成**路径约束设备形态（"phone"/"tablet"）。
+                    桌面模式和部分读数由机型形态决定；矩阵重生成、导入这类
+                    「只换皮肤」的路径必须锁住形态，否则一台 iPad 桌面模式档案
+                    会被悄悄换成一堆 iPhone。平时生成留空即可。
     """
     if target_os not in ("android", "ios"):
         raise ValueError(f"不支持的移动端目标 OS: {target_os}")
@@ -4048,8 +4063,14 @@ def generate_mobile_fingerprint(
     browser_choice = _normalize_browser(target_os, browser)
 
     # 保留旧版测试/扩展对两参数 _pick_device 的替换能力。
-    device = (_pick_device(target_os, manufacturer, device_model)
-              if device_model else _pick_device(target_os, manufacturer))
+    # 只有真要约束形态时才传 device_type：带了它就不能再走两参调用，
+    # 否则脚本里的 `lambda target_os, manufacturer:` 会因多一个关键字炸掉。
+    if device_model:
+        device = _pick_device(target_os, manufacturer, device_model)
+    elif device_type:
+        device = _pick_device(target_os, manufacturer, device_type=device_type)
+    else:
+        device = _pick_device(target_os, manufacturer)
     screen_meta = device["screen"]
     css_w, css_h = int(screen_meta["css_w"]), int(screen_meta["css_h"])
     viewport_h = int(screen_meta["viewport_h"])
@@ -4347,6 +4368,7 @@ def create_mobile_fingerprint(
     device_model: Optional[str] = None,
     os_version: Optional[str] = None,
     desktop_mode: Optional[bool] = None,
+    device_type: Optional[str] = None,
 ) -> dict:
     """创建移动端环境指纹（与桌面端 create_fingerprint 接口一致）。
 
@@ -4357,6 +4379,7 @@ def create_mobile_fingerprint(
     - os_version: 可选，钉住系统版本（须在该机型版本池内）
     - desktop_mode: 仅 iOS 平板；None 按机型默认（平板 True、手机 False），
                     见 F-235
+    - device_type: 可选，重生成路径锁住 phone/tablet 形态（见 F-235 补漏）
     """
     if target_os not in ("android", "ios"):
         raise ValueError(f"不支持的移动端目标 OS: {target_os}")
@@ -4381,7 +4404,7 @@ def create_mobile_fingerprint(
 
     raw_fp = generate_mobile_fingerprint(
         target_os, manufacturer, mode, browser, device_model=device_model,
-        os_version=os_version, desktop_mode=desktop_mode)
+        os_version=os_version, desktop_mode=desktop_mode, device_type=device_type)
     data["fingerprint"] = raw_fp
 
     # 厂商 / 机型以实际机型库配对结果为准（未指定 manufacturer 时为按权重抽取结果）

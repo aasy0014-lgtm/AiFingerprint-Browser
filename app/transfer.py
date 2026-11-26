@@ -73,11 +73,24 @@ def import_profile(data: dict, name_override: str | None = None,
     # 指纹缺失或格式不符时重新生成，避免导入旧版/外部数据崩溃
     fingerprint = profile.get("fingerprint")
     if not isinstance(fingerprint, dict) or not fingerprint.get("seeds"):
-        # 重建时沿用导出数据的移动端口径（iOS Chrome 不应静默回退 Safari）
-        stored_browser = (((fingerprint if isinstance(fingerprint, dict) else {}).get("fingerprint") or {})
-                          .get("mobileExtra") or {}).get("browser")
-        fingerprint = create_fingerprint(profile.get("target_os", "windows"),
-                                         browser=stored_browser)
+        # 重建时沿用导出数据的移动端身份：口径（iOS Chrome 不回退 Safari）、
+        # 机型、系统版本、桌面模式（F-235）。只换噪声种子，不能把 iPad 桌面
+        # 模式导入成一台 iPhone。导出数据缺字段时传 None，即按库默认重建。
+        base = fingerprint if isinstance(fingerprint, dict) else {}
+        extra = (base.get("fingerprint") or {}).get("mobileExtra") or {}
+        # 桌面模式只对平板成立。导出包说 desktopMode=true 却没带图形态时，
+        # 随机抽到 iPhone 会 ValueError 让整个导入炸掉；桌面模式的导出必须
+        # 是平板，按导出的 deviceType 走，缺省就是 tablet。
+        desktop = extra.get("desktopMode")
+        want_type = extra.get("deviceType") or ("tablet" if desktop else None)
+        fingerprint = create_fingerprint(
+            profile.get("target_os", "windows"),
+            browser=extra.get("browser"),
+            device_model=base.get("device_model"),
+            os_version=extra.get("osVersion"),
+            desktop_mode=desktop,
+            device_type=want_type,
+        )
     imported = db.create_profile(
         name=(name_override or profile.get("name") or "导入的环境"),
         group_name=profile.get("group_name") or "导入",
