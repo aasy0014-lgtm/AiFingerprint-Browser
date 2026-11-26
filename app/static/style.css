@@ -854,7 +854,13 @@ main {
 #tab-logs .table-shell > table.list { min-width: 720px; }
 #membersSection .table-shell > table.list { min-width: 620px; }
 
-/* 环境表的操作列固定在右侧，窗口较窄时仍能直接启动/体检/编辑 */
+/* 环境表的操作列固定在右侧，窗口较窄时仍能直接启动/体检/编辑。
+   注意 `table.list` 的 `overflow: hidden`（见上，用来裁圆角）会把该
+   table 变成 sticky 的滚动容器祖先，操作列因此永远「粘」在表格自身的
+   位置上、被 .table-shell 的横向滚动一起带走——实测 1440 宽下操作列右缘
+   1578 > 视口 1440，六个按钮全在可视区外。`overflow: clip` 同样裁圆角
+   但不建立滚动容器，sticky 交还给 .table-shell。 */
+#tab-env .table-shell > table.list { overflow: clip; }
 #tab-env .table-shell { position: relative; }
 #tab-env .table-shell > table.list th:last-child,
 #tab-env .table-shell > table.list td:last-child {

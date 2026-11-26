@@ -1256,6 +1256,8 @@ async function loadTasks() {
   await loadRuns();
 }
 
+$("#btnRefreshTasks").addEventListener("click", () => loadTasks().then(() => toast("已刷新")).catch((e) => toast(e.message, "err")));
+
 $("#btnWarmupTpl").addEventListener("click", async () => {
   if (!confirm("创建「环境预热」任务模板？（访问中性高流量站点积累浏览历史与信誉）")) return;
   try {
