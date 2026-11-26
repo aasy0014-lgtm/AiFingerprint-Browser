@@ -972,6 +972,16 @@ def _parse_ios_version(value: Any) -> Optional[tuple]:
 
 _UA_OS_VERSION = re.compile(
     r"CPU (?:iPhone )?OS (\d+(?:_\d+)*) like Mac OS X|CPU OS (\d+(?:_\d+)*) ")
+# F-235：iPadOS 桌面模式的 UA 是 Macintosh 串，**没有** `CPU OS` 段，系统
+# 版本只体现在 `Version/<主次>`（生成侧由 osVersion 前两段派生）。若不认这
+# 条形态，`_ua_ios_version` 返回 None，derive_spec 的 F-140 回推就整段失效，
+# 门控退回档案自报的 osVersion——正是 F-140 要挡的脱钩。
+# 注意：这条 UA 与真 macOS Safari **逐字相同**（桌面模式就是有意冒充 Mac），
+# 单看 UA 无从区分。所以本函数只负责「读出 UA 声明的版本」，是不是 iOS 由
+# 调用方按 target_os 判——这正是 F-235 要造的那个形态。
+_UA_DESKTOP_OS_VERSION = re.compile(
+    r"\(Macintosh; Intel Mac OS X [\d_]+\)"
+    r".*?Version/(\d+(?:\.\d+)*) Safari/605\.1\.15")
 
 
 def _ua_ios_version(ua: Any) -> Optional[tuple]:
@@ -980,12 +990,19 @@ def _ua_ios_version(ua: Any) -> Optional[tuple]:
     门控读 `mobileExtra.osVersion`，UA 读 `navigator.userAgent`——两处独立
     取数，存量档案迁移或 DB 手工编辑后可以脱钩（F-140）：UA 声明 18_6 却
     在 26+ 面暴露 WebCodecs 音频侧，一行判假。这里以 UA 为准回推。
+
+    F-235：桌面模式（Macintosh 串）没有 `CPU OS` 段，改从 `Version/x.y` 取，
+    两条取数通路在同一个函数里收敛——调用方不必知道是哪一种身份。
     """
-    m = _UA_OS_VERSION.search(str(ua or ""))
-    if not m:
-        return None
-    raw = m.group(1) or m.group(2) or ""
-    return _parse_ios_version(raw.replace("_", "."))
+    text = str(ua or "")
+    m = _UA_OS_VERSION.search(text)
+    if m:
+        raw = m.group(1) or m.group(2) or ""
+        return _parse_ios_version(raw.replace("_", "."))
+    d = _UA_DESKTOP_OS_VERSION.search(text)
+    if d:
+        return _parse_ios_version(d.group(1))
+    return None
 
 
 def _ios_version_gated(remove_globals: List[str], remove_props: List[str],
