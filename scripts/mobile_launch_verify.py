@@ -37,6 +37,11 @@
 
 用法：
     .venv/bin/python scripts/mobile_launch_verify.py [android|ios] [generate|preset] [safari|chrome_ios]
+
+环境变量（钉住随机抽签抽不到的分支）：
+    VERIFY_DEVICE=机型名       钉住机型（如 'iPad mini 7'）
+    VERIFY_OS_VERSION=版本     钉住系统版本（须在该机型版本池内，如 17.5.1）
+    VERIFY_DESKTOP_MODE=0|1   钉住 iPadOS 桌面模式形态（缺省由生成器决定）
 """
 import asyncio
 import json
@@ -7537,12 +7542,18 @@ async def main() -> int:
     db.init_db()
 
     # VERIFY_DEVICE 可固定机型：随机抽机会漏掉 iPad 这类分支路径。
+    # VERIFY_OS_VERSION 可再钉住系统版本：版本池同样是按权重抽的，
+    # 不钉住时「按版本分叉」的断言（如 F-122 的 iOS <18.4 半支）跑不跑
+    # 得到全看抽签——抽到 18.6 时那一支永远没有实例，绿了也说明不了问题。
+    # 版本须落在该机型版本池内（由生成器校验，越界直接抛）。
     # VERIFY_DESKTOP_MODE 可显式钉住 F-235 形态（1=桌面模式身份 / 0=移动身份）；
     # 缺省交给生成器按机型取默认，验证脚本不替它做决定。
     _dm_env = (os.environ.get("VERIFY_DESKTOP_MODE") or "").strip()
     _dm = None if _dm_env == "" else _dm_env not in ("0", "false", "False")
+    _os_env = (os.environ.get("VERIFY_OS_VERSION") or "").strip() or None
     fp = create_fingerprint(target_os, mode, browser=browser,
                             device_model=os.environ.get("VERIFY_DEVICE") or None,
+                            os_version=_os_env,
                             desktop_mode=_dm)
     fpd = fp["fingerprint"]
     nav = fpd["navigator"]
