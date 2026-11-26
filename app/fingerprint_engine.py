@@ -426,6 +426,10 @@ def summarize(fingerprint_data: dict[str, Any]) -> dict[str, Any]:
             "device_model": fingerprint_data.get("device_model"),
             # 浏览器口径（safari / chrome_ios），供面板回显；browser 字段为带版本号的展示串
             "browser_kind": extra.get("browser"),
+            # 设备形态与桌面模式（F-235）：面板靠这两项决定要不要显示/勾选
+            # 「桌面模式」开关，以及编辑时能否沿用原选择。
+            "device_type": extra.get("deviceType"),
+            "desktop_mode": bool(extra.get("desktopMode")),
             "os_version": extra.get("osVersion"),
             "browser": f"{extra.get('browser')} {extra.get('browserVersion')}".strip() if extra.get("browser") else None,
             "fonts_count": len(fp.get("fonts", []) or []),

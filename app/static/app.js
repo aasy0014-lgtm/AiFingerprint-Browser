@@ -443,7 +443,56 @@ function fillMobileVersions(restoreVersion) {
   if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
 }
 
-async function syncMobileOptionState(restoreBrand, restoreBrowser, restoreModel, restoreVersion) {
+/* 机型库中按（当前平台, 机型名）找机型；品牌优先精确匹配，找不到再退化。
+   机型库未加载或未选具体机型时返回 null（= 形态未知，按随机处理）。 */
+function mobileDeviceFor(model) {
+  if (!mobileLibrary || !model) return null;
+  const os = $("#targetOsSelect").value;
+  const brand = $("#mobileBrandSelect").value;
+  const devs = (mobileLibrary.devices || [])
+    .filter((d) => d.platform === os && d.market_name === model);
+  return devs.find((d) => !brand || d.brand === brand) || devs[0] || null;
+}
+
+/* 桌面模式开关（F-235）只在「iOS 平板 + Safari」这一组合下成立：
+   iPadOS 桌面模式就是 Safari「请求桌面网站」的行为，Chrome iOS 没有对应形态，
+   手机也没有。机型未定时形态未知，先不显示。 */
+// 用户在本次弹窗里对「桌面模式」的显式选择；null = 没动过，按机型默认（开）。
+// 打开弹窗时由回显值重置，换机型/换口径时不清空——勾选是用户的意图，不该被
+// 一次无关的下拉变更悄悄翻回去。
+let desktopUserChoice = null;
+
+function syncMobileDesktopState() {
+  const os = $("#targetOsSelect").value;
+  const browser = $("#mobileBrowserSelect").value || "safari";
+  const dev = mobileDeviceFor($("#mobileModelSelect").value);
+  const applicable = os === "ios" && browser === "safari"
+    && !!dev && dev.type === "tablet";
+  $("#mobileDesktopWrap").style.display = applicable ? "" : "none";
+  // 缺省与引擎一致：iPad + Safari 的默认形态**就是**桌面模式（真机默认如此）
+  $("#mobileDesktopCheck").checked = applicable
+    && (desktopUserChoice === null ? true : !!desktopUserChoice);
+}
+
+/* 表单实际下发的桌面模式值：
+   - 非 iOS，或机型随机（形态未知）→ null，让服务端与引擎按机型取默认；
+   - 已选手机 / 已选 Chrome 口径 → false。桌面模式只对「iPad + Safari」成立，
+     而从 iPad 桌面档案改成 iPhone / chrome_ios 时，开关会藏起来、用户无从关闭；
+     此时若留 null，服务端会拿着已存的 true 按生效值校验，报「桌面模式只适用于
+     iPad」/「只用于 Safari 口径」，而 UI 上根本没有能改的地方；
+   - 已选 iPad + Safari → 开关当前状态。 */
+function mobileDesktopValue() {
+  const os = $("#targetOsSelect").value;
+  if (os !== "ios") return null;
+  const dev = mobileDeviceFor($("#mobileModelSelect").value);
+  if (!dev) return null;
+  const browser = $("#mobileBrowserSelect").value || "safari";
+  if (dev.type !== "tablet" || browser !== "safari") return false;
+  return $("#mobileDesktopCheck").checked;
+}
+
+async function syncMobileOptionState(restoreBrand, restoreBrowser, restoreModel,
+                                     restoreVersion) {
   const f = $("#profileForm");
   const mobile = isMobileTargetOs();
   const ios = $("#targetOsSelect").value === "ios";
@@ -459,6 +508,7 @@ async function syncMobileOptionState(restoreBrand, restoreBrowser, restoreModel,
     $("#mobileBrowserSelect").value = "safari";
     $("#mobileVersionSelect").value = "";
     $("#mobileVersionSelect").disabled = true;
+    syncMobileDesktopState();
     return;
   }
   if (f.kernel.value !== "fp-chromium") f.kernel.value = "fp-chromium";
@@ -470,6 +520,7 @@ async function syncMobileOptionState(restoreBrand, restoreBrowser, restoreModel,
   try {
     await ensureMobileLibrary();
   } catch (e) {
+    syncMobileDesktopState();  // 机型库加载失败：形态未知，开关也不该停在上一份档案的状态
     return; // 机型库加载失败：保持"随机"选项可用
   }
   fillMobileBrands();
@@ -479,6 +530,7 @@ async function syncMobileOptionState(restoreBrand, restoreBrowser, restoreModel,
   }
   fillMobileModels(restoreModel);
   fillMobileVersions(restoreVersion);
+  syncMobileDesktopState();
 }
 
 function openProfileModal(profile, batchMode = false) {
@@ -518,11 +570,17 @@ function openProfileModal(profile, batchMode = false) {
   }
   $("#proxyResult").textContent = "";
   // 编辑移动端环境时恢复其机型品牌（品牌变化会触发重新生成指纹）
+  const _sum = profile && !batchMode ? (profile.fingerprint_summary || {}) : null;
+  // 打开弹窗就等于「用户还没选过桌面模式」：只有平板上回显的布尔才代表
+  // 一次真实选择。手机档案回显的 false 只是「手机没有这个形态」，
+  // 若记成用户意图，之后改选 iPad 会继承成关闭——而 iPad 的缺省是开。
+  desktopUserChoice = _sum && _sum.device_type === "tablet"
+    && typeof _sum.desktop_mode === "boolean" ? _sum.desktop_mode : null;
   syncMobileOptionState(
-    profile && !batchMode ? (profile.fingerprint_summary?.manufacturer || "") : "",
-    profile && !batchMode ? (profile.fingerprint_summary?.browser_kind || "safari") : "safari",
-    profile && !batchMode ? (profile.fingerprint_summary?.device_model || "") : "",
-    profile && !batchMode ? (profile.fingerprint_summary?.os_version || "") : "",
+    _sum ? (_sum.manufacturer || "") : "",
+    _sum ? (_sum.browser_kind || "safari") : "safari",
+    _sum ? (_sum.device_model || "") : "",
+    _sum ? (_sum.os_version || "") : "",
   );
   $("#profileModal").classList.remove("hidden");
 }
@@ -570,6 +628,9 @@ function collectProfileForm() {
       browser: $("#targetOsSelect").value === "ios" ? (fd.get("browser") || null) : null,
       // 系统版本钉住（仅 android/ios；空值 = 按机型版本池的 preset/generate 取）
       os_version: isMobileTargetOs() ? (fd.get("os_version") || null) : null,
+      // iPadOS 桌面模式（F-235）：取值规则见 mobileDesktopValue()——
+      // 非 iOS / 形态随机留 null，手机与 chrome_ios 显式给 false。
+      desktop_mode: mobileDesktopValue(),
       proxy, launch,
     },
     regen: fd.get("regen_fingerprint") === "on",
@@ -581,9 +642,22 @@ $("#btnBatchNew").addEventListener("click", () => openProfileModal(null, true));
 
 // 移动端目标 OS 的内核/指纹模式联动（选中即自动切换，改回也恢复自由选择）
 $("#targetOsSelect").addEventListener("change", syncMobileOptionState);
-$("#mobileBrandSelect").addEventListener("change", () => fillMobileModels());
+$("#mobileBrandSelect").addEventListener("change", () => {
+  fillMobileModels();
+  syncMobileDesktopState();
+});
 // 机型决定版本池：换机型后旧版本可能已不适用，回到"机型默认"
-$("#mobileModelSelect").addEventListener("change", () => fillMobileVersions(""));
+// 机型同时决定设备形态（手机/平板），桌面模式开关随之显隐
+$("#mobileModelSelect").addEventListener("change", () => {
+  fillMobileVersions("");
+  syncMobileDesktopState();
+});
+// 浏览器口径决定 iPad 有没有桌面形态（CriOS 没有）
+$("#mobileBrowserSelect").addEventListener("change", syncMobileDesktopState);
+// 记下用户的显式选择：之后换机型/换口径回来时，别把用户关掉的又自动打开
+$("#mobileDesktopCheck").addEventListener("change", () => {
+  desktopUserChoice = $("#mobileDesktopCheck").checked;
+});
 $("#kernelSelect").addEventListener("change", () => {
   if (isMobileTargetOs() && $("#profileForm").kernel.value !== "fp-chromium") {
     $("#kernelSelect").value = "fp-chromium";

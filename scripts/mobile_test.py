@@ -1184,6 +1184,24 @@ def test_mobile_identity_preserved() -> None:
             ok_bad = False
         check("导入缺形态的桌面模式包不报错，并按平板重建", ok_bad)
 
+        # 面板回显：编辑弹窗靠摘要里的形态与桌面模式让「桌面模式」开关显隐、
+        # 还原已存选择。摘要不回显这两项时，UI 就只能新建时选、之后改不动。
+        from app.fingerprint_engine import summarize
+        s_ipad = summarize(create_fingerprint("ios", "generate",
+                                              device_model='iPad Pro 11" (M4)',
+                                              os_version="27.2.1", desktop_mode=True))
+        s_off = summarize(create_fingerprint("ios", "generate",
+                                             device_model='iPad Pro 11" (M4)',
+                                             os_version="27.2.1", desktop_mode=False))
+        s_phone = summarize(create_fingerprint("ios", "generate",
+                                               device_model="iPhone 16"))
+        check("摘要回显设备形态与桌面模式（iPad）",
+              s_ipad.get("device_type") == "tablet" and s_ipad.get("desktop_mode") is True)
+        # 关掉桌面模式的 iPad 必须回显 False 而不是缺失——否则面板无法把它还原成关闭
+        check("摘要回显关闭的桌面模式（iPad）",
+              s_off.get("device_type") == "tablet" and s_off.get("desktop_mode") is False)
+        check("摘要回显手机形态", s_phone.get("device_type") == "phone")
+
         # 探针脚本（worker_global_probe / mobile_bigtech_probe）用
         # `lambda target_os, manufacturer:` 替换 _pick_device。不带 device_model
         # 的普通生成必须仍然只传两个位置参数，否则那些脚本会 TypeError。

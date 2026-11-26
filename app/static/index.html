@@ -511,6 +511,11 @@
           </select>
           <small class="muted">钉住后 UA 与版本门控基线随之固定；需先选定具体机型</small>
         </label>
+        <label id="mobileDesktopWrap" style="display:none">
+          <input type="checkbox" name="desktop_mode" id="mobileDesktopCheck">
+          桌面模式（iPadOS「请求桌面网站」，F-235）
+          <small class="muted">UA 变 Macintosh、platform 变 MacIntel，触控面仍是 5；只对 iPad + Safari 成立，仅与真 Mac 的区分点是 maxTouchPoints。需先选定 iPad 机型</small>
+        </label>
         <label>指纹模式
           <select name="fingerprint_mode" id="fpModeSelect">
             <option value="generate">合成生成（真实机型库随机组合）</option>
