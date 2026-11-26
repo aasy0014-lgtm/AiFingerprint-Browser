@@ -1468,6 +1468,196 @@ Promise.resolve(probe({ part: 'engine' }))
           set((present.get("sensors") or {})) == set(sen), detail=str(present)[:200])
 
 
+def test_probe_part_isolation() -> None:
+    """探针的采集编排必须按段隔离错误（§113 的修法）。
+
+    `collect()` 早先是裸顺序调用，任一段抛出就整份读数失败。真机 iOS 的
+    HTTP 页面上 JSC 连 `typeof DeviceOrientationEvent` 都抛 ReferenceError，
+    现场表现是「采集失败：Can't find variable: DeviceOrientationEvent」，
+    一个字节都拿不到；对拍时又会让那几百条路径全成假差异。
+
+    这里用一个最小 DOM 桩在 Node 里跑两轮：
+      - `poison`：把两个传感器构造器定义成「取值即抛」的 getter，模拟 JSC；
+      - `delete`：只是不存在（V8 口径）。
+    要求：engine/sensor 两段各自失败只落在 `part_errors`，其余段照常返回；
+    `part_errors` 永远存在（空对象），消费方不必判 undefined。
+    """
+    import shutil
+    import subprocess
+    import tempfile
+
+    section("14. 探针的按段错误隔离（一段炸不许整份读数全丢）")
+
+    node = shutil.which("node")
+    if not node:  # 没装 Node 就跳过，不判假
+        print("  ⏭️  未安装 node，跳过")
+        return
+
+    # r''' 保持 `\n` 字面量；""" 会提前结束 Python 字符串（里面要匹配
+    # `PROBE_FN_JS = r"""`）。
+    harness = r'''
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const m = src.match(/PROBE_FN_JS = r"""(.*?)"""/s);
+if (!m) { console.log(JSON.stringify({error: 'no PROBE_FN_JS'})); process.exit(0); }
+const probe = new Function(m[1] + '\nreturn fpwbProbe;')();
+const def = (k, v) => Object.defineProperty(globalThis, k,
+  { configurable: true, writable: true, value: v });
+const style = new Proxy({ removeProperty: () => {} },
+  { get: (t, k) => (k in t ? t[k] : undefined), set: () => true });
+def('window', globalThis);
+def('document', {
+  body: { style }, documentElement: {},
+  createElement: () => ({ webkitEnterFullscreen: undefined }),
+  createEvent: (k) => ({ type: k }),
+});
+def('CSS', { supports: () => false });
+def('Element', function () {}); Element.prototype = {};
+def('Document', function () {}); Document.prototype = {};
+def('location', { href: 'http://10.0.0.2:8443/' });
+def('isSecureContext', false);
+def('devicePixelRatio', 2);
+def('navigator', { userAgent: 'ua', platform: 'p', vendor: 'v', languages: ['zh-CN'],
+                   hardwareConcurrency: 4, maxTouchPoints: 5 });
+def('matchMedia', () => ({ matches: false }));
+def('screen', { width: 834, height: 1210, availWidth: 834, availHeight: 1210,
+                availLeft: 0, availTop: 0, colorDepth: 32, pixelDepth: 32,
+                isExtended: false,
+                orientation: { type: 'portrait-primary', angle: 90 } });
+def('innerWidth', 834); def('innerHeight', 1078);
+def('outerWidth', 834); def('outerHeight', 1210);
+def('screenX', 0); def('screenY', 0); def('screenLeft', 0); def('screenTop', 0);
+def('visualViewport', { width: 834, height: 1078, scale: 1, offsetTop: 0, offsetLeft: 0 });
+def('performance', { memory: undefined });
+def('addEventListener', () => {});
+def('removeEventListener', () => {});
+def('Notification', { permission: 'default', maxActions: 0 });
+def('Worker', undefined);
+if (process.argv[3] === 'poison') {
+  // 模拟 JSC 非安全上下文：裸标识符连 typeof 都抛
+  for (const n of ['DeviceOrientationEvent', 'DeviceMotionEvent']) {
+    Object.defineProperty(globalThis, n, { configurable: true,
+      get() { throw new ReferenceError("Can't find variable: " + n); } });
+  }
+} else {
+  def('DeviceOrientationEvent', undefined);
+  def('DeviceMotionEvent', undefined);
+}
+Promise.resolve(probe({ sensorMs: 10 }))
+  .then((r) => console.log(JSON.stringify({
+    parts: Object.keys(r.parts || {}),
+    part_errors: r.part_errors,
+    engine_present: 'engine' in (r.parts || {}),
+    sensor_present: 'sensor' in (r.parts || {}),
+  })))
+  .catch((e) => console.log(JSON.stringify({fatal: e.name + ': ' + e.message})));
+'''
+
+    probe_path = Path(__file__).parent / "mobile_probe_js.py"
+    with tempfile.TemporaryDirectory() as td:
+        script = Path(td) / "parts_check.cjs"
+        script.write_text(harness, encoding="utf-8")
+
+        def run(mode: str) -> dict:
+            out = subprocess.run([node, str(script), str(probe_path), mode],
+                                 capture_output=True, text=True, timeout=60)
+            return json.loads(out.stdout.strip() or "{}")
+
+        poisoned = run("poison")
+        absent = run("delete")
+
+    check("构造器取值即抛时 collect() 不整份失败", "fatal" not in poisoned,
+          detail=str(poisoned)[:240])
+    check("失败段只落在 part_errors，其余段照常返回",
+          set(poisoned.get("parts") or []) >= {"platform", "crios"},
+          detail=str(poisoned)[:240])
+    perrs = poisoned.get("part_errors") or {}
+    check("engine 段的错误记进 part_errors",
+          "DeviceMotionEvent" in str(perrs.get("engine") or ""), detail=str(perrs))
+    check("sensor 段的错误记进 part_errors",
+          "DeviceMotionEvent" in str(perrs.get("sensor") or ""), detail=str(perrs))
+    check("失败的段不出现在 parts 里（不报半截读数）",
+          "engine" not in (poisoned.get("parts") or [])
+          and "sensor" not in (poisoned.get("parts") or []),
+          detail=str(poisoned)[:240])
+    # 普通缺席（V8 口径）不该被记成错误：哨兵读数仍要采到，供对拍区分
+    # 「构造器缺席」与「采集崩了」。
+    absent_errors = absent.get("part_errors") or {}
+    check("构造器只是缺席（不抛）时不算采集错误",
+          "engine" not in absent_errors and "sensor" not in absent_errors,
+          detail=str(absent_errors))
+    check("缺席时引擎/传感器段仍返回完整结构",
+          absent.get("engine_present") is True and absent.get("sensor_present") is True,
+          detail=str(absent)[:240])
+    check("part_errors 永远存在（空对象，消费方不必判 undefined）",
+          isinstance(absent.get("part_errors"), dict), detail=str(absent)[:240])
+
+
+def test_probe_compare_part_errors() -> None:
+    """对拍脚本必须把「整段没采到」挡在差异表之外，并单独喊出来。
+
+    `scripts/mobile_probe_compare.py` 的差异表按路径平铺。某侧某段整段失败时
+    （真机 HTTP 页面上没有传感器构造器就是这种情况），那段在上百条路径上都会
+    变成「另一侧独有」——看起来像几十个真实缺口，实际一条都不是。§113 的
+    修法把失败记进 `part_errors`，这里验证对拍端确实按它剔除并告警。
+    """
+    import importlib.util
+
+    section("15. 对拍脚本：整段失败不许变成几百条假差异")
+
+    path = Path(__file__).parent / "mobile_probe_compare.py"
+    spec = importlib.util.spec_from_file_location("_probe_compare", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    sim = {"parts": {
+        "main": {"userAgent": "UA", "screen": {"w": 834}},
+        # 挑不在归一化表里的引擎面读数：fullscreen/video 一族本来就被
+        # 归一化掉了，用它们测「剔除」会分不清是哪条规则起了作用。
+        "engine": {"css": {"touchCallout": True, "overflowScrolling": True},
+                   "sensors": {"doeCtor": "ok"}},
+        "sensor": {"counts": {"motion": 0}},
+    }}
+    # 真机 engine 段整段炸了：parts 里没有它，part_errors 记了原因
+    real = {"parts": {"main": {"userAgent": "UA", "screen": {"w": 834}},
+                      "sensor": {"counts": {"motion": 0}}},
+            "part_errors": {"engine": "ReferenceError: Can't find variable: DeviceMotionEvent"}}
+
+    rows = mod.compare(sim, real)
+    rejected = [r for r in rows if r["path"].startswith("parts.engine")]
+    check("整段失败的那段不进差异表",
+          not rejected, detail=str([r["path"] for r in rejected]))
+    # 剔除只针对失败段：同一次对比里，健康段的真实差异必须仍在表里。
+    # 挑两项不在归一化/已知表里的读数（`webdriver`、`css.touchCallout`），
+    # 否则测的就不是「剔除范围」，而是「归一化是否生效」。
+    sim2 = {"parts": dict(sim["parts"], main={"userAgent": "UA", "screen": {"w": 834},
+                                              "webdriver": False}),
+            "engine_extra": None}
+    real2 = {"parts": dict(real["parts"], main={"userAgent": "UA", "screen": {"w": 834},
+                                                "webdriver": True}),
+             "part_errors": real["part_errors"]}
+    rows2 = mod.compare(sim2, real2)
+    check("健康段的真实差异仍被检出（剔除不是清空整张表）",
+          any(r["path"] == "parts.main.webdriver" for r in rows2),
+          detail=str([r["path"] for r in rows2]))
+    check("同侧健康段之间的真实差异仍被检出",
+          any(r["path"] == "parts.engine.css.touchCallout"
+              for r in mod.compare(
+                  {"parts": {"engine": {"css": {"touchCallout": True}}}},
+                  {"parts": {"engine": {"css": {"touchCallout": False}}}})),
+          detail="引擎面差异被吞掉了")
+
+    warn = mod._part_errors_warning(sim, real)
+    check("告警点名了是哪一侧哪一段",
+          bool(warn) and "真机" in warn and "engine" in warn
+          and "DeviceMotionEvent" in warn, detail=str(warn))
+    check("两侧都没有段失败时不告警",
+          mod._part_errors_warning(sim, {"parts": sim["parts"]}) is None)
+    check("没有 part_errors 字段（旧产物）不炸",
+          mod._part_errors({}) == {} and mod.compare(
+              {"parts": {"main": {"a": 1}}}, {"parts": {"main": {"a": 1}}}) == [])
+
+
 def main() -> None:
     print("移动端真实机型指纹库 —— 数据层测试")
     devices = test_library()
@@ -1480,6 +1670,8 @@ def main() -> None:
     test_mobile_identity_preserved()
     test_matrix_regen_audit()
     test_probe_sensor_guards()
+    test_probe_part_isolation()
+    test_probe_compare_part_errors()
 
     section(f"结果：{_PASS} 通过 / {_FAIL} 失败")
     if _FAIL:

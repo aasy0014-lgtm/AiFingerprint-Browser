@@ -15,6 +15,9 @@
 已知差异（架构性，短期不打算改）写在 KNOWN 里，输出为「已知」，不计入失败。
 退出码：有「未知」差异则为 1，否则 0。
 
+整段采集失败（探针 `part_errors`，如非安全上下文下真机没有传感器构造器）不
+当差异：该段从差异表里剔掉，另以 ⚠️ 显式列出，因为那种差异一条都不能当结论。
+
 用法:
     .venv/bin/python scripts/mobile_probe_compare.py sim.json phone.json
     .venv/bin/python scripts/mobile_probe_compare.py sim.json phone.json --only only-real
@@ -146,9 +149,9 @@ def _known(path: str) -> str | None:
 
 
 def _sim_parts(doc: dict) -> dict:
-    """兼容两种产物：探针新版（parts）与真机上传（parts）。"""
+    """兼容两种产物：探针新版（parts）与旧版（signals/sensor/engine/platform 平铺）。"""
     if "parts" in doc:
-        return doc["parts"]
+        return doc["parts"] or {}
     return {k: doc[k] for k in ("signals", "sensor", "engine", "platform") if k in doc}
 
 
@@ -160,11 +163,18 @@ def _normalize_doc(doc: dict) -> dict:
 
 
 def compare(sim_doc: dict, real_doc: dict) -> list[dict]:
+    # 整段没采到的一侧，那段在另一侧的上百条路径会全变成「only-real /
+    # only-sim」。这不是指纹差异，是采集失败，先从差异表里剔掉——
+    # 由 _part_errors_warning() 单独、显式地报出来。
+    failed = {"parts.%s." % k
+              for k in set(_part_errors(sim_doc)) | set(_part_errors(real_doc))}
     sim = _flatten(_normalize_doc(sim_doc))
     real = _flatten(_normalize_doc(real_doc))
 
     rows = []
     for path in sorted(set(sim) | set(real)):
+        if any(path.startswith(p) for p in failed):
+            continue
         why = _excluded(path)
         known = _known(path)
         if why:
@@ -196,6 +206,28 @@ def _fmt(v) -> str:
     else:
         s = repr(v)
     return s if len(s) <= 120 else s[:117] + "..."
+
+
+def _part_errors(doc: dict) -> dict:
+    """探针按段隔离错误后，失败段的错误文本在顶层 `part_errors`。"""
+    errs = doc.get("part_errors")
+    return errs if isinstance(errs, dict) else {}
+
+
+def _part_errors_warning(sim_doc: dict, real_doc: dict) -> str | None:
+    """某侧整段采集失败时，那段的上百条路径会全变成「另一侧独有」的假差异。
+
+    这种差异一条都不能拿来当结论——必须先把采集修好再对拍，所以单独提示，
+    并且明确说清是哪一侧、哪一段、什么错误。
+    """
+    lines = []
+    for label, doc in (("仿真", sim_doc), ("真机", real_doc)):
+        for name, err in sorted(_part_errors(doc).items()):
+            lines.append(f"  {label}侧 {name} 段采集失败：{err}")
+    if not lines:
+        return None
+    return ("下面这些段整段没采到，该段的所有差异都是假的，别当结论：\n"
+            + "\n".join(lines))
 
 
 def _real_sensor_warning(real_doc: dict) -> str | None:
@@ -245,6 +277,10 @@ def main() -> int:
     print(f"差异：未知 {len(unknown)} 项 / 已知 {len(known)} 项")
     print("=" * 72)
 
+    warn = _part_errors_warning(sim_doc, real_doc)
+    if warn:
+        print(f"\n⚠️  {warn}")
+
     warn = _real_sensor_warning(real_doc)
     if warn:
         print(f"\n⚠️  {warn}")
@@ -267,7 +303,9 @@ def main() -> int:
 
     if args.json_out:
         Path(args.json_out).write_text(
-            json.dumps({"unknown": unknown, "known": known},
+            json.dumps({"unknown": unknown, "known": known,
+                        "part_errors": {"sim": _part_errors(sim_doc),
+                                        "real": _part_errors(real_doc)}},
                        ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         print(f"\n差异表已写入 {args.json_out}")
 

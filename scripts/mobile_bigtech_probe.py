@@ -131,7 +131,15 @@ async def main() -> int:
             except Exception as exc:
                 print("goto warn:", exc, file=sys.stderr)
             main_part = await page.evaluate(mobile_probe_js.eval_expr('main'))
-            signals = main_part['parts']['main']
+            # 探针按段隔离错误后单段可能缺席（该段名落进 part_errors），
+            # 这里统一收集，最后写进产物顶层，免得差异表把「仿真侧该段没采到」
+            # 当成「真机有 / 仿真无」的上百条大差异。
+            part_errors = {}
+            if main_part.get('part_errors'):
+                part_errors.update(main_part['part_errors'])
+            signals = (main_part.get('parts') or {}).get('main')
+            if signals is None:
+                signals = {'error': part_errors.get('main', '<missing>')}
 
             await page.evaluate(EVENT_CAPTURE_JS)
             try:
@@ -191,15 +199,25 @@ async def main() -> int:
             scroll_after = await page.evaluate("() => scrollY")
             events_scroll = await page.evaluate("() => window.__ev.splice(0)")
 
+            async def read_part(name):
+                doc = await page.evaluate(mobile_probe_js.eval_expr(name))
+                if doc.get('part_errors'):
+                    part_errors.update(doc['part_errors'])
+                got = (doc.get('parts') or {}).get(name)
+                # 该段整体抛异常时探针不给 parts[name]：占位而不是让 KeyError
+                # 炸掉整轮采集，剩余段仍要采到并落盘。
+                return got if got is not None else {
+                    'error': part_errors.get(name, '<missing>')}
+
             # 传感器事件流（页面在 127.0.0.1 = 信任来源；真机非安全上下文
             # 同样不派发，故必须以本地服务页为准）
-            sensor = (await page.evaluate(mobile_probe_js.eval_expr('sensor')))['parts']['sensor']
+            sensor = await read_part('sensor')
             # 引擎面读数（全屏 / 视频 webkit 全屏 / WebKit CSS / 传感器构造器）
-            engine = (await page.evaluate(mobile_probe_js.eval_expr('engine')))['parts']['engine']
+            engine = await read_part('engine')
             # 平台 API 差集读数（窗口/文档/navigator + Worker 全局）
-            platform = (await page.evaluate(mobile_probe_js.eval_expr('platform')))['parts']['platform']
+            platform = await read_part('platform')
             # CriOS 宿主壳面（__gCrWeb 成员集 / windowId 形态 / 改写源码文本）
-            crios = (await page.evaluate(mobile_probe_js.eval_expr('crios')))['parts']['crios']
+            crios = await read_part('crios')
 
             out = {
                 "target_os": target_os,
@@ -208,6 +226,7 @@ async def main() -> int:
                 "collected_at": main_part["collected_at"],
                 "parts": {"main": signals, "sensor": sensor, "engine": engine,
                           "platform": platform, "crios": crios},
+                "part_errors": part_errors,
                 "input_mouse_click_events": events_mouse,
                 "input_playwright_touchscreen_tap": tap_api,
                 "input_touch_tap_events": events_touch,

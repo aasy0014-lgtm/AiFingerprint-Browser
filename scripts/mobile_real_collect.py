@@ -205,6 +205,11 @@ def build_handler(out_path: Path):
             ua = (payload.get("parts", {}).get("main") or {}).get("userAgent", "")
             print(f"\n✅ 收到第 {state['count']} 份读数 → {out_path}", flush=True)
             print(f"   UA: {ua}", flush=True)
+            # 探针按段隔离错误：某段整段失败时那段读数缺席，但对拍时是「仿真
+            # 有 / 真机无」的上百条假差异。在采集端就喊出来，别等到对拍。
+            errs = payload.get("part_errors") or {}
+            for name in sorted(errs):
+                print(f"   ⚠️  {name} 段采集失败：{errs[name]}", flush=True)
             self._send(200, f"已保存 {out_path.name}（{len(raw)} 字节）".encode("utf-8"),
                        "text/plain; charset=utf-8")
 

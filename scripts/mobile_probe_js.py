@@ -11,6 +11,10 @@
 读数结构对应 docs/移动端大厂检测对抗优化方案.md 的读数矩阵；
 归一化与分类规则见 scripts/mobile_probe_compare.py。
 
+返回值固定带 `part_errors`：某一段整体抛异常时该段不进 `parts`，错误文本落
+`part_errors[段名]`，其余段照常返回（见 collect()）。消费方必须按「该段缺席」
+处理，不能假定五个段都在。
+
 生成方式：由 scripts/mobile_bigtech_probe.py 的原始 JS 机械抽取（AST +
 字符串改写），抽取前后逐字一致。改动读数逻辑请改这里，不要再往探针里加。
 """
@@ -28,15 +32,30 @@ async function fpwbProbe(opts) {
 
   // ---- 采集编排 ----
   // part 只跑单面（仿真侧按原顺序分次调用）；不传 = 全量（真机页面）。
+  //
+  // 每段独立 try/catch：真机 HTTP 页面上 iOS 的 JSC 连 `typeof DeviceOrientationEvent`
+  // 都抛 ReferenceError（V8 返回 'undefined'），任一段炸掉就整份读数拿不到一个字节。
+  // 失败只落在该段名下——`parts` 里该段缺席、`part_errors[段名]` 记错误——其余段
+  // 照常返回，对拍按「该段真机缺席」处理，不会把几百条路径误报成大差异。
   async function collect(only) {
     var parts = {};
-    if (!only || only === 'main') parts.main = await readMain();
-    if (!only || only === 'engine') parts.engine = readEngine();
-    if (!only || only === 'platform') parts.platform = await readPlatform();
-    if (!only || only === 'sensor') parts.sensor = await readSensor(sensorMs);
-    if (!only || only === 'crios') parts.crios = readCrios();
+    var part_errors = {};
+    async function run(name, fn) {
+      if (only && only !== name) return;
+      try {
+        parts[name] = await fn();
+      } catch (e) {
+        part_errors[name] = ((e && e.name) || 'Error') + ': '
+          + ((e && e.message) || e);
+      }
+    }
+    await run('main', function () { return readMain(); });
+    await run('engine', function () { return readEngine(); });
+    await run('platform', function () { return readPlatform(); });
+    await run('sensor', function () { return readSensor(sensorMs); });
+    await run('crios', function () { return readCrios(); });
     return { probe_version: PROBE_VERSION, collected_at: new Date().toISOString(),
-             parts: parts };
+             parts: parts, part_errors: part_errors };
   }
 
   if (opts.hooks) { installHooks(collect); return { hooks_installed: true }; }
@@ -118,9 +137,14 @@ async function fpwbProbe(opts) {
         payload.sensor_permission = perm;
         out.value = JSON.stringify(payload, null, 1);
         document.title = 'fpwb-probe-done';
+        var errs = payload.part_errors || {};
+        var errNames = Object.keys(errs);
         status.textContent = '完成。授权 ' + JSON.stringify(perm)
           + (perm.motion === 'granted' && perm.orientation === 'granted'
-             ? '' : '（未全部授权时再次点击可补授权）');
+             ? '' : '（未全部授权时再次点击可补授权）')
+          + (errNames.length
+             ? '；这几段采集失败（已记入 part_errors）：' + errNames.join(' / ')
+             : '');
       } catch (e) {
         status.textContent = '采集失败：' + ((e && e.message) || e);
       }
