@@ -687,7 +687,8 @@ def test_engines_compat() -> None:
     # ---- F-140：UA 与 mobileExtra.osVersion 脱钩时以 UA 为准 ----
     # 固定造一个 18.6 的 UA，再把 osVersion 谎报成 27.0：门控必须按 UA
     # 走（26+ 的 WebGPU 族、27 的 getDisplayMedia 都不该放行）。
-    _drift = create_fingerprint("ios", "generate")["fingerprint"]
+    _drift = create_fingerprint("ios", "generate",
+                                device_model="iPhone 17 Pro Max")["fingerprint"]
     _set_ios_version(_drift, "18.6")
     _drift["mobileExtra"]["osVersion"] = "27.0"
     _drift_spec = derive_spec(_drift, "ios")
@@ -949,7 +950,8 @@ def test_engines_compat() -> None:
 
     # ---- F-121 / F-122：HTMLMediaElement 的 sinkId 族 ----
     def _ios_drops(ver: str) -> dict:
-        base = create_fingerprint("ios", "generate")
+        base = create_fingerprint("ios", "generate",
+                                  device_model="iPhone 17 Pro Max")
         _set_ios_version(base["fingerprint"], ver)
         return derive_spec(base["fingerprint"], "ios").get("dropMembers") or {}
 
