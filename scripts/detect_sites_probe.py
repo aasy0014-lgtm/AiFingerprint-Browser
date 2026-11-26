@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """在同一环境中逐站采样指纹检测页，输出可复现的差异摘要。
 
-默认创建一次性 Android 环境，避免改动现有登录环境；传入 ``--profile-id``
-时才复用指定环境。脚本只读取页面公开信息，不输入账号、不提交表单。需要显式点击的
-隐私页会标记 ``manual scan required``，不会把静态帮助文案误判为环境失败。
+默认创建一次性 Android 环境（``--target-os ios`` 切 iOS 口径），避免改动现有
+登录环境；传入 ``--profile-id`` 时才复用指定环境。脚本只读取页面公开信息，
+不输入账号、不提交表单。需要显式点击的隐私页会标记 ``manual scan required``，
+不会把静态帮助文案误判为环境失败。
 
 用法：
     .venv/bin/python scripts/detect_sites_probe.py
+    .venv/bin/python scripts/detect_sites_probe.py --target-os ios
+    .venv/bin/python scripts/detect_sites_probe.py --target-os ios --browser chrome_ios
     .venv/bin/python scripts/detect_sites_probe.py --profile-id PROFILE_ID
 """
 from __future__ import annotations
@@ -52,6 +55,16 @@ def _is_mobile_sample(row: dict[str, Any]) -> bool:
         return True
     ua = str(row.get("ua") or "")
     return bool(re.search(r"Android|iPhone|iPad|iPod", ua, re.I))
+
+
+def _is_safari_ios_sample(row: dict[str, Any]) -> bool:
+    """Return whether a row is iOS *WebKit* (Safari), not CriOS.
+
+    Sannysoft's two mobile-baseline rows below only hold for Safari: CriOS
+    keeps ``window.chrome`` and the notification surface of its own shell.
+    """
+    ua = str(row.get("ua") or "")
+    return bool(re.search(r"iPhone|iPod|CPU iPhone OS", ua, re.I)) and "CriOS" not in ua
 
 
 def _classify_creepjs_signal(row: dict[str, Any], signal: dict[str, Any]) -> None:
@@ -387,6 +400,12 @@ def api(client: httpx.Client, method: str, path: str, **kwargs: Any) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile-id", help="复用已存在环境；默认创建一次性移动环境")
+    parser.add_argument("--target-os", choices=("android", "ios"), default="android",
+                        help="一次性环境的平台口径（默认 android）")
+    parser.add_argument("--browser",
+                        help="iOS 浏览器口径：safari / chrome_ios（Android 仅 chrome）")
+    parser.add_argument("--manufacturer", help="机型库品牌过滤，缺省按平台默认")
+    parser.add_argument("--device-model", help="具体机型名，指定后不再按权重随机")
     parser.add_argument("--wait", type=float, default=3.0,
                         help="每个页面加载后的等待秒数（默认 3）")
     parser.add_argument("--only",
@@ -418,15 +437,32 @@ def main() -> int:
         if args.profile_id:
             profile_id = args.profile_id
         else:
-            profile = api(client, "POST", "/profiles", json={
+            # 机型默认值按平台分档：iOS 不写死机型（让权重随机出 iPhone 档的
+            # 真实组合），Android 沿用小米 15 Ultra 采样档。
+            _man_default = {"android": "Xiaomi", "ios": "Apple"}[args.target_os]
+            _model_default = {"android": "Xiaomi 15 Ultra", "ios": None}[args.target_os]
+            body: dict[str, Any] = {
                 "name": f"检测采样-{uuid.uuid4().hex[:8]}",
-                "kernel": "fp-chromium", "target_os": "android",
-                "fingerprint_mode": "preset", "manufacturer": "Xiaomi",
-                "device_model": "Xiaomi 15 Ultra",
+                "kernel": "fp-chromium", "target_os": args.target_os,
+                "fingerprint_mode": "preset",
+                "manufacturer": args.manufacturer or _man_default,
                 "launch": {"headless": False, "preset": "standard"},
-            })
+            }
+            _model = args.device_model or _model_default
+            if _model:
+                body["device_model"] = _model
+            if args.browser:
+                body["browser"] = args.browser
+            profile = api(client, "POST", "/profiles", json=body)
             profile_id = profile["id"]
             created_id = profile_id
+            _summary = profile.get("fingerprint_summary") or {}
+            _os_label = "iOS" if args.target_os == "ios" else "Android"
+            print(f"采样环境：{args.target_os} / {_summary.get('manufacturer')}"
+                  f" {_summary.get('device_model') or ''}"
+                  f" {_os_label} {_summary.get('os_version') or ''}"
+                  f" {_summary.get('browser') or ''} / "
+                  f"{str(_summary.get('user_agent') or '')[:78]}")
         started_by_us = False
         try:
             active = api(client, "GET", "/browser/active")
@@ -504,13 +540,37 @@ def main() -> int:
                     # the raw rows in the result, but classify those rows as a
                     # mobile expectation instead of an actionable failure.
                     mobile_plugin_rows = []
+                    baseline_rows = []
                     if item.get("name") == "Sannysoft Bot Test" and _is_mobile_sample(item):
                         mobile_plugin_rows = [x for x in failed if x.get("id") in {
                             "plugins-length-result", "plugins-type-result",
                         }]
-                    actionable_failed = [x for x in failed if x not in mobile_plugin_rows]
+                        if _is_safari_ios_sample(item):
+                            # Both rows reproduce on a real iPhone, measured
+                            # 2026-11-05 against Playwright WebKit 26.5 in an
+                            # iPhone context and the live profiled kernel:
+                            #   chrome-result  -- ``'chrome' in window`` is
+                            #     false in WebKit too (it is a Chrome-only
+                            #     object), so "missing" is the correct answer.
+                            #   permissions-result -- the page writes the
+                            #     queried state, then reads ``Notification
+                            #     .permission``; iOS Safari (outside a
+                            #     home-screen web app) has no Notification
+                            #     interface, so its own script throws before
+                            #     clearing the default "failed" class.  We
+                            #     match that (F-90), so the row is identical.
+                            baseline_rows = [x for x in failed if x.get("id") in {
+                                "chrome-result", "permissions-result",
+                            }]
+                    actionable_failed = [x for x in failed
+                                         if x not in mobile_plugin_rows
+                                         and x not in baseline_rows]
                     if mobile_plugin_rows:
                         notes.append("Sannysoft: empty PluginArray is expected on Android Chrome")
+                    if baseline_rows:
+                        notes.append("Sannysoft: chrome-result/permissions-result fail the same way "
+                                     "on a real iPhone (WebKit has no window.chrome and no "
+                                     "Notification in a normal tab)")
                     if actionable_failed:
                         issues.append("failed: " + ", ".join(
                             x.get("id") or x.get("text", "")
