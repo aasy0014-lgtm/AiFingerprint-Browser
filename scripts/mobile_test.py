@@ -695,6 +695,22 @@ def test_engines_compat() -> None:
           "GPU" in _drift_spec["removeGlobals"]
           and "WebTransport" in _drift_spec["removeGlobals"])
 
+    # F-235：桌面模式的 UA 是 Macintosh 串，**没有 `CPU OS` 段**——若
+    # `_ua_ios_version` 不认这条形态，上面这条 F-140 回推对 iPad 整段失效，
+    # 门控会退回档案自报的 osVersion，同一份谎报就能放行 27 才有的面。
+    # 所以平板也要跑一遍同样的脱钩，不能只测手机。
+    _drift_ipad = create_fingerprint("ios", "generate",
+                                     device_model='iPad Pro 11" (M4)')["fingerprint"]
+    _set_ios_version(_drift_ipad, "18.6")
+    _drift_ipad["mobileExtra"]["osVersion"] = "27.0"
+    _drift_ipad_spec = derive_spec(_drift_ipad, "ios")
+    check("F-235：桌面模式 UA 的 Version/x.y 同样参与 F-140 门控",
+          bool(_drift_ipad["mobileExtra"].get("desktopMode"))
+          and "GPU" in _drift_ipad_spec["removeGlobals"]
+          and "WebTransport" in _drift_ipad_spec["removeGlobals"],
+          f"desktopMode={_drift_ipad['mobileExtra'].get('desktopMode')} "
+          f"GPU_removed={'GPU' in _drift_ipad_spec['removeGlobals']}")
+
     # ---- F-89：CSS.supports 白名单按 profile 版本门控 ----
     def _ios_spec_at(ver: str) -> dict:
         # F-235：钉 iPhone（移动身份），UA 带 `CPU iPhone OS <ver>` 段，
