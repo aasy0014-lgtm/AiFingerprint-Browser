@@ -252,6 +252,28 @@ SAMPLE_JS = r"""(() => {
       /0 plugins is suspicious for non-headless/i.test(bodyText) ? 'empty plugins' : null,
       /Locale inconsistency detected:\s*en-US, en/i.test(bodyText) ? 'en-US language list' : null,
     ].filter(Boolean);
+    // 这两条「启发式」在**任何**引擎上都恒真，不是伪装痕迹：
+    //   - `userAgent toString`：判据是
+    //     `!navigator.userAgent.toString().includes('[native code]')
+    //      && navigator.userAgent.toString.toString().includes('[native code]')`。
+    //     `navigator.userAgent` 是**字符串**，`String.prototype.toString` 返回
+    //     字符串本身，永远不含 `[native code]`；而 `toString.toString()` 是
+    //     `Function.prototype.toString`，永远含。真机 WebKit、裸 Blink、仿真
+    //     三方全命中（/tmp/vvprobe p51 实测）。
+    //   - `en-US language list`：判据要求 7 个 Intl 构造器的
+    //     `resolvedOptions().locale` 完全相同，但其中一个是
+    //     `new Intl.DisplayNames(['en'], {type:'region'})`——它**显式传入
+    //     'en'**，返回 'en'，而其余六个是 'en-US'。真机 WebKit 与裸 Blink
+    //     同样 `{en-US, en}`（p52 实测）。
+    const mobileHeuristicAlwaysTrue = [
+      'userAgent toString', 'en-US language list',
+    ];
+    // `empty plugins` 的判据是「plugins.length === 0 且非 headless」，前提是
+    // 桌面浏览器。真机移动端本来就是 0：iOS Safari 与 Chrome Android 都不
+    // 暴露 PDF 插件（本仓库 `_IOS_REMOVE_GLOBS` 按此下发）。所以这条在移动端
+    // 采样里也属预期形态，不构成可行动信号。
+    const mobileExpectedEmpty = ['empty plugins'];
+    const notActionable = new Set([...mobileHeuristicAlwaysTrue, ...mobileExpectedEmpty]);
     const localeWarning = /Locale inconsistency detected:\s*[A-Za-z-]+(?:\s*,\s*[A-Za-z-]+){1,3}/i.exec(bodyText)?.[0] || null;
     siteSignals.proxyLabs = {
       uniqueness: proxyLabsUniqueness ? Number(proxyLabsUniqueness[1]) : null,
@@ -260,7 +282,13 @@ SAMPLE_JS = r"""(() => {
       canvasNoise: /3 canvas tests[^!]{0,120}Noise detected/i.test(bodyText),
       spoofingIssues,
       mobileHeuristicWarnings,
-      actionableSpoofingIssues: Math.max(0, spoofingIssues - mobileHeuristicWarnings.length),
+      // 恒真项单列，便于汇总层说明「这两条在任何引擎上都会亮」。
+      mobileHeuristicAlwaysTrue,
+      // 站点自报的 `issues found` 与它自己列出的 warnings 条数并不总是相等
+      // （实测 2 vs 3），所以扣的是**已解释的**警告条数，扣到 0 为止。
+      actionableSpoofingIssues: Math.max(
+        0, spoofingIssues - mobileHeuristicWarnings.filter(
+          w => notActionable.has(w)).length),
       localeWarning,
       localeConsistent: !!(nav.language && nav.languages?.length
         && String(nav.languages[0]).toLowerCase() === String(nav.language).toLowerCase()),
@@ -695,6 +723,13 @@ def main() -> int:
                             notes.append(f"BrowserFingerprint.org: exposure {bf['exposure']}/100 (visibility metric)")
                         if bf.get("timezoneMismatch"):
                             issues.append("BrowserFingerprint.org: timezone vs network mismatch")
+                if signals.get("proxyLabs"):
+                    pl = signals["proxyLabs"]
+                    always = pl.get("mobileHeuristicAlwaysTrue") or []
+                    if always:
+                        notes.append(
+                            "ProxyLabs: " + ", ".join(always)
+                            + " 在任何引擎上都恒真（检测站自身判据 bug，非伪装痕迹）")
                 if signals.get("bellCrier"):
                     bc = signals["bellCrier"]
                     if bc.get("exposed"):
