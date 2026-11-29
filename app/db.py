@@ -124,6 +124,82 @@ def _migrate(conn: sqlite3.Connection) -> None:
             "UPDATE profiles SET sync_id = ?, rev = ? WHERE id = ?",
             (uuid.uuid4().hex, _now(), pid),
         )
+    # Android Chrome 110+ uses a reduced UA and a fixed navigator.platform
+    # value.  Older environments created before the reduced-UA migration may
+    # still have the pre-110 values persisted (for example, a model-bearing UA
+    # and ``Linux aarch64``).  The launcher already normalizes these values at
+    # runtime, but readiness and profile summaries compare against the stored
+    # fingerprint too.  Migrate the persisted copy once so the three views
+    # (storage, readiness, and runtime) cannot disagree.  ``appVersion`` is
+    # derived from the UA and is migrated together; otherwise an old
+    # model-bearing appVersion remains as a one-line cross-surface mismatch.
+    _migrate_android_reduced_fingerprint(conn)
+
+
+def _migrate_android_reduced_fingerprint(conn: sqlite3.Connection) -> None:
+    """Normalize legacy Android UA/platform fields in-place.
+
+    This is deliberately a narrow data migration: seeds, UA-CH model/version,
+    screen metrics, and all other identity fields remain unchanged.  Only the
+    fields affected by Chromium's reduced-UA behavior are rewritten.
+    Invalid/foreign fingerprint JSON is left untouched so opening the database
+    never makes an otherwise recoverable profile unusable.
+    """
+    try:
+        from .mobile_fingerprints import (
+            ANDROID_REDUCED_NAV_PLATFORM,
+            _reduced_android_ua,
+        )
+    except Exception:  # pragma: no cover - defensive import during bootstrap
+        return
+
+    rows = conn.execute(
+        "SELECT id, fingerprint_json FROM profiles WHERE target_os = 'android'"
+    ).fetchall()
+    for row in rows:
+        try:
+            payload = json.loads(row[1])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+
+        changed = False
+        # Current profiles keep the navigator under fingerprint.fingerprint;
+        # the preset branch is included for older exports that retained both
+        # representations.
+        containers = []
+        for key in ("fingerprint", "preset"):
+            value = payload.get(key)
+            if isinstance(value, dict):
+                containers.append(value)
+        for container in containers:
+            nav = container.get("navigator")
+            if not isinstance(nav, dict):
+                continue
+            reduced_ua = _reduced_android_ua(nav.get("userAgent"))
+            if reduced_ua and nav.get("userAgent") != reduced_ua:
+                nav["userAgent"] = reduced_ua
+                changed = True
+            if reduced_ua:
+                # navigator.appVersion is the UA without the leading
+                # ``Mozilla/`` token.  Keep it derived from the same canonical
+                # UA so stored and runtime navigator surfaces agree.
+                reduced_app_version = reduced_ua.split("Mozilla/", 1)[-1]
+                if nav.get("appVersion") != reduced_app_version:
+                    nav["appVersion"] = reduced_app_version
+                    changed = True
+            if nav.get("platform") != ANDROID_REDUCED_NAV_PLATFORM:
+                nav["platform"] = ANDROID_REDUCED_NAV_PLATFORM
+                changed = True
+        if not changed:
+            continue
+
+        now = _now()
+        conn.execute(
+            "UPDATE profiles SET fingerprint_json = ?, updated_at = ?, rev = ? WHERE id = ?",
+            (json.dumps(payload, ensure_ascii=False), now, now, row[0]),
+        )
 
 
 def _now() -> str:

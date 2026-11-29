@@ -183,6 +183,7 @@ VENDOR_MAP = {
     "mobile_surface": ["google", "geetest", "yidun"],
     "storage_ready": ["google", "cloudflare", "geetest", "yidun"],
     "auth_surface": ["google"],
+    "android_integrity": ["google"],
     "profile_continuity": ["google", "cloudflare", "geetest", "yidun"],
     "emulation_channel": ["google", "geetest", "yidun"],
     "headless_mode": ["google", "cloudflare", "geetest", "yidun"],
@@ -870,6 +871,24 @@ async def run_readiness(manager: LaunchManager, profile: dict) -> dict:
                 extras.append("Storage Access")
             checks.append(_result("auth_surface", "pass",
                                   "OAuth 基础能力可用" + (f"（{'+'.join(extras)} 可用）" if extras else "")))
+
+        # Android 账号注册还有一条页面脚本之外的完整性链路。桌面
+        # fp-chromium 可以对齐 UA/UA-CH、WebAuthn 与屏幕面，但进程本身不
+        # 具备 Android GMS/Play Integrity 的设备证明上下文；Google 的
+        # ``MjyMj`` 设备完整性 RPC 会在密码步骤后据此决定是否进入
+        # ``crossflowverification/samedevice``。把这条已知边界单独列出，
+        # 避免所有 JS/网络体检通过后仍显示“环境就绪”而漏掉真正的设备检查
+        # 触发源。iOS Safari/Chrome 不走 Android GMS 链路，不在此项告警。
+        if target_os == "android":
+            checks.append(_result(
+                "android_integrity", "warn",
+                "当前 Android 仿真具备页面指纹面，但缺少原生 GMS/Play Integrity 设备证明；"
+                "Google 注册仍可能进入同设备检查",
+                "将该项视为 Google 注册的已知边界；优先使用真实 Android Chrome 完成设备证明，"
+                "不要把 UA/JS 体检全通过当作设备完整性已通过",
+            ))
+        else:
+            checks.append(_result("android_integrity", "pass", "非 Android 环境，跳过 GMS 设备证明检查"))
 
         # WebRTC 泄露
         srflx = data.get("srflx") or []
