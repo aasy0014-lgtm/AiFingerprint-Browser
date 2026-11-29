@@ -248,11 +248,15 @@ class LaunchManager:
             #
             # 语言对齐仅限移动端：Intl 默认 locale 由内核从宿主系统取得，--lang
             # 与 LANG/LC_ALL 都改不动它，只有 CDP Emulation.setLocaleOverride 能改
-            # （实测 Chromium 148）。桌面 fp-chromium 没有常驻 CDP 会话，只改
+            # （实测 Chromium 148；152 复核一致：--lang=en-US + LANG/LC_ALL=de_DE
+            # 启动后 Intl resolvedOptions 仍为宿主 zh-CN，setLocaleOverride('de-DE')
+            # 立即把 NumberFormat 小数点改为 1.234,5，而 navigator.language 不受该
+            # 覆盖影响，需另行改写）。桌面 fp-chromium 没有常驻 CDP 会话，只改
             # navigator.language 会让它与 Intl 互相矛盾——那比「两者都是中文、
             # 只有时区对不上」更容易被判定为改环境，故桌面保持原状。
             if (launch.geoip and (not launch.timezone or not launch.locale)
-                    and profile["kernel"] == fp_chromium_kernel.KERNEL_NAME):
+                    and profile["kernel"] in (fp_chromium_kernel.KERNEL_NAME,
+                                              webkit_kernel.KERNEL_NAME)):
                 mobile_target = profile.get("target_os") in ("android", "ios")
                 geo = await resolve_exit_geo(proxy)
                 updates = {}
@@ -372,10 +376,13 @@ class LaunchManager:
                             timezone=launch.timezone or "",
                             start_url=start_url_final,
                         )
-                    # 桌面环境不建立移动仿真会话：内核 info 的 mobile_ua 字段对
-                    # 桌面环境同样有值（通用 UA 回填），不能作为「需要移动仿真」的
-                    # 判据——否则桌面 fp-chromium 启动会因缺少屏幕尺寸而失败。
-                    elif is_mobile:
+                    # 旧版标量路径只有在内核确实回报了可用屏幕尺寸时才能建会话：
+                    # 构造期会因 css 尺寸为 0 直接抛 ValueError，而这里处于启动主
+                    # try 内，抛出会让整个环境启动失败（而非退化为仅命令行仿真）。
+                    # 单看 ua 不足以判定——有 ua 无 viewport 同样会抛，故按 width
+                    # /height 实际取值守卫。
+                    elif is_mobile and viewport and viewport.get("width") \
+                            and viewport.get("height"):
                         mobile_session = MobileEmulationSession(
                             info["ws_endpoint"],
                             fingerprint=None,
