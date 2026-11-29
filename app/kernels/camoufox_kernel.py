@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 from camoufox.async_api import AsyncNewBrowser
-from camoufox.ip import InvalidIP
 from playwright.async_api import BrowserContext, Page, Playwright
 
 from ..models import LaunchConfig, ProxyConfig
@@ -119,12 +118,20 @@ async def start(
 
     try:
         context: BrowserContext = await AsyncNewBrowser(playwright, **kwargs)
-    except InvalidIP as e:
-        # 取出口 IP 失败（IP 服务抖动、代理拒绝 CONNECT 等）不应阻断启动：
-        # 降级为不按属地对齐，并在返回信息里明确告警。
+    except Exception as e:
+        # GeoIP is an optional consistency enhancement, not a prerequisite for
+        # opening an environment.  Camoufox resolves the IP and lazily fetches
+        # its MaxMind database inside ``launch_options``; besides InvalidIP,
+        # that path can raise requests.HTTPError/OSError when the database URL
+        # is unavailable (for example a stale upstream 404).  Retrying once
+        # without the optional flag keeps the browser usable and exposes the
+        # degraded state to the UI instead of returning a generic 500.
         if kwargs.pop("geoip", None) is None:
             raise
-        warning = f"geoip 取出口 IP 失败，已降级启动（时区/语言未按代理属地对齐）：{e}"
+        warning = (
+            "geoip 取出口 IP/数据库失败，已降级启动（时区/语言未按代理属地对齐）："
+            f"{type(e).__name__}: {e}"
+        )
         log.warning("环境 %s %s", profile_id, warning)
         context = await AsyncNewBrowser(playwright, **kwargs)
 

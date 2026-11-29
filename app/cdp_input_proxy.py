@@ -21,7 +21,7 @@
 内核会按真机语义自行补齐兼容鼠标事件（mousemove/mousedown/mouseup）与
 `pointerType=touch` 的 click，因此翻译后的页面序列与真实触摸完全一致。
 
-**应答必须由代理自己回**：实测（fp-chromium 148）内核的
+**应答必须由代理自己回**：实测（fp-chromium 148，152 复核一致）内核的
 `Emulation.setEmitTouchEventsForMouse` 转换会吞掉 mousePressed/Released 的
 CDP 应答，Playwright 的鼠标点击会永久挂起。代理对每条鼠标命令都立即回
 `{"result": {}}`，与内核处理触摸命令的顺序无关。

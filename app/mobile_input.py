@@ -9,9 +9,11 @@ touchEnd，随后是兼容鼠标事件与 pointerType=touch 的 click），滚�
 实现路径：CDP `Input.dispatchTouchEvent`（Playwright 的 page.touchscreen 在
 connect_over_cdp 的默认上下文不可用——上下文无 hasTouch）。
 
-不启用 `Emulation.setEmitTouchEventsForMouse`：实测（fp-chromium 148）该转换
-会吞掉 mousePressed/Released 的 CDP 应答，Playwright 鼠标点击永久挂起；且转换
-产出的序列缺兼容鼠标事件与 click。详见 docs/移动端大厂检测对抗优化方案.md。
+不启用 `Emulation.setEmitTouchEventsForMouse`：实测（fp-chromium 148，152 复核
+一致：启用后 mousePressed 命令 6s 内无应答，同会话的 dispatchTouchEvent 应答正常）
+该转换会吞掉 mousePressed/Released 的 CDP 应答，Playwright 鼠标点击永久挂起；
+且转换产出的序列缺兼容鼠标事件与 click。
+详见 docs/移动端大厂检测对抗优化方案.md。
 
 拖拽剖面（速度/压力曲线）：真机触控拖拽是「起步慢 → 加速 → 匀速 → 松手」，
 touchmove 的帧间隔与位移都随手指速度变化，接触面积（radiusX/Y）与压力

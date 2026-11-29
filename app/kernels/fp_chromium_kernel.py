@@ -62,7 +62,9 @@ def _stable_platform_version(target_os: str, seed: int) -> str:
     pool = _PLATFORM_VERSIONS.get(target_os)
     return pool[seed % len(pool)] if pool else "10.0.0"
 
-# Chrome 大版本 → 对应 fingerprint-chromium release 存在（132~150）
+# 可执行文件名（Windows / Linux；macOS 走下方 .app 分支）。
+# 注：旧注释「大版本 → release 存在（132~150）」已删除——本仓库当前安装
+# 内核实测为 152.0.7977.82，且该区间从未被任何代码用作校验，留着会误导。
 _EXE_NAMES = ("chrome.exe", "chrome")
 
 
@@ -108,10 +110,10 @@ _CHROME_VERSION_CACHE: str = ""
 
 
 def chrome_version() -> Optional[str]:
-    """探测内核实测的 Chromium 完整版本号（如 148.0.7778.215，进程内缓存）。
+    """探测内核实测的 Chromium 完整版本号（如 152.0.7977.82，进程内缓存）。
 
     移动端指纹的 UA / UA-CH 声称版本必须与引擎一致：真实浏览器不可能出现
-    「UA 是 156 而引擎特性停留在 148」的组合，指纹检测会直接命中
+    「UA 是 160 而引擎特性停留在 152」的组合，指纹检测会直接命中
     （BrowserScan 的「浏览器版本不同」即来源于此）。
     """
     global _CHROME_VERSION_CACHE
