@@ -417,6 +417,7 @@ legend { color: var(--muted); font-size: 12px; padding: 0 8px; letter-spacing: 0
 
 .proxy-result { margin-top: 6px; font-size: 12px; min-height: 18px; white-space: pre-wrap; }
 .proxy-result.good { color: var(--ok); }
+.proxy-result.warn { color: var(--warn); }
 .proxy-result.bad { color: var(--danger); }
 
 /* ============================================================ 模态框 */
@@ -572,6 +573,7 @@ legend { color: var(--muted); font-size: 12px; padding: 0 8px; letter-spacing: 0
 }
 .toast.hidden { display: none; }
 .toast.ok { border-left-color: var(--ok); }
+.toast.warn { border-left-color: var(--warn); }
 .toast.err { border-left-color: var(--danger); }
 
 /* ============================================================ 响应式 */

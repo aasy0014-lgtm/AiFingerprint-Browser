@@ -9,6 +9,7 @@ UA 声称 A 设备但 Canvas/GPU 是 B、自动化标记残留等。本引擎启
   ip_reachable   代理/网络可达性（浏览器网络栈内访问 ip-api）
   ip_continuity  同一次体检内的出口 IP 连续性（发现轮换代理）
   ip_history     跨次体检/重启的出口 IP 连续性
+  https_transport 独立代理探测的 HTTPS 响应情况
   tz_match       浏览器时区 vs 出口 IP 属地时区
   locale_match   浏览器语言 vs 出口 IP 国家（CN→zh、欧美→en）
   webrtc_leak    WebRTC 候选公网 IP 是否与出口 IP 一致（或已禁用）
@@ -159,6 +160,7 @@ VENDOR_MAP = {
     "ip_reachable": ["cloudflare", "google", "geetest", "yidun"],
     "ip_continuity": ["cloudflare", "google", "geetest", "yidun"],
     "ip_history": ["cloudflare", "google", "geetest", "yidun"],
+    "https_transport": ["cloudflare", "google", "geetest", "yidun"],
     "proxy_path_consistency": ["cloudflare", "google", "geetest", "yidun"],
     "ip_quality": ["cloudflare", "google", "geetest", "yidun"],
     "tz_match": ["cloudflare", "google", "geetest", "yidun"],
@@ -361,6 +363,43 @@ def _result(check_id: str, status: str, detail: str, advice: str = "") -> dict:
     }
 
 
+async def _check_independent_proxy(proxy: dict, browser_ip: str) -> list[dict]:
+    """分别报告 HTTPS 响应和两条路径观测到的出口 IP。"""
+    try:
+        probe = await test_proxy(ProxyConfig.model_validate(proxy), timeout=8)
+    except Exception as exc:
+        return [
+            _result("https_transport", "warn", f"HTTPS 未检测（{type(exc).__name__}）"),
+            _result("proxy_path_consistency", "warn", "独立代理探测未完成"),
+        ]
+
+    https_ok = probe["https_ok"]
+    transport_status = "pass"
+    if https_ok is False:
+        transport_status = "fail"
+    elif https_ok is None or probe["transport_warning"]:
+        transport_status = "warn"
+    transport_detail = probe["transport_detail"]
+    if probe["transport_errors"]:
+        transport_detail += "（" + "，".join(probe["transport_errors"]) + "）"
+    transport = _result("https_transport", transport_status, transport_detail)
+
+    independent_ip = probe.get("exit_ip")
+    path_status = "warn"
+    if not independent_ip:
+        path_detail = "独立代理探测未取得出口 IP"
+    elif not browser_ip:
+        path_detail = f"独立代理出口 {independent_ip}，浏览器出口未取得"
+    elif independent_ip != browser_ip:
+        path_detail = f"浏览器出口 {browser_ip} 与独立代理出口 {independent_ip} 不一致"
+    else:
+        path_status = "pass"
+        path_detail = f"两条路径本次采样记录的出口一致（{browser_ip}）"
+    if probe["geo_errors"]:
+        path_detail += "。GeoIP 探测详情：" + "，".join(probe["geo_errors"])
+    return [transport, _result("proxy_path_consistency", path_status, path_detail)]
+
+
 def _ua_os(ua: str) -> str:
     """从 UA 提取粗粒度平台，专门用于与 profile 的 target_os 互证。"""
     ua = str(ua or "")
@@ -508,13 +547,14 @@ async def run_readiness(manager: LaunchManager, profile: dict) -> dict:
                     ipinfo = info
                     break
                 ip_errors.append(f"{url.split('/')[2]}: 数据无效")
-            except Exception as e:
-                ip_errors.append(f"{url.split('/')[2]}: {str(e)[:40]}")
+            except Exception as exc:
+                ip_errors.append(f"{url.split('/')[2]}: {type(exc).__name__}")
+        profile_proxy = profile.get("proxy")
         if not ipinfo:
             checks.append(_result("ip_reachable", "fail",
-                                  f"出口探测失败（{'; '.join(ip_errors[:2])}）",
-                                  "若浏览器可正常上网，可能是个别探测端点不可用；"
-                                  "仍建议确认代理连通性或更换住宅 IP"))
+                                  f"浏览器未取得出口数据（{'，'.join(ip_errors[:2])}）"))
+            if profile_proxy:
+                checks.extend(await _check_independent_proxy(profile_proxy, ""))
             return _report(profile, checks)
         exit_ip = ipinfo.get("query", "")
 
@@ -522,7 +562,6 @@ async def run_readiness(manager: LaunchManager, profile: dict) -> dict:
         # 账号信息。代理池常在新连接时换地址；服务端会把这种跳变与同一
         # 设备指纹关联，单次体检的连续性复测捕获不到跨次变化时由此项暴露。
         history_path = data_dir / ".fpwb_readiness_ip.json"
-        profile_proxy = profile.get("proxy")
         proxy_session_advice = _proxy_session_advice(profile_proxy)
         previous_ip = ""
         try:
@@ -591,43 +630,12 @@ async def run_readiness(manager: LaunchManager, profile: dict) -> dict:
                 "保持当前代理会话后重试体检；无法完成复测时不要把出口稳定性视为已确认",
             ))
 
-        # Browser requests travel through the local authenticated forwarder,
-        # while the independent probe opens a fresh upstream connection.  Some
-        # rotating proxy services return a different ASN/IP per connection even
-        # when the username/session is unchanged; an account service sees that
-        # as a device moving between networks.  Compare both paths explicitly so
-        # a browser-only continuity pass does not hide this login-risk signal.
+        # 独立探测按当前代理配置另建连接，并与浏览器实际观测的出口对照。
         if profile_proxy:
-            try:
-                independent = await test_proxy(
-                    ProxyConfig(**profile_proxy), timeout=min(15.0, 8.0))
-                independent_ip = str(independent.get("exit_ip") or "")
-                if not independent.get("ok") or not independent_ip:
-                    checks.append(_result(
-                        "proxy_path_consistency", "warn",
-                        "独立代理连接未返回出口 IP",
-                        "固定代理 session 后重试；登录期间需要浏览器路径与独立连接保持同一出口",
-                    ))
-                elif independent_ip != str(exit_ip):
-                    checks.append(_result(
-                        "proxy_path_consistency", "warn",
-                        f"浏览器出口 {exit_ip} 与独立代理连接 {independent_ip} 不一致",
-                        "代理按连接轮换出口；固定同一 session/出口后再进入登录页",
-                    ))
-                else:
-                    checks.append(_result(
-                        "proxy_path_consistency", "pass",
-                        f"浏览器与独立代理连接出口一致（{exit_ip}）",
-                    ))
-            except Exception as exc:  # noqa: BLE001
-                checks.append(_result(
-                    "proxy_path_consistency", "warn",
-                    f"独立代理连接探测异常（{type(exc).__name__}）",
-                    "固定代理 session 后重试体检；登录前先确认出口一致性",
-                ))
+            checks.extend(await _check_independent_proxy(profile_proxy, str(exit_ip)))
         else:
             checks.append(_result(
-                "proxy_path_consistency", "pass", "直连环境，无独立代理路径"))
+                "proxy_path_consistency", "skip", "环境未单独配置代理，本次未对照独立出口"))
 
         # ip-api 的免费 HTTP 端点会被 Chromium 的 HSTS 规则升级到 HTTPS，
         # 而 HTTPS 版本要求付费 key；ipwho/ipinfo 又只返回 ASN/ISP，不给
@@ -1138,10 +1146,10 @@ def _report(profile: dict, checks: list[dict]) -> dict:
               "needs_work" if not fails else "danger"
     # 登录预设的报告需要能被 API/自动化直接消费，不让调用方重新按 id
     # 扫描整表；同时保留完整 checks 供管理端展示。
-    login_ids = {"ip_reachable", "ip_continuity", "ip_history", "ip_quality", "tz_match", "locale_match", "webrtc_leak",
+    login_ids = {"ip_reachable", "ip_continuity", "ip_history", "https_transport", "ip_quality", "tz_match", "locale_match", "webrtc_leak",
                  "proxy_path_consistency",
                  "webdriver", "ua_consistency", "mobile_surface", "storage_ready",
-                 "auth_surface", "profile_continuity", "emulation_channel", "headless_mode"}
+                 "auth_surface", "android_integrity", "profile_continuity", "emulation_channel", "headless_mode"}
     login_checks = [c for c in checks if c["id"] in login_ids]
     login_fails = [c for c in login_checks if c["status"] == "fail"]
     login_warns = [c for c in login_checks if c["status"] == "warn"]

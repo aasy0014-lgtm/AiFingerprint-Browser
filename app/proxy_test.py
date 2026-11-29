@@ -4,8 +4,10 @@
 出口 IP 的时区/国家信息同时用于提示用户该代理与指纹配置是否匹配。
 """
 import asyncio
+import ssl
 import time
 from collections import Counter
+from dataclasses import dataclass
 from typing import Any, Optional
 
 import httpx
@@ -115,70 +117,180 @@ def _consensus_geo_record(records: list[dict[str, Any]]) -> dict[str, Any]:
     return result
 
 
-async def _fetch_geo_records(proxy: Optional[ProxyConfig],
-                             timeout: float) -> tuple[list[dict[str, Any]], list[str]]:
-    """读取所有 GeoIP 来源，返回有效记录和失败摘要。"""
+def _connection_error_detail(error: BaseException) -> str | None:
+    seen: set[int] = set()
+    while id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, ConnectionRefusedError):
+            return "TCP 连接被拒绝（ConnectionRefusedError）"
+        if isinstance(error, ssl.SSLCertVerificationError):
+            return "TLS 证书校验失败（SSLCertVerificationError）"
+        # AnyIO 可以返回内置或兼容版异常组，两者都公开 exceptions。
+        children = getattr(error, "exceptions", ())
+        if isinstance(children, tuple) and children and all(
+            isinstance(child, BaseException) for child in children
+        ):
+            # 多个地址尝试的失败原因一致时，才使用具体提示。
+            details = {_connection_error_detail(child) for child in children}
+            return details.pop() if len(details) == 1 else None
+        if error.__cause__ is None:
+            break
+        error = error.__cause__
+    return None
+
+
+class RequestDiagnostics:
+    """通过 HTTPX 的 trace 扩展保留单次请求的脱敏诊断。"""
+
+    def __init__(self) -> None:
+        self._reading_connect_headers = False
+        self._connect_status: int | None = None
+        self._connection_error: str | None = None
+
+    async def trace(self, event: str, info: dict[str, Any]) -> None:
+        # HTTPX 抛出 ProxyError 时，CONNECT 响应不会以 Response 交给调用方。
+        if event == "http11.receive_response_headers.started":
+            self._reading_connect_headers = getattr(info.get("request"), "method", None) == b"CONNECT"
+            if self._reading_connect_headers:
+                self._connect_status = None
+        elif event == "http11.receive_response_headers.complete" and self._reading_connect_headers:
+            self._reading_connect_headers = False
+            result = info.get("return_value")
+            if isinstance(result, tuple) and len(result) >= 2:
+                status = result[1]
+                if type(status) is int and 100 <= status <= 599:
+                    self._connect_status = status
+        elif event.endswith((".connect_tcp.failed", ".start_tls.failed")):
+            # 在连接池封装异常之前识别底层类型。只保存固定文案。
+            error = info.get("exception")
+            if isinstance(error, BaseException):
+                self._connection_error = _connection_error_detail(error)
+
+    def error_detail(self, error: Exception) -> str:
+        status = self._connect_status
+        if isinstance(error, httpx.ProxyError) and status is not None and not 200 <= status < 300:
+            if status == 407:
+                return "代理要求认证（CONNECT HTTP 407）"
+            return f"代理隧道建立失败（CONNECT HTTP {status}）"
+        if isinstance(error, httpx.ConnectError):
+            detail = self._connection_error or _connection_error_detail(error)
+            if detail:
+                return detail
+        return type(error).__name__
+
+
+@dataclass(frozen=True)
+class _GeoProbe:
+    endpoint: httpx.URL
+    status_code: int | None
+    record: dict[str, Any] | None = None
+    error: str | None = None
+
+
+async def _probe_geo_endpoints(proxy: Optional[ProxyConfig], timeout: float) -> list[_GeoProbe]:
+    """记录各端点是否响应、GeoIP 数据及脱敏错误摘要。"""
     # 本机 fake-IP（TUN）会把代理域名解析成 198.18.x.x，这里同样用 DoH 取真实 IP
     if proxy and not is_ip_address(proxy.host):
         real_ip = await resolve_real_ip(proxy.host)
         if real_ip and real_ip != proxy.host:
             proxy = proxy.model_copy(update={"host": real_ip})
-    records: list[dict[str, Any]] = []
-    errors: list[str] = []
     async with httpx.AsyncClient(
         proxy=proxy.to_url() if proxy else None, timeout=timeout,
         # 直连模式必须忽略系统/环境代理：macOS 系统代理开着时 httpx 默认
         # trust_env=True 会走系统代理，"直连"测出的出口 IP 其实是代理节点的
         trust_env=bool(proxy),
     ) as client:
-        async def fetch_one(
-            url: str, extract: Any,
-        ) -> tuple[str, dict[str, Any] | None, str | None]:
+        async def fetch_one(url: str, extract: Any) -> _GeoProbe:
+            endpoint = httpx.URL(url)
+            status_code = None
+            diagnostics = RequestDiagnostics()
             try:
-                resp = await client.get(url)
-                data = extract(resp.json())
-                return url, data, None
-            except Exception as e:
-                return url, None, f"{type(e).__name__}"
+                async with client.stream(
+                    "GET", endpoint, extensions={"trace": diagnostics.trace},
+                ) as response:
+                    # 响应头已到达。正文超时、限流或 JSON 无效均应保留这个事实。
+                    status_code = response.status_code
+                    if not response.is_success:
+                        error = f"HTTP {status_code}"
+                        if (status_code == 407 and endpoint.scheme == "http" and proxy
+                                and proxy.scheme in ("http", "https")):
+                            error = "代理要求认证（HTTP 407）"
+                        return _GeoProbe(endpoint, status_code, error=error)
+                    await response.aread()
+                    payload = response.json()
+                    record = extract(payload) if isinstance(payload, dict) else None
+            except httpx.RequestError as exc:
+                return _GeoProbe(endpoint, status_code, error=diagnostics.error_detail(exc))
+            except (AttributeError, TypeError, ValueError):
+                if status_code is None:
+                    raise
+                record = None
+            exit_ip = record.get("exit_ip") if record else None
+            if isinstance(exit_ip, str) and is_ip_address(exit_ip.strip()):
+                return _GeoProbe(endpoint, status_code, record=record)
+            return _GeoProbe(endpoint, status_code, error="出口数据无效")
 
-        results = await asyncio.gather(
+        return await asyncio.gather(
             *(fetch_one(url, extract) for url, extract in _PROVIDERS),
         )
-        for url, data, error in results:
-            if data:
-                records.append(data)
-            elif error:
-                errors.append(f"{url.split('/')[2]}: {error}")
-            else:
-                errors.append(f"{url.split('/')[2]}: 数据无效")
-    return records, errors
 
 
 async def test_proxy(proxy: Optional[ProxyConfig], timeout: float = 15) -> dict:
+    """只有收到 HTTPS 响应且取得有效出口数据时，综合探测才算成功。"""
     mode = "proxy" if proxy else "direct"
     t0 = time.perf_counter()
-    records, errors = await _fetch_geo_records(proxy, timeout)
-    if records:
-        # 不直接信任第一个 GeoIP 服务：同一云 IP 可能被 ip-api 定位到
-        # America/New_York，而 ipwho/ipinfo 同时返回 America/Los_Angeles。
-        # 多源多数票可避免 geoip 自动对齐到错误时区。
-        data = _consensus_geo_record(records)
-        data.update({
-            "ok": True,
-            "mode": mode,
-            "latency_ms": int((time.perf_counter() - t0) * 1000),
-            "ip_type": _ip_type_label(data.pop("ip_proxy"),
-                                      data.pop("ip_hosting"),
-                                      data.pop("ip_mobile")),
-            "geo_sources": len(records),
-        })
-        return data
-    return {
-        "ok": False,
+    setup_error = None
+    try:
+        probes = await _probe_geo_endpoints(proxy, timeout)
+    except (httpx.InvalidURL, ImportError, OSError, ValueError) as exc:
+        probes = []
+        setup_error = f"探测未启动（{type(exc).__name__}）"
+
+    records = [probe.record for probe in probes if probe.record is not None]
+    https_probes = [probe for probe in probes if probe.endpoint.scheme == "https"]
+    https_ok = any(probe.status_code is not None for probe in https_probes) if https_probes else None
+    geo_errors = [
+        f"{probe.endpoint.host}: {probe.error}" for probe in probes if probe.error
+    ]
+    transport_errors = [
+        f"{probe.endpoint.host}: {probe.error}" for probe in https_probes
+        if probe.status_code is None and probe.error
+    ]
+    transport_warning = None
+    if https_ok is None:
+        transport_warning = "https_not_tested"
+        transport_detail = setup_error or "本次未运行 HTTPS 探测"
+    elif https_ok is False:
+        transport_warning = "https_connect_failed"
+        transport_detail = "HTTPS 探测端点均未返回响应"
+    elif transport_errors:
+        transport_warning = "https_provider_partial_failure"
+        transport_detail = "部分 HTTPS 探测端点未返回响应"
+    else:
+        transport_detail = "HTTPS 探测端点均已响应"
+
+    data = _consensus_geo_record(records) if records else {}
+    data.update({
+        "ok": bool(records) and https_ok is True,
         "mode": mode,
-        "error": f"全部探测端点失败（{'; '.join(errors)}）",
         "latency_ms": int((time.perf_counter() - t0) * 1000),
-    }
+        "ip_type": _ip_type_label(data.pop("ip_proxy", None),
+                                  data.pop("ip_hosting", None),
+                                  data.pop("ip_mobile", None)),
+        "geo_sources": len(records),
+        "geo_errors": geo_errors,
+        "https_ok": https_ok,
+        "transport_warning": transport_warning,
+        "transport_detail": transport_detail,
+        "transport_errors": transport_errors,
+    })
+    if not data["ok"]:
+        error = (
+            f"{transport_detail}，未取得可用的出口数据"
+            if https_ok is True else transport_detail
+        )
+        data["error"] = f"{error}（{'，'.join(geo_errors)}）" if geo_errors else error
+    return data
 
 
 # 出口属地 → 浏览器 locale：geoip 只对齐时区会造成「属地欧美、语言中文」这类
@@ -249,7 +361,8 @@ async def resolve_exit_geo(proxy: Optional[ProxyConfig],
     cached = _GEO_CACHE.get(key)
     if cached and now - cached[0] < _GEO_CACHE_TTL:
         return dict(cached[1])
-    records, _errors = await _fetch_geo_records(proxy, timeout)
+    probes = await _probe_geo_endpoints(proxy, timeout)
+    records = [probe.record for probe in probes if probe.record is not None]
     geo = dict(empty)
     if records:
         data = _consensus_geo_record(records)

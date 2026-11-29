@@ -66,7 +66,7 @@ from .models import (
     WaitRequest,
     WaitForRequest,
 )
-from .proxy_test import test_proxy
+from .proxy_test import RequestDiagnostics, test_proxy
 from .readiness import run_readiness
 from .risk_presets import PRESET_DOC
 from .scheduler import Scheduler
@@ -1902,8 +1902,8 @@ async def proxy_test(request: Request, body: ProxyTestRequest) -> dict:
 async def proxy_refresh(request: Request) -> dict:
     """调用已配置的代理供应商刷新接口。
 
-    刷新 URL 只在服务端以 Fernet 密文保存；该端点和审计日志只返回目标
-    主机、HTTP 状态和（可选的）代理出口 IP，永远不回传查询参数或响应正文。
+    刷新 URL 只在服务端以 Fernet 密文保存。供应商 HTTP 结果和出口探测
+    分开返回，查询参数、响应正文和异常原文不回传。
     """
     member = require_admin(request)
     url = security.get_proxy_refresh_url()
@@ -1917,55 +1917,85 @@ async def proxy_refresh(request: Request) -> dict:
     async with _proxy_refresh_lock:
         import httpx
 
+        status_code = None
+        response_bytes = None
+        response_warning = None
+        diagnostics = RequestDiagnostics()
         try:
             async with httpx.AsyncClient(
                 trust_env=False,
                 timeout=15,
                 follow_redirects=False,
             ) as client:
-                response = await client.get(normalized)
-            status_code = response.status_code
+                async with client.stream(
+                    "GET", normalized, extensions={"trace": diagnostics.trace},
+                ) as response:
+                    status_code = response.status_code
+                    # 供应商的响应正文可能回显凭据，只记录长度。
+                    size = 0
+                    async for chunk in response.aiter_bytes():
+                        size += len(chunk)
+                    response_bytes = size
         except Exception as exc:
-            error_type = type(exc).__name__
-            audit("proxy.refresh", host, f"请求失败（{error_type}）", "error", member)
-            return ok({
-                "ok": False,
-                "status_code": None,
-                "host": host,
-                "error": f"刷新请求失败（{error_type}）",
-            })
+            error_detail = diagnostics.error_detail(exc)
+            if status_code is None:
+                audit("proxy.refresh", host, f"请求失败：{error_detail}", "error", member)
+                return ok({
+                    "ok": False,
+                    "status_code": None,
+                    "host": host,
+                    "probe_ok": None,
+                    "https_ok": None,
+                    "error": f"刷新请求失败：{error_detail}",
+                })
+            response_warning = f"供应商响应读取异常：{error_detail}"
 
-        succeeded = 200 <= status_code < 300
+        succeeded = 200 <= status_code < 300 and response_warning is None
         result: dict[str, Any] = {
             "ok": succeeded,
             "status_code": status_code,
             "host": host,
-            # 只返回长度，不返回供应商响应正文（正文可能回显凭据）。
-            "response_bytes": len(response.content),
-            "response_summary": "供应商响应成功" if succeeded
-            else f"刷新接口返回 HTTP {status_code}",
+            "response_bytes": response_bytes,
+            "response_summary": f"供应商刷新接口返回 HTTP {status_code}",
+            "probe_ok": None,
+            "https_ok": None,
         }
+        if response_warning:
+            result["response_warning"] = response_warning
         if not succeeded:
-            result["error"] = f"刷新接口返回 HTTP {status_code}"
+            result["error"] = response_warning or f"刷新接口返回 HTTP {status_code}"
 
-        # 供应商刷新后顺手验证当前全局代理的出口；探测失败不影响刷新结果。
-        global_proxy = security.get_global_proxy()
-        if succeeded and global_proxy:
+        if succeeded:
             try:
-                probe = await test_proxy(ProxyConfig.model_validate(global_proxy), timeout=8)
-                if probe.get("ok"):
-                    result.update({
-                        "exit_ip": probe.get("exit_ip"),
-                        "country": probe.get("country"),
-                        "city": probe.get("city"),
-                        "timezone": probe.get("timezone"),
-                    })
+                global_proxy = security.get_global_proxy()
+                if global_proxy:
+                    probe = await test_proxy(ProxyConfig.model_validate(global_proxy), timeout=8)
+                    for key in (
+                        "exit_ip", "country", "city", "timezone", "ip_type",
+                        "geo_sources", "geo_errors", "https_ok", "transport_warning",
+                        "transport_detail", "transport_errors",
+                    ):
+                        result[key] = probe.get(key)
+                    result["probe_ok"] = probe["ok"]
+                    if not probe["ok"]:
+                        result["probe_error"] = probe["error"]
+                    if probe.get("ip_type") == "机房/数据中心（风控高风险）":
+                        result["proxy_warning"] = "本次探测将出口归类为机房/数据中心"
                 else:
-                    result["probe_error"] = "出口探测失败"
+                    result["transport_detail"] = "未配置全局代理，本次未探测出口"
             except Exception as exc:
-                result["probe_error"] = f"出口探测失败（{type(exc).__name__}）"
+                result["probe_ok"] = False
+                result["transport_warning"] = "https_not_tested"
+                result["transport_detail"] = "本次未完成 HTTPS 探测"
+                result["probe_error"] = f"出口探测异常（{type(exc).__name__}）"
 
-        detail = f"HTTP {status_code}，出口 {result.get('exit_ip') or '未探测'}"
+        if result.get("exit_ip"):
+            exit_status = f"出口 {result['exit_ip']}"
+        elif result["probe_ok"] is None:
+            exit_status = "出口未探测"
+        else:
+            exit_status = "未取得出口数据"
+        detail = f"HTTP {status_code}，{exit_status}"
         audit("proxy.refresh", host, detail, "ok" if succeeded else "error", member)
         return ok(result)
 

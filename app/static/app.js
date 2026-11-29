@@ -39,12 +39,12 @@ async function api(method, path, body, retry = true) {
 }
 
 let toastTimer = null;
-function toast(msg, type = "ok") {
+function toast(msg, type = "ok", duration = 3600) {
   const el = $("#toast");
   el.textContent = msg;
   el.className = `toast ${type}`;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add("hidden"), 3600);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), duration);
 }
 
 function esc(s) {
@@ -328,7 +328,8 @@ async function runReadiness(id) {
     const r = await api("POST", `/profiles/${id}/readiness`);
     const statusIcon = { pass: '<span class="pill ok">✔ 通过</span>',
                          warn: '<span class="pill warn">⚠ 建议</span>',
-                         fail: '<span class="pill err">✘ 风险</span>' };
+                         fail: '<span class="pill err">✘ 风险</span>',
+                         skip: '<span class="pill muted">未检测</span>' };
     const verdictColor = { ready: "var(--ok)", needs_work: "var(--warn)", danger: "var(--danger)" };
     const verdictPill = { ready: "success", needs_work: "warn", danger: "failed" };
     const login = r.login_readiness || null;
@@ -353,7 +354,9 @@ async function runReadiness(id) {
                    media_devices: "媒体设备", webgpu: "WebGPU", adblock_active: "广告拦截",
                    plugins_sane: "插件列表", hw_sane: "硬件参数", turnstile_reachable: "验证域可达",
                    ua_consistency: "UA 交叉一致性", mobile_surface: "移动触控面",
+                   https_transport: "HTTPS 探测",
                    storage_ready: "登录存储能力", auth_surface: "OAuth 登录能力面",
+                   android_integrity: "Android 设备完整性",
                    proxy_path_consistency: "代理出口一致性",
                    profile_continuity: "环境连续性",
                    emulation_channel: "移动仿真通道", headless_mode: "启动模式"}[c.id] || c.id}</b></td>
@@ -808,6 +811,25 @@ $("#btnDoImport").addEventListener("click", async () => {
 
 /* ------------------------------------------------ 代理测试 */
 
+function proxyProbeFeedback(r) {
+  const geoLabel = [r.country, r.city, r.timezone].filter(Boolean).join(" · ");
+  const parts = [];
+  if (r.exit_ip) parts.push(`探测出口 ${r.exit_ip}${geoLabel ? `（${geoLabel}）` : ""}`);
+  const geoErrors = r.geo_errors || [];
+  if (r.ok) {
+    if (r.transport_detail) parts.push(r.transport_detail);
+    if (geoErrors.length) parts.push(`GeoIP ${geoErrors.join("，")}`);
+  } else {
+    parts.push(r.error || r.transport_detail || "出口探测未完成");
+  }
+  if (typeof r.latency_ms === "number") parts.push(`耗时 ${r.latency_ms} ms`);
+
+  let type = "ok";
+  if (r.https_ok === false || (!r.ok && r.https_ok === undefined)) type = "err";
+  else if (!r.ok || r.transport_warning || geoErrors.length) type = "warn";
+  return { detail: parts.join("。"), type };
+}
+
 async function testProxyFromForm() {
   const f = $("#profileForm");
   const host = f.proxy_host.value.trim();
@@ -823,10 +845,9 @@ async function testProxyFromForm() {
         password: f.proxy_password.value || null,
       },
     });
-    if (r.ok) {
-      box.textContent = `✔ 出口 ${r.exit_ip}（${r.country} ${r.city}，${r.timezone}）延迟 ${r.latency_ms}ms`;
-      box.className = "proxy-result good";
-    } else { box.textContent = `✘ ${r.error}`; box.className = "proxy-result bad"; }
+    const { detail, type } = proxyProbeFeedback(r);
+    box.textContent = detail;
+    box.className = `proxy-result ${({ ok: "good", warn: "warn", err: "bad" })[type]}`;
   } catch (e) { box.textContent = `✘ ${e.message}`; box.className = "proxy-result bad"; }
 }
 
@@ -835,8 +856,8 @@ $("#btnProxyTest").addEventListener("click", async () => {
   toast("直连测试中…");
   try {
     const r = await api("POST", "/proxy/test", { proxy: null });
-    if (r.ok) toast(`当前直连出口：${r.exit_ip}（${r.country} ${r.city}）`);
-    else toast(`直连测试失败：${r.error}`, "err");
+    const { detail, type } = proxyProbeFeedback(r);
+    toast(`直连测试 · ${detail}`, type, 6500);
   } catch (e) { toast(`测试失败：${e.message}`, "err"); }
 });
 
@@ -845,20 +866,43 @@ $("#btnProxyRefresh").addEventListener("click", async () => {
   if (btn.disabled) return;
   const running = profiles.filter((p) => p.running).length;
   if (running && !confirm(
-    `当前有 ${running} 个环境正在运行。刷新会改变代理出口，可能打断登录会话；` +
-    "确认刷新并在完成后重启环境？"
+    `当前有 ${running} 个环境正在运行。刷新代理可能中断连接。确认现在刷新？`
   )) return;
   btn.disabled = true;
   btn.classList.add("spinning");
   toast("刷新代理中…");
   try {
     const r = await api("POST", "/proxy/refresh");
-    if (!r.ok) {
-      toast(`刷新失败：${r.error || `HTTP ${r.status_code ?? "未知"}`}`, "err");
+    if (r.status_code == null) {
+      toast(r.error || "刷新接口未返回响应", "err", 6500);
       return;
     }
-    const exit = r.exit_ip ? `，当前出口 ${r.exit_ip}` : "";
-    toast(`代理已刷新（HTTP ${r.status_code}${exit}）。首次体检可能记录出口变化；运行中的环境需重启，注册期间不要重复刷新`);
+    const parts = [`供应商刷新接口返回 HTTP ${r.status_code}`];
+    if (r.response_warning) parts.push(r.response_warning);
+    let type = !r.ok ? "err" : r.response_warning ? "warn" : "ok";
+    if (r.ok) {
+      if (typeof r.probe_ok === "boolean" || (r.probe_ok === undefined && r.exit_ip)) {
+        const { detail, type: probeType } = proxyProbeFeedback({
+          ...r, ok: r.probe_ok ?? true, error: r.probe_error,
+        });
+        parts.push(detail);
+        if (probeType !== "ok") type = "warn";
+      } else if (r.probe_error) {
+        parts.push(r.probe_error);
+        type = "warn";
+      } else if (r.transport_detail) {
+        parts.push(r.transport_detail);
+      }
+      if (r.proxy_warning) {
+        parts.push(r.proxy_warning);
+        type = "warn";
+      } else if (r.ip_type) {
+        parts.push(`出口类型 ${r.ip_type}`);
+      }
+    } else {
+      parts.push("本次未探测出口");
+    }
+    toast(parts.join("。"), type, 6500);
   } catch (e) { toast(`刷新失败：${e.message}`, "err"); }
   finally {
     btn.disabled = false;
