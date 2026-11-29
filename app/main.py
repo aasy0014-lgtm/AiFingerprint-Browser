@@ -25,7 +25,8 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import db, matrix, pairing, pw_server, security, sync, transfer
-from .kernels import camoufox_kernel, chromium_kernel, fp_chromium_kernel
+from .kernels import (camoufox_kernel, chromium_kernel, fp_chromium_kernel,
+                      webkit_kernel)
 from .config import (APP_NAME, BASE_DIR, DATA_DIR, DETECT_LINKS, PHASE,
                      PROFILE_ROOT, PROXY_REFRESH_ALLOWED_HOSTS, ROLE_ADMIN,
                      ROLE_OPERATOR, VERSION)
@@ -309,16 +310,26 @@ def _check_kernel_available(kernel: str) -> None:
         raise ApiError(400, fp_chromium_kernel.is_available()[1])
     if kernel == "chromium" and not chromium_kernel.is_available()[0]:
         raise ApiError(400, chromium_kernel.is_available()[1])
+    if kernel == "webkit" and not webkit_kernel.is_available()[0]:
+        raise ApiError(400, webkit_kernel.is_available()[1])
 
 
 def _check_mobile_target(kernel: str, target_os: str) -> None:
-    """移动端目标 OS（android/ios）目前仅 fp-chromium 内核支持（CDP 设备仿真）。
+    """移动端目标 OS 只在能真正仿真该平台的核上放行。
+
+    - Android：仅 fp-chromium（CDP 设备仿真）。WebKit 内核伪装 Android
+      Chrome 会在 `window.chrome`、UA-CH、Blink 独有接口上立刻穿帮。
+    - iOS：fp-chromium 或 webkit。webkit 内核是真 WebKit 引擎，Safari 的
+      JS 面/媒体/字体/CSS 天然同源；fp-chromium 保留给需要 CDP 传感器流
+      或输入代理的场景。
 
     camoufox/chromium 内核无法伪装移动端：放行只会创建出启动必然失败
     （内核参数不支持）或呈现桌面指纹穿帮的环境，这里在入口处直接拒绝。
     """
-    if target_os in ("android", "ios") and kernel != "fp-chromium":
-        raise ApiError(400, "移动端目标 OS（android/ios）仅支持 fp-chromium 内核")
+    if target_os == "android" and kernel != "fp-chromium":
+        raise ApiError(400, "Android 目标 OS 仅支持 fp-chromium 内核")
+    if target_os == "ios" and kernel not in ("fp-chromium", "webkit"):
+        raise ApiError(400, "iOS 目标 OS 仅支持 fp-chromium 或 webkit 内核")
 
 
 def _check_mobile_manufacturer(target_os: str, manufacturer: Optional[str]) -> None:
@@ -414,6 +425,7 @@ async def status() -> dict:
     cf_ok, cf_path = camoufox_kernel.is_available()
     ch_ok, ch_path = chromium_kernel.is_available()
     fp_ok, fp_path = fp_chromium_kernel.is_available()
+    wk_ok, wk_path = webkit_kernel.is_available()
     settings = security.load_settings()
     return ok({
         "app": APP_NAME,
@@ -425,6 +437,8 @@ async def status() -> dict:
             "chromium": {"available": ch_ok, "path": ch_path if ch_ok else None},
             "fp-chromium": {"available": fp_ok, "path": fp_path if fp_ok else None,
                             "error": None if fp_ok else fp_path},
+            "webkit": {"available": wk_ok, "path": wk_path if wk_ok else None,
+                       "error": None if wk_ok else wk_path},
         },
         "security": {"api_key_enabled": settings["api_key_enabled"],
                      "encryption": security.encryption_status()},
@@ -1251,7 +1265,14 @@ async def browser_active(request: Request) -> dict:
 
 @app.get("/api/v1/browser/{profile_id}/endpoint")
 async def browser_endpoint(request: Request, profile_id: str) -> dict:
-    """统一自动化端点：fp-chromium/chromium → CDP ws；camoufox → Playwright Server ws。"""
+    """统一自动化端点：fp-chromium/chromium → CDP ws；camoufox → Playwright Server ws。
+
+    webkit 两者都没有：Playwright 的 launchServer 只接受启动期选项，UA 是
+    context 选项、init script 更是根本没有入口，因此即便起一个 Server，
+    外部每 `newContext()` 拿到的都是**裸的桌面 WebKit**（MacIntel UA、无触控、
+    无 834×1210 视口），比不接还糟——那是可被判假的泄漏面。所以这里明确拒绝，
+    把调用方引到两条真能保持一致的路：本服务的通用页面接口，或 fp-chromium 内核。
+    """
     p = db.get_profile(profile_id)
     if not p:
         raise ApiError(404, "环境不存在")
@@ -1267,6 +1288,12 @@ async def browser_endpoint(request: Request, profile_id: str) -> dict:
             "debug_port": inst.info.get("debug_port"),
             "connect_hint": "playwright.chromium.connect_over_cdp(ws_endpoint)",
         })
+    if p["kernel"] == "webkit":
+        raise ApiError(409, "webkit 内核无外部自动化端点（既无 CDP，也不提供 Playwright "
+                            "Server：Server 只收启动期选项，无法带出 UA/视口/触控等 context 级"
+                            "仿真，连上去是裸 WebKit）。请改用本服务的页面接口"
+                            "（/browser/{id}/navigate|evaluate|click|…），"
+                            "或需要 CDP 直连时改用 fp-chromium 内核")
     info = pw_server.get_info(profile_id)
     if not info:
         raise ApiError(404, "Playwright Server 未运行；POST /browser/{id}/playwright-server 启动")
@@ -1281,6 +1308,10 @@ async def start_playwright_server(request: Request, profile_id: str,
     if not p:
         raise ApiError(404, "环境不存在")
     require_profile_access(request, p)
+    if p["kernel"] == "webkit":
+        raise ApiError(409, "webkit 内核不提供 Playwright Server（Server 只收启动期选项，"
+                            "带不出 UA/视口/触控等 context 级仿真，连上是裸 WebKit）。"
+                            "请改用本服务的页面接口")
     if p["kernel"] != "camoufox":
         raise ApiError(409, "该内核无需 Playwright Server：启动环境后用 /browser/{id}/endpoint "
                             "获取 CDP 端点，以 connect_over_cdp 直连")
@@ -1363,7 +1394,7 @@ async def _require_context(request: Request, profile_id: str):
 
 
 def _require_page(request: Request, profile_id: str):
-    """向后兼容：仅 camoufox 内核的简单场景（navigate/screenshot/evaluate）。"""
+    """向后兼容：仅持有常驻 page 引用的内核（camoufox / webkit）可用。"""
     if not manager.is_running(profile_id):
         raise ApiError(404, "该环境未在运行")
     p = db.get_profile(profile_id)
@@ -1371,7 +1402,7 @@ def _require_page(request: Request, profile_id: str):
         require_profile_access(request, p)
     inst = manager.get_instance(profile_id)
     if not inst or inst.page is None:
-        raise ApiError(409, "该内核不支持直接页面控制（仅 camoufox）；请使用新增的通用页面交互接口")
+        raise ApiError(409, "该内核不支持直接页面控制（仅 camoufox / webkit）；请使用新增的通用页面交互接口")
     return inst
 
 

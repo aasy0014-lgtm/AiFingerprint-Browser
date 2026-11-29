@@ -26,10 +26,11 @@ def _ensure_kernel_available(kernel: str) -> None:
     与创建/改配环境（main._check_kernel_available）保持同一不变量；
     导入与整机恢复都必须经过这里。
     """
-    from .kernels import camoufox_kernel, chromium_kernel, fp_chromium_kernel
+    from .kernels import (camoufox_kernel, chromium_kernel, fp_chromium_kernel,
+                          webkit_kernel)
 
     mods = {"camoufox": camoufox_kernel, "chromium": chromium_kernel,
-            "fp-chromium": fp_chromium_kernel}
+            "fp-chromium": fp_chromium_kernel, "webkit": webkit_kernel}
     mod = mods.get(kernel)
     if mod is None:
         raise ValueError(f"未知内核: {kernel}")

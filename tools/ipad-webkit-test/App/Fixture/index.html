@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' file:; script-src 'self' file:; base-uri 'none'; form-action 'none'">
+    <title>WebKit 兼容性测试</title>
+    <link rel="stylesheet" href="fixture.css">
+    <script src="fixture.js" defer></script>
+</head>
+<body>
+    <div id="safe-area-probe" aria-hidden="true"></div>
+    <main class="workbench">
+        <header class="page-header">
+            <div>
+                <h1>WebKit 兼容性测试</h1>
+                <p>旋转 iPad 或调整窗口大小，观察视口和安全区的变化。</p>
+            </div>
+            <button id="viewport-fit" type="button" aria-pressed="true">边到边布局 <code>cover</code></button>
+        </header>
+
+        <div class="panels">
+            <section class="panel" aria-labelledby="layout-title">
+                <h2 id="layout-title">视口与安全区</h2>
+                <dl class="readouts">
+                    <div><dt>布局视口</dt><dd id="layout-viewport">—</dd></div>
+                    <div><dt>可见视口</dt><dd id="visual-viewport">—</dd></div>
+                    <div><dt>横向溢出</dt><dd id="horizontal-overflow">—</dd></div>
+                </dl>
+                <dl class="insets" aria-label="CSS 安全区">
+                    <div><dt>上</dt><dd id="inset-top">—</dd></div>
+                    <div><dt>右</dt><dd id="inset-right">—</dd></div>
+                    <div><dt>下</dt><dd id="inset-bottom">—</dd></div>
+                    <div><dt>左</dt><dd id="inset-left">—</dd></div>
+                </dl>
+            </section>
+
+            <section class="panel" aria-labelledby="input-title">
+                <h2 id="input-title">触控与键盘</h2>
+                <button id="tap-target" class="tap-target" type="button">轻点这里</button>
+                <div class="counts" aria-live="polite">
+                    <span>触摸 <strong id="touch-count">0</strong></span>
+                    <span>按钮激活 <strong id="click-count">0</strong></span>
+                </div>
+                <label for="keyboard-input">键盘测试</label>
+                <input id="keyboard-input" type="text" placeholder="输入文字，观察可见视口" autocomplete="off">
+            </section>
+
+            <section class="panel scroll-panel" aria-labelledby="scroll-title">
+                <div class="scroll-header">
+                    <h2 id="scroll-title">滚动测试</h2>
+                    <p>分别滑动测试框内和框外，比较下方偏移。</p>
+                </div>
+                <dl class="readouts scroll-readouts">
+                    <div><dt>测试框</dt><dd id="nested-offset">0 px</dd></div>
+                    <div><dt>整个页面</dt><dd id="page-offset">0 px</dd></div>
+                </dl>
+                <div id="scroll-box" class="scroll-box" role="region" aria-label="独立滚动测试框" tabindex="0">
+                    <div class="scroll-track">
+                        <span>起点</span>
+                        <span>终点</span>
+                    </div>
+                </div>
+            </section>
+        </div>
+
+        <footer class="page-end">
+            <span>页面底部</span>
+            <button id="back-to-top" type="button">回到顶部</button>
+        </footer>
+    </main>
+</body>
+</html>

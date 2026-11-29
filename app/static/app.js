@@ -103,11 +103,12 @@ async function loadStatus() {
     badge("Camoufox", s.kernels.camoufox.available),
     badge("fp-chromium", s.kernels["fp-chromium"].available),
     badge("Chromium", s.kernels.chromium.available),
+    badge("WebKit", s.kernels.webkit?.available),
     s.security.api_key_enabled ? '<span class="badge ok">API Key ✔</span>' : "",
     s.sync.server_enabled ? '<span class="badge ok">同步服务器 ✔</span>' : "",
   ].join("");
   $("#runningCount").textContent = `${profiles.filter((p) => p.running).length} 个环境运行中`;
-  const kernelList = [s.kernels.camoufox, s.kernels["fp-chromium"], s.kernels.chromium];
+  const kernelList = [s.kernels.camoufox, s.kernels["fp-chromium"], s.kernels.chromium, s.kernels.webkit];
   const availableKernels = kernelList.filter((k) => k && k.available).length;
   const healthEl = $("#serviceHealth");
   const healthText = $("#headerHealthText");
@@ -115,20 +116,26 @@ async function loadStatus() {
     const healthy = s.kernel_health?.status === "ok";
     healthEl.classList.toggle("is-warn", !healthy);
     healthText.textContent = healthy
-      ? `服务在线 · ${availableKernels}/3 个内核可用`
+      ? `服务在线 · ${availableKernels}/4 个内核可用`
       : `服务在线 · ${s.kernel_health?.note || "内核需要关注"}`;
   }
   $("#aboutBox").innerHTML = `
     <div class="item"><div class="k">版本</div><div class="v">v${esc(s.version)}（Phase ${s.phase}）</div></div>
     <div class="item"><div class="k">Camoufox 内核</div><div class="v">${s.kernels.camoufox.available ? "已安装 ✔" : "未安装"}</div></div>
-    <div class="item"><div class="k">fp-chromium 内核</div><div class="v">${s.kernels["fp-chromium"].available ? "已安装 ✔" : "未安装"}</div></div>`;
+    <div class="item"><div class="k">fp-chromium 内核</div><div class="v">${s.kernels["fp-chromium"].available ? "已安装 ✔" : "未安装"}</div></div>
+    <div class="item"><div class="k">WebKit 内核</div><div class="v">${s.kernels.webkit?.available ? "已安装 ✔" : "未安装"}</div></div>`;
   const fpErr = s.kernels["fp-chromium"].error;
+  const wkErr = s.kernels.webkit?.error;
   $("#kernelGuide").innerHTML = `
     <b>fp-chromium</b>（真实 Chromium 指纹伪装 + CDP 自动化）：
     ${s.kernels["fp-chromium"].available
       ? `已安装：<span class="mono">${esc(s.kernels["fp-chromium"].path)}</span>`
       : `从 <a href="https://github.com/adryfish/fingerprint-chromium/releases" target="_blank" style="color:var(--primary)">GitHub Releases</a> 下载 Windows 版并解压，
          设置环境变量 <code>FPWB_FPCHROMIUM</code> 指向 chrome.exe，或放入项目的 <code>tools/fp-chromium/</code> 目录后重启服务。`}
+    <br><b>WebKit</b>（真 WebKit 引擎，iOS 指纹的正解）：
+    ${s.kernels.webkit?.available
+      ? `已安装：<span class="mono">${esc(s.kernels.webkit.path)}</span>`
+      : `运行 <code>python -m playwright install webkit</code> 安装。${wkErr ? `（${esc(wkErr)}）` : ""}`}
     <br><b>Camoufox</b> 未安装时运行 <code>python -m camoufox fetch</code>。`;
 }
 
@@ -360,9 +367,24 @@ async function runReadiness(id) {
 
 /* ------------------------------------------------ 环境表单 */
 
-/* 移动端目标 OS（android/ios）仅 fp-chromium 内核支持（CDP 设备仿真）：
-   选中移动端时自动切换内核、显示机型品牌选择器（真实机型库），
-   指纹模式 preset/generate 均可用（均为真实机型数据） */
+/* 移动端目标 OS 的内核约束（与后端 models._mobile_kernel_pairing 同口径）：
+   - android：仅 fp-chromium（WebKit 引擎扮 Android Chrome 会在 window.chrome、
+     UA-CH、Blink 独有接口上立刻穿帮）
+   - ios：fp-chromium 或 webkit；webkit 是真 WebKit 引擎，Safari 的 JS 面/媒体/
+     字体/CSS 天然同源，是 iOS 的正解，故选中 iOS 时默认切到它 */
+function allowedMobileKernels(os) {
+  return os === "ios" ? ["fp-chromium", "webkit"] : ["fp-chromium"];
+}
+
+/* 移动端目标 OS 下的内核兜底：当前内核不合法时切到该 OS 的首选内核。
+   返回是否发生了切换（调用方决定是否提示）。 */
+function enforceMobileKernel(os) {
+  const allowed = allowedMobileKernels(os);
+  const cur = $("#kernelSelect").value;
+  if (allowed.includes(cur)) return false;
+  $("#kernelSelect").value = allowed[0];
+  return true;
+}
 function isMobileTargetOs() {
   return ["android", "ios"].includes($("#targetOsSelect").value);
 }
@@ -511,7 +533,7 @@ async function syncMobileOptionState(restoreBrand, restoreBrowser, restoreModel,
     syncMobileDesktopState();
     return;
   }
-  if (f.kernel.value !== "fp-chromium") f.kernel.value = "fp-chromium";
+  enforceMobileKernel(ios ? "ios" : "android");
   if (typeof restoreBrowser === "string" && ios) {
     $("#mobileBrowserSelect").value = restoreBrowser;
   } else if (!ios) {
@@ -659,9 +681,11 @@ $("#mobileDesktopCheck").addEventListener("change", () => {
   desktopUserChoice = $("#mobileDesktopCheck").checked;
 });
 $("#kernelSelect").addEventListener("change", () => {
-  if (isMobileTargetOs() && $("#profileForm").kernel.value !== "fp-chromium") {
-    $("#kernelSelect").value = "fp-chromium";
-    toast("移动端目标 OS 仅支持 fp-chromium 内核");
+  const os = $("#targetOsSelect").value;
+  if (!isMobileTargetOs()) return;
+  if (enforceMobileKernel(os)) {
+    toast(os === "ios" ? "iOS 目标 OS 仅支持 fp-chromium 或 webkit 内核"
+                       : "Android 目标 OS 仅支持 fp-chromium 内核");
   }
 });
 

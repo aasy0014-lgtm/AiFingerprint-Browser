@@ -17,6 +17,12 @@ __pycache__/
 # 浏览器内核二进制（体积大，按文档/脚本自行安装；install_fpchromium.sh 会自动下载）
 tools/fp-chromium/
 
+# tools/ 下的真机/内核测试壳：源码入库，编译产物与 Xcode 用户态不入库
+tools/macos-webkit-test/.build/
+tools/ipad-webkit-test/**/xcuserdata/
+*.xcuserstate
+.build/
+
 # 真机采集：自签证书与手机回传的读数（含真实设备信息，不入库）
 .probe-certs/
 phone_probe.json
@@ -28,3 +34,6 @@ server.err.log
 
 # 系统/编辑器生成物
 .DS_Store
+
+# 仓库根目录的误建库（真实库在 /data/ 下）
+/fpworkbench.db

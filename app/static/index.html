@@ -156,7 +156,8 @@
 
       <div class="tips">
         camoufox = Firefox 定制内核（C++ 层指纹伪装，推荐）· fp-chromium = Chromium 定制（伪装 + CDP 直连）·
-        chromium = 系统浏览器（无伪装，仅调试）。指纹模式：合成生成（无限组合）或 真实预设（真实设备库）。
+        webkit = 真 WebKit 引擎（iOS 指纹正解，仅 iOS 目标）· chromium = 系统浏览器（无伪装，仅调试）。
+        指纹模式：合成生成（无限组合）或 真实预设（真实设备库）。
         每个环境指纹创建后固定，重启不变；「体检」可实测风控一致性。
       </div>
 
@@ -475,6 +476,7 @@
           <select name="kernel" id="kernelSelect">
             <option value="camoufox">camoufox（推荐，Firefox 定制，指纹伪装）</option>
             <option value="fp-chromium">fp-chromium（Chromium 定制，伪装+CDP）</option>
+            <option value="webkit">webkit（真 WebKit 引擎，iOS 指纹正解）</option>
             <option value="chromium">chromium（系统浏览器，无伪装，调试用）</option>
           </select>
         </label>
@@ -486,7 +488,7 @@
             <option value="android">Android（移动端仿真）</option>
             <option value="ios">iOS（移动端仿真）</option>
           </select>
-          <small class="muted" id="mobileHint" style="display:none">移动端仅支持 fp-chromium 内核（已自动切换）；指纹基于真实机型库生成（屏幕 / DPR / GPU / UA-CH / 系统版本均按真机参数）</small>
+          <small class="muted" id="mobileHint" style="display:none">移动端仿真按内核分路：<b>webkit</b> 跑真 WebKit 引擎（Safari 的 JS 面/媒体/字体/CSS 天然同源，iOS 的正解）；<b>fp-chromium</b> 走 Chromium/Blink + CDP 设备仿真。屏幕、DPR 等参数按所选机型配置。</small>
         </label>
         <label id="mobileBrandWrap" style="display:none">机型品牌（移动端）
           <select name="manufacturer" id="mobileBrandSelect">
@@ -501,8 +503,8 @@
         </label>
         <label id="mobileBrowserWrap" style="display:none">浏览器口径（iOS）
           <select name="browser" id="mobileBrowserSelect">
-            <option value="safari">Safari（默认）</option>
-            <option value="chrome_ios">Chrome（CriOS，补齐 __gCrWeb 检测面）</option>
+            <option value="safari">Safari 兼容配置（默认，Chromium 内核）</option>
+            <option value="chrome_ios">Chrome / CriOS 兼容配置（Chromium 内核）</option>
           </select>
         </label>
         <label id="mobileVersionWrap" style="display:none">系统版本（移动端）

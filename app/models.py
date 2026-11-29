@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field, model_validator
 
 ProxyScheme = Literal["http", "https", "socks4", "socks5"]
 TargetOS = Literal["windows", "macos", "linux", "android", "ios"]
-KernelName = Literal["camoufox", "chromium", "fp-chromium"]
+KernelName = Literal["camoufox", "chromium", "fp-chromium", "webkit"]
 # 移动端浏览器口径：Android 恒为 chrome；iOS 为 safari / chrome_ios（CriOS）
 MobileBrowser = Literal["chrome", "safari", "chrome_ios"]
 # 指纹模式：generate=BrowserForge 合成；preset=真实设备预设库
@@ -97,13 +97,23 @@ class ProfileCreate(BaseModel):
 
     @model_validator(mode="after")
     def _mobile_kernel_pairing(self):
-        """移动端只在 fp-chromium 上成立（CDP 设备仿真）。
+        """移动端只在能真正仿真该平台的核上成立。
+
+        - Android：只有 fp-chromium（CDP 设备仿真）。WebKit 内核是 WebKit
+          引擎，伪装成 Android Chrome 会立刻在 `window.chrome`、UA-CH、
+          Blink 独有接口上穿帮。
+        - iOS：fp-chromium 或 webkit。webkit 内核跑的是真 WebKit 引擎，
+          Safari 的 JS 面/媒体/字体/CSS 天然同源，是 iOS 的正解；fp-chromium
+          仍保留给需要 CDP 传感器流（`Emulation.setSensorOverrideEnabled`）
+          或输入代理的场景。
 
         入口层（main._check_mobile_target）已有同名校验；放在模型里是为了让
         MCP / 脚本等绕过 HTTP 的调用方也在构造对象时失败，而不是等到启动。
         """
-        if self.target_os in ("android", "ios") and self.kernel != "fp-chromium":
-            raise ValueError("移动端目标 OS（android/ios）仅支持 fp-chromium 内核")
+        if self.target_os == "ios" and self.kernel not in ("fp-chromium", "webkit"):
+            raise ValueError("iOS 目标 OS 仅支持 fp-chromium 或 webkit 内核")
+        if self.target_os == "android" and self.kernel != "fp-chromium":
+            raise ValueError("Android 目标 OS 仅支持 fp-chromium 内核")
         if self.target_os == "android" and self.browser not in (None, "chrome"):
             raise ValueError(f"Android 端浏览器口径仅支持 chrome（收到 {self.browser}）")
         return self

@@ -1,0 +1,208 @@
+:root {
+    color-scheme: light dark;
+    font-family: system-ui, -apple-system, sans-serif;
+    --paper: #f3f6f4;
+    --panel: #ffffff;
+    --text: #172725;
+    --muted: #4d655f;
+    --line: #d0ded8;
+    --accent: #145c4e;
+    --accent-text: #ffffff;
+    --highlight: #e6f2ee;
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-right: env(safe-area-inset-right, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+    --safe-left: env(safe-area-inset-left, 0px);
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --paper: #10201d;
+        --panel: #192b27;
+        --text: #edf6f2;
+        --muted: #b1ccc3;
+        --line: #3c5a51;
+        --accent: #9be1ce;
+        --accent-text: #102820;
+        --highlight: #253f37;
+    }
+}
+
+* { box-sizing: border-box; }
+
+body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--text);
+    line-height: 1.55;
+}
+
+button, input {
+    font: inherit;
+    color: inherit;
+    border-radius: .75rem;
+    min-height: 2.75rem;
+}
+
+button {
+    padding: .55rem .85rem;
+    background: var(--panel);
+    border: 1px solid var(--line);
+}
+
+button:focus-visible, input:focus-visible, .scroll-box:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+}
+
+h1, h2, p, dl, dd { margin: 0; }
+
+h1 {
+    font-size: clamp(1.65rem, 4vw, 2.8rem);
+    line-height: 1.18;
+    letter-spacing: -.025em;
+}
+
+h2 { font-size: 1.125rem; }
+p, dt, label { color: var(--muted); }
+dd, .counts strong { font-variant-numeric: tabular-nums; }
+
+#safe-area-probe {
+    position: fixed;
+    visibility: hidden;
+    pointer-events: none;
+    padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
+}
+
+.workbench {
+    display: flex;
+    flex-direction: column;
+    gap: 1.25rem;
+    max-width: 68rem;
+    min-height: calc(100vh + 6rem);
+    min-height: calc(100dvh + 6rem);
+    margin-inline: auto;
+    /* Leave room above the title for iPadOS window controls in either viewport-fit mode. */
+    padding: max(4.25rem, calc(var(--safe-top) + 2.75rem)) max(1rem, var(--safe-right))
+        max(1.25rem, var(--safe-bottom)) max(1rem, var(--safe-left));
+}
+
+.page-header, .scroll-header, .page-end {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: .6rem 1rem;
+}
+
+.page-header p { margin-top: .4rem; }
+
+#viewport-fit[aria-pressed="true"] {
+    background: var(--highlight);
+    border-color: var(--accent);
+}
+
+.panels {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 23rem), 1fr));
+    gap: 1rem;
+}
+
+.panel {
+    min-width: 0;
+    padding: 1.15rem;
+    border: 1px solid var(--line);
+    border-radius: 1rem;
+    background: var(--panel);
+}
+
+.readouts {
+    display: grid;
+    gap: .4rem;
+    margin-top: .7rem;
+}
+
+.readouts div {
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: .125rem .65rem;
+}
+
+.readouts dd { font-weight: 650; }
+
+.insets {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 3.5rem), 1fr));
+    gap: .4rem;
+    margin-top: .9rem;
+}
+
+.insets div {
+    padding: .35rem .5rem;
+    background: var(--highlight);
+    border-radius: .55rem;
+}
+
+.insets dt, .insets dd { font-size: .875rem; }
+
+.tap-target {
+    display: block;
+    width: 100%;
+    margin-block: .7rem .45rem;
+    background: var(--accent);
+    color: var(--accent-text);
+    border-color: transparent;
+    touch-action: manipulation;
+}
+
+.counts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .2rem 1.25rem;
+    margin-bottom: .85rem;
+    color: var(--muted);
+}
+
+.counts strong { color: var(--text); }
+
+#keyboard-input {
+    display: block;
+    width: 100%;
+    margin-top: .25rem;
+    padding: .5rem .65rem;
+    border: 1px solid var(--line);
+    background: var(--panel);
+}
+
+.scroll-panel { grid-column: 1 / -1; }
+.scroll-readouts { margin-bottom: .7rem; }
+
+.scroll-box {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    height: clamp(8rem, 24vh, 13rem);
+    border: 1px solid var(--line);
+    border-radius: .75rem;
+    background: var(--paper);
+}
+
+.scroll-track {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 26rem;
+    padding: .75rem;
+    background: repeating-linear-gradient(
+        to bottom, transparent 0 2.95rem, var(--line) 2.95rem 3rem
+    );
+}
+
+.scroll-track span { width: fit-content; background: var(--paper); }
+
+.page-end {
+    margin-top: auto;
+    padding-top: .9rem;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+}

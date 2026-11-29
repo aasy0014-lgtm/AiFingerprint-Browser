@@ -441,11 +441,12 @@ async def run_readiness(manager: LaunchManager, profile: dict) -> dict:
     try:
         if inst is None:
             raise RuntimeError("浏览器实例不可用（启动失败）")
-        # 按内核选择检查通道：camoufox 用 playwright 上下文；chromium 系用 CDP 新目标页
+        # 按内核选择检查通道：camoufox / webkit 用 playwright 上下文；chromium 系用
+        # CDP 新目标页。webkit 没有 CDP，走与 camoufox 相同的上下文通道。
         # 必须放在 try 内：实例可能是我们刚拉起的，此处报错也要在 finally 里关掉，否则浏览器泄漏
-        if profile["kernel"] == "camoufox":
+        if profile["kernel"] in ("camoufox", "webkit"):
             if inst.context is None:
-                raise RuntimeError("camoufox 实例缺少页面上下文")
+                raise RuntimeError(f"{profile['kernel']} 实例缺少页面上下文")
             page = _CamoufoxPage(inst.context)
         else:
             port = inst.info.get("debug_port")
@@ -479,6 +480,9 @@ async def run_readiness(manager: LaunchManager, profile: dict) -> dict:
                 emu_state = manager.emulation_state(profile["id"])
             if emu_state == "ok":
                 checks.append(_result("emulation_channel", "pass", "移动端仿真通道健康"))
+            elif emu_state == "native":
+                checks.append(_result("emulation_channel", "pass",
+                                      "WebKit 内核：移动端身份由引擎原生落地，无 CDP 通道可断"))
             elif emu_state == "degraded":
                 checks.append(_result("emulation_channel", "fail",
                                       "移动端仿真通道已连接但首屏读数未通过",
@@ -490,7 +494,7 @@ async def run_readiness(manager: LaunchManager, profile: dict) -> dict:
             else:
                 checks.append(_result("emulation_channel", "warn",
                                       "未读取到移动端仿真通道状态",
-                                      "确认目标环境使用 fp-chromium，并在仿真状态为健康后登录"))
+                                      "确认目标环境使用 fp-chromium 或 webkit，并在仿真状态为健康后登录"))
 
         # ---- 网络路径与出口 IP（浏览器网络栈内实测，天然走代理；多端点回退）
         ipinfo: dict = {}

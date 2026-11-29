@@ -169,10 +169,10 @@ class TaskEngine:
             if inst is None:
                 raise RuntimeError("浏览器实例不可用")
 
-            if inst.kernel == "camoufox":
+            if inst.kernel in ("camoufox", "webkit"):
                 context = inst.context
                 if context is None:
-                    raise RuntimeError("camoufox 实例缺少页面上下文")
+                    raise RuntimeError(f"{inst.kernel} 实例缺少页面上下文")
             else:
                 ws = inst.info.get("ws_endpoint")
                 if not ws:

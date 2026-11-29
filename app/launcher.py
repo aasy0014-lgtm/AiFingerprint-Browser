@@ -12,7 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
-from .kernels import camoufox_kernel, chromium_kernel, fp_chromium_kernel
+from .kernels import (camoufox_kernel, chromium_kernel, fp_chromium_kernel,
+                      webkit_kernel)
 from .config import PROFILE_ROOT
 from . import db, security
 from .models import LaunchConfig, ProxyConfig
@@ -102,7 +103,9 @@ class RunningInstance:
     extra: dict = field(default_factory=dict)
 
     def is_alive(self) -> bool:
-        if self.kernel == "camoufox":
+        # camoufox 与 webkit 都是 Playwright 持久化上下文：没有子进程可查
+        # poll()，只能看 context 是否已关闭。
+        if self.kernel in ("camoufox", "webkit"):
             return self.context is not None and not self.context.is_closed()
         return self.process is not None and self.process.poll() is None
 
@@ -152,17 +155,23 @@ class LaunchManager:
         return False
 
     def emulation_state(self, profile_id: str) -> Optional[str]:
-        """移动端仿真通道状态：ok / reconnecting / degraded；None = 非移动端或未运行。
+        """移动端仿真通道状态：ok / reconnecting / degraded / native；None = 非移动端或未运行。
 
         通道断开期间内核会还原全部 CDP 覆盖，已打开页面退化为仅 JS 补丁
         （媒体查询回落宿主值）、新标签页完全裸奔；看门狗会自动重连自愈，
         面板据此提示用户。degraded = 通道在线但首屏读数校验失败
         （maxTouchPoints/pointer 不符），即 F-01 那种「浏览器起来了但一条
         仿真都没挂上」的静默失效形态。
+
+        `native` 是 webkit 内核：引擎本身就是 WebKit，移动端身份由持久化
+        上下文（UA/viewport/touch）+ 启动期 init script 直接落地，没有可
+        断开的常驻 CDP 会话，也就没有「重连/降级」两种状态。
         """
         inst = self._running.get(profile_id)
         if inst is None:
             return None
+        if inst.kernel == "webkit":
+            return "native"
         sess = inst.extra.get("mobile_session")
         if sess is None:
             return None
@@ -208,11 +217,17 @@ class LaunchManager:
             # 起始页；仅改本次运行，不覆盖用户保存的代理与登录存储。
             start_url = normalized_start_url or "about:blank"
             launch = launch.model_copy(update={"start_url": start_url})
-            # 移动端仅 fp-chromium 支持（CDP 设备仿真）：其余内核会把移动端参数
-            # 直接透传给 camoufox 启动参数而报错，这里提前给出明确错误
-            if (profile.get("target_os") in ("android", "ios")
+            # 移动端内核配对：Android 仅 fp-chromium；iOS 为 fp-chromium 或
+            # webkit。其余组合会把移动端参数透传给不支持的启动路径而报错，
+            # 这里提前给出明确错误。
+            _target_os = profile.get("target_os") or ""
+            if (_target_os == "android"
                     and profile["kernel"] != fp_chromium_kernel.KERNEL_NAME):
-                raise LaunchError("移动端目标 OS（android/ios）仅支持 fp-chromium 内核")
+                raise LaunchError("Android 目标 OS 仅支持 fp-chromium 内核")
+            if (_target_os == "ios"
+                    and profile["kernel"] not in (fp_chromium_kernel.KERNEL_NAME,
+                                                  webkit_kernel.KERNEL_NAME)):
+                raise LaunchError("iOS 目标 OS 仅支持 fp-chromium 或 webkit 内核")
             # 环境自身未配代理时，兜底使用全局代理
             proxy_data = profile.get("proxy") or security.get_global_proxy()
             proxy = ProxyConfig(**proxy_data) if proxy_data else None
@@ -223,7 +238,9 @@ class LaunchManager:
                     log.info("代理域名 %s 经 DoH 解析为真实 IP %s", proxy.host, real_ip)
                     proxy = proxy.model_copy(update={"host": real_ip})
 
-            # geoip：出口时区 + 语言对齐（fp-chromium 无原生 geoip）。
+            # geoip：出口时区 + 语言对齐（fp-chromium / webkit 均在启动参数层支持
+            # timezone/locale：前者走 --timezone/--lang + CDP setLocaleOverride，
+            # 后者走 context 的 timezone_id/locale 与 Accept-Language 覆盖）。
             # 显式 timezone/locale 优先；探测结果用于内核 --timezone/--lang 参数
             # 与移动端 CDP 的 Emulation.setTimezoneOverride /
             # setUserAgentOverride.acceptLanguage。只对齐时区会让「属地欧美、
@@ -288,6 +305,29 @@ class LaunchManager:
                         started_at=time.time(),
                         info=result["info"],
                         stop=lambda: camoufox_kernel.stop(result),
+                        page=result["page"],
+                        context=result["context"],
+                    )
+                elif profile["kernel"] == webkit_kernel.KERNEL_NAME:
+                    # WebKit 内核自带 Playwright 生命周期（start 内部建
+                    # async_playwright 并随 context 一起在 stop 里关掉），
+                    # 所以这里不像 camoufox 那样外挂 pw。
+                    result = await webkit_kernel.start(
+                        profile_id=profile_id,
+                        user_data_dir=user_data_dir,
+                        fingerprint_data=profile["fingerprint"],
+                        target_os=profile["target_os"],
+                        proxy=proxy,
+                        launch=launch,
+                        headless=headless,
+                        start_url=start_url,
+                    )
+                    inst = RunningInstance(
+                        profile_id=profile_id,
+                        kernel=webkit_kernel.KERNEL_NAME,
+                        started_at=time.time(),
+                        info=result["info"],
+                        stop=lambda: webkit_kernel.stop(result),
                         page=result["page"],
                         context=result["context"],
                     )
