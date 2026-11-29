@@ -4,11 +4,12 @@
 "两套几乎一样的指纹"（同一 GPU 渲染器 + 屏幕 + UA 组合），平台侧
 只需聚类即可将整个矩阵关联起来。本模块扫描全部环境，输出：
 - 特征分布（OS/GPU/屏幕/内存），识别"指纹聚集"
-- 精确重复组（同一 UA+屏幕+GPU 出现在多个环境）→ 高危
+- 可见签名重复组（同一 UA+屏幕+GPU 出现在多个环境）→ 高危
 - 拥挤度（同一 GPU+屏幕 组合超过阈值）→ 中危
 - 逐环境风险标记与处置建议（重新生成指纹）
 """
 from collections import Counter
+import hashlib
 from typing import Any
 
 from . import db
@@ -33,7 +34,30 @@ def _features(profile: dict) -> dict[str, Any]:
         webgl = bf.get("videoCard") or {}
     
     screen_key = f"{screen.get('width')}x{screen.get('height')}" if screen.get("width") else "未知"
+
+    # Android 的 reduced UA 通常不含机型名；机型只会在 UA-CH 高熵协商
+    # 后出现。因此把机型作为诊断字段单独保留，不并入低熵重复键：即使
+    # 两个档案机型不同，服务端在尚未协商高熵提示时仍可能看到同一可见签名。
+    mobile_extra = (fp.get("fingerprint") or {}).get("mobileExtra") or {}
+    if not mobile_extra:
+        mobile_extra = (fp.get("preset") or {}).get("mobileExtra") or {}
+    device_model = (mobile_extra.get("model") or mobile_extra.get("marketName")
+                    or fp.get("deviceModel") or profile.get("device_model")
+                    or "未知")
     
+    proxy = profile.get("proxy") or {}
+    # Keep the correlation key out of the public report.  A shared sticky
+    # proxy session is still a useful matrix signal, but the proxy username or
+    # password must never be echoed by the management API.
+    proxy_parts = (
+        str(proxy.get("scheme") or ""),
+        str(proxy.get("host") or ""),
+        str(proxy.get("port") or ""),
+        str(proxy.get("username") or ""),
+    )
+    proxy_key = hashlib.sha256("|".join(proxy_parts).encode("utf-8")).hexdigest() \
+        if any(proxy_parts) else None
+
     return {
         "profile_id": profile["id"],
         "name": profile["name"],
@@ -42,6 +66,8 @@ def _features(profile: dict) -> dict[str, Any]:
         "screen": screen_key,
         "gpu": webgl.get("unmaskedRenderer") or webgl.get("renderer") or "未知",
         "hw": nav.get("hardwareConcurrency"),
+        "device_model": str(device_model),
+        "proxy_key": proxy_key,
     }
 
 
@@ -53,7 +79,8 @@ def build_report() -> dict[str, Any]:
         c = Counter(f[key] for f in feats)
         return [{"value": v, "count": n} for v, n in c.most_common()]
 
-    # 精确重复：UA + 屏幕 + GPU 完全一致
+    # 可见签名重复：UA + 屏幕 + GPU 完全一致。这里刻意不并入
+    # UA-CH model，因为旧抓包表明该流程可能尚未协商高熵提示。
     exact_groups: dict[tuple, list[dict]] = {}
     for f in feats:
         exact_groups.setdefault((f["ua"], f["screen"], f["gpu"]), []).append(f)
@@ -87,17 +114,40 @@ def build_report() -> dict[str, Any]:
     crowded_ids = {pid for g in crowded for pid in g["members"]}
     dup_ids = {m["profile_id"] for g in duplicates for m in g["members"]}
 
+    proxy_groups: dict[str, list[dict[str, Any]]] = {}
+    for f in feats:
+        if f.get("proxy_key"):
+            proxy_groups.setdefault(str(f["proxy_key"]), []).append(f)
+    proxy_reuse = [
+        {"size": len(members),
+         "members": [{"profile_id": m["profile_id"], "name": m["name"]}
+                     for m in members]}
+        for members in proxy_groups.values() if len(members) > 1
+    ]
+    proxy_reuse_ids = {m["profile_id"] for g in proxy_reuse for m in g["members"]}
+
     risks = []
     for f in feats:
         if f["profile_id"] in seed_dupe_ids and f["profile_id"] not in dup_ids:
             risks.append({"profile_id": f["profile_id"], "name": f["name"],
-                          "risk": "high", "reason": "噪声种子与其它环境相同（指纹被复制/克隆）"})
+                          "risk": "high", "kind": "seed_duplicate",
+                          "action": "regenerate",
+                          "reason": "噪声种子与其它环境相同（指纹被复制/克隆）"})
         elif f["profile_id"] in dup_ids:
             risks.append({"profile_id": f["profile_id"], "name": f["name"],
-                          "risk": "high", "reason": "与其它环境指纹完全相同（矩阵关联风险）"})
+                          "risk": "high", "kind": "fingerprint_duplicate",
+                          "action": "regenerate",
+                          "reason": "与其它环境共享相同的低熵可见签名（UA + 屏幕 + GPU），服务端可能聚类关联"})
         elif f["profile_id"] in crowded_ids:
             risks.append({"profile_id": f["profile_id"], "name": f["name"],
-                          "risk": "medium", "reason": "GPU+屏幕组合过于拥挤（≥4 个环境共用）"})
+                          "risk": "medium", "kind": "fingerprint_crowded",
+                          "action": "regenerate",
+                          "reason": "GPU+屏幕组合过于拥挤（≥4 个环境共用）"})
+        elif f["profile_id"] in proxy_reuse_ids:
+            risks.append({"profile_id": f["profile_id"], "name": f["name"],
+                          "risk": "medium", "kind": "proxy_reuse",
+                          "action": "edit_proxy",
+                          "reason": "与其它环境复用同一代理会话（出口/会话关联风险）；请为每个环境分配独立且稳定的 session"})
 
     return {
         "total": len(profiles),
@@ -110,6 +160,7 @@ def build_report() -> dict[str, Any]:
         "duplicates": duplicates,
         "seed_duplicates": seed_dupes,
         "crowded": crowded,
+        "proxy_reuse": proxy_reuse,
         "risks": risks,
         "summary": {
             "high": sum(1 for r in risks if r["risk"] == "high"),

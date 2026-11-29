@@ -1794,7 +1794,10 @@ async function loadMatrix() {
       `共 <b>${m.total}</b> 个环境 · <span class="pill ok">健康 ${m.summary.clean}</span> ` +
       `<span class="pill warn">中危 ${m.summary.medium}</span> ` +
       `<span class="pill err">高危 ${m.summary.high}</span>`;
-  $("#btnRegenRisky").style.display = m.risks.length ? "" : "none";
+  // 代理会话复用不能靠重生成指纹修复；只在存在指纹类风险时显示批量
+  // 重生成按钮，避免用户误以为点击后会解除出口/会话关联。
+  const fingerprintRisks = m.risks.filter((r) => r.action === "regenerate");
+  $("#btnRegenRisky").style.display = fingerprintRisks.length ? "" : "none";
 
   const distSection = (title, items) => {
     if (!items.length) return "";
@@ -1817,9 +1820,10 @@ async function loadMatrix() {
   $("#matrixDups").innerHTML = m.duplicates.length
     ? m.duplicates.map((g) => `
       <div class="step-result s-failed">
-        <div class="head"><b>⚠ ${g.size} 个环境指纹完全相同</b></div>
+        <div class="head"><b>⚠ ${g.size} 个环境共享低熵可见签名</b></div>
         <div class="muted" style="margin-top:4px">${esc(g.members.map((x) => x.name).join("、"))}</div>
         <div class="mono muted" style="margin-top:2px;font-size:11px">${esc(g.signature[1])} · ${esc(String(g.signature[2]).slice(0, 60))}</div>
+        <div class="muted" style="margin-top:2px;font-size:11px">机型档案：${esc(g.members.map((x) => x.device_model || "未知").join("、"))}</div>
       </div>`).join("")
     : '<p class="muted" style="margin-bottom:12px">✔ 未发现指纹重复</p>';
 
@@ -1829,7 +1833,9 @@ async function loadMatrix() {
         <td><b>${esc(r.name)}</b></td>
         <td>${r.risk === "high" ? '<span class="pill failed">高危</span>' : '<span class="pill warn">中危</span>'}</td>
         <td class="muted">${esc(r.reason)}</td>
-        <td><button class="btn small primary" data-act="regen">重生成指纹</button></td>
+        <td>${r.action === "edit_proxy"
+          ? '<button class="btn small primary" data-act="edit-proxy">编辑代理</button>'
+          : '<button class="btn small primary" data-act="regen">重生成指纹</button>'}</td>
       </tr>`).join("") + "</tbody></table>"
     : '<p class="muted">✔ 全部环境指纹健康</p>';
 }
@@ -1862,11 +1868,26 @@ async function regenFingerprints(ids) {
 $("#matrixRisks").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-act='regen']");
   if (btn) regenFingerprints([btn.closest("tr").dataset.id]);
+  const proxyBtn = e.target.closest("button[data-act='edit-proxy']");
+  if (proxyBtn) editProxyFromMatrix(proxyBtn.closest("tr").dataset.id);
 });
+
+async function editProxyFromMatrix(id) {
+  try {
+    const p = await api("GET", `/profiles/${id}`);
+    // 代理会话风险要在环境配置里处理；直接打开编辑表单并保留其余指纹/启动项。
+    const envTab = document.querySelector('nav.tabs button[data-tab="env"]');
+    if (envTab) envTab.click();
+    openProfileModal(p);
+    toast("请为该环境配置独立且稳定的代理 session");
+  } catch (e) { toast(`读取环境失败：${e.message}`, "err"); }
+}
 
 $("#btnRegenRisky").addEventListener("click", () => {
   if (!lastMatrix) return;
-  regenFingerprints(lastMatrix.risks.map((r) => r.profile_id));
+  regenFingerprints(lastMatrix.risks
+    .filter((r) => r.action === "regenerate")
+    .map((r) => r.profile_id));
 });
 
 /* ------------------------------------------------ 通用模态/初始化 */
