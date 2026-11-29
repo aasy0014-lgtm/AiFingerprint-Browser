@@ -1301,6 +1301,73 @@ def test_mobile_identity_preserved() -> None:
         tmp.cleanup()
 
 
+def test_webkit_patch_surface() -> None:
+    """F-240：WebKit 内核的补丁面不许留下「一行判据」式的破绽。
+
+    旧实现给每个补丁函数挂**自有** `toString`，三处破绽任一都能一行判定：
+    `Function.prototype.toString.call(fn)` 绕过自有 toString 读出真实源码；
+    `Object.getOwnPropertyNames(fn)` 多出 `toString`；源码是 V8 单行形态而
+    JSC 原生是多行。这里锁住修好后的形态，防止回退。
+    """
+    from app.kernels import webkit_kernel as wk
+
+    spec = {
+        "ua": "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) "
+              "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.5 "
+              "Mobile/15E148 Safari/604.1",
+        "platform": "iPad", "maxTouchPoints": 5,
+        "cssWidth": 834, "cssHeight": 1210, "viewportHeight": 1078, "dpr": 2.0,
+        "safeArea": {"top": 0, "bottom": 25, "left": 0, "right": 0},
+        "safeAreaNoCover": {"top": 0, "bottom": 25, "left": 0, "right": 0},
+        "storageQuotaBytes": 41200000000, "deviceType": "tablet",
+        "naturalLandscape": True, "ios": True,
+        "removeGlobals": ["Notification"],
+        "removeWorkerGlobals": ["PushManager"],
+        "workerAdd": {"globalDrops": ["PushManager"]},
+    }
+    host = wk._build_host_patch(spec)
+    boot = wk._worker_boot_source(spec)
+
+    check("F-240：宿主补丁接管 Function.prototype.toString",
+          "Object.defineProperty(Function.prototype, 'toString'" in host)
+    check("F-240：不再给补丁函数挂自有 toString",
+          "Object.defineProperty(wrapped, 'toString'" not in host
+          and "Object.defineProperty(wrapped, 'toString'" not in boot
+          and "Object.defineProperty(patched, 'toString'" not in host)
+    check("F-240：源码模板是 JSC 多行形态（不是 V8 单行）",
+          "'() {\\n    [native code]\\n}'" in host
+          and "'() {\\n    [native code]\\n}'" in boot
+          and "'() { [native code] }'" not in host
+          and "'() { [native code] }'" not in boot)
+    check("F-240：载体是方法简写（无 prototype、不可构造）",
+          "({ m() { return fn.apply(this, arguments); } }).m" in host
+          and "({ m() { return fn.apply(this, arguments); } }).m" in boot)
+    check("F-240：跨 realm 回退走顶层 Function#toString（不挂额外全局）",
+          "tw.Function.prototype.toString" in host
+          and "__wkTopFts" not in host)
+    check("F-240：Worker 构造器用 Proxy 保形状（不换普通 function）",
+          "new Proxy(OrigWorker, {" in host
+          and "function Worker(url, opts)" not in host)
+    check("F-240：Worker.prototype.constructor 回指代理",
+          "Object.defineProperty(OrigWorker.prototype, 'constructor'" in host)
+    check("F-240：安装哨兵不新增可枚举全局",
+          "__fpwbWKInstalled" not in host)
+    check("F-240：safe-area 两种读法同源（camelCase 与 CSS 名）",
+          "getPropertyValue" in host and "padOf" in host
+          and ".replace(/-/g, '')" in host)
+    check("F-240：罗盘读数存 WeakMap（不落实例自有属性）",
+          "const compass = new WeakMap()" in host
+          and "this.__webkitCompassHeading" not in host)
+    check("F-240：getComputedStyle / CSS.supports 的 length 按真机",
+          "__nativeSrc(wrapped, 'getComputedStyle',\n"
+          "                                          { length: 1 })" in host
+          and "__nativeSrc(function supports() {" in host
+          and "}, 'supports', { length: 1 })" in host)
+    check("F-240：Worker 引导源码里同样接管 toString（本 realm 自足）",
+          "Object.defineProperty(Function.prototype, 'toString'" in boot
+          and "window.top" not in boot)
+
+
 def test_matrix_regen_audit() -> None:
     """矩阵重生成必须把「降档」与「失败」写进审计详情。
 
@@ -1713,6 +1780,7 @@ def main() -> None:
     test_engines_compat()
     test_api_model()
     test_mobile_identity_preserved()
+    test_webkit_patch_surface()
     test_matrix_regen_audit()
     test_probe_sensor_guards()
     test_probe_part_isolation()

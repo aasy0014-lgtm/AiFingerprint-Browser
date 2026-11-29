@@ -129,13 +129,92 @@ def _webkit_executable() -> str:
 # 「是不是被改过」，裸的箭头函数 / 普通 function 一眼假。
 
 _NATIVE_TOSTRING = r"""
-  const __nativeSrc = (fn, name) => {
+  // ---- 原生外观遮罩（F-240） --------------------------------------------
+  //
+  // 旧实现给每个补丁函数挂一个**自有** `toString`，值是一个箭头函数。三处
+  // 破绽，任一都是一行判据：
+  //
+  //   1. `Function.prototype.toString.call(fn)` 绕过自有 `toString`，直接读
+  //      出包装器的真实源码（`function getComputedStyle(el, pseudo) {...}`）。
+  //      检测站用它核对「是不是被改过」，不是用 `String(fn)`。
+  //   2. 原生函数只有 length/name 两个自有属性；带自有 `toString` 的
+  //      `Object.getOwnPropertyNames(fn)` 一眼不同。
+  //   3. 源码模板是 V8 单行形态 `function f() { [native code] }`；JSC 是
+  //      多行 `function f() {\n    [native code]\n}`（实测 WebKit 26.5）。
+  //
+  // 改法照搬 fp-chromium 已跑通的 `__maskNative`（`mobile_cdp_injector.py`）：
+  // 接管 `Function.prototype.toString`，用 WeakMap 登记「伪装函数 → 源码」。
+  // 载体是**方法简写**（无 prototype、不可构造、自有属性恰是 length/name）。
+  // 跨 realm 回退走 `window.top.Function.prototype.toString`——子 frame 读
+  // 主 realm 的函数时命中顶层那份 faked，不需要额外挂任何全局
+  // （实测 `/tmp/wksym/probe2.py`：两级 realm 双向都读作 JSC 多行形态）。
+  // 构造器类走 `asCtor` 保原函数。
+  //
+  // 实测（`/tmp/wkts/probe_mask2.py`，两级 realm）：同 realm / 跨 realm 的
+  // `Function.prototype.toString.call` 与 `String(fn)` 都返回 JSC 多行形态，
+  // `Object.create(fn).toString()` 仍抛 TypeError，`new` 仍不可构造。
+  const __wkMask = (() => {
+    const origFts = Function.prototype.toString;
+    const registry = new WeakMap();
+    // JSC 的访问器源码不带 get/set 前缀（`function webdriver()`），与 V8 的
+    // `function get webdriver()` 不同；Function#name 两侧都是 'get webdriver'。
+    const jscSrc = (n) => 'function ' + String(n).replace(/^(?:get|set)\s+/, '')
+                       + '() {\n    [native code]\n}';
+    const setMeta = (fn, name, len) => {
+      try { Object.defineProperty(fn, 'name', { value: name, configurable: true }); }
+      catch (e) {}
+      if (typeof len === 'number') {
+        try { Object.defineProperty(fn, 'length', { value: len, configurable: true }); }
+        catch (e) {}
+      }
+    };
+    const mask = function (fn, name, opts) {
+      if (typeof fn !== 'function') return fn;
+      opts = opts || {};
+      const src = jscSrc(name);
+      // 原函数也登记：调用方直接持有它（如代理的 construct 目标）时，
+      // `Function.prototype.toString.call` 同样读到原生形态。
+      try { registry.set(fn, src); } catch (e) {}
+      if (opts.asCtor) {
+        setMeta(fn, name, opts.length);
+        return fn;
+      }
+      // 方法简写载体：无 prototype、不可构造，自有属性恰是 length/name。
+      const carrier = ({ m() { return fn.apply(this, arguments); } }).m;
+      setMeta(carrier, name,
+              (typeof opts.length === 'number') ? opts.length : fn.length);
+      try { registry.set(carrier, src); } catch (e) {}
+      return carrier;
+    };
+    const faked = ({ toString() {
+      const v = registry.get(this);
+      if (v !== undefined) return v;
+      // 跨 realm：creepjs 用 phantom iframe（二级）的 Function#toString 读
+      // 主 realm 的函数。两个 realm 各有一份 registry，本 realm 查不到就回退
+      // 顶层 realm 的 faked；顶层对陌生对象同样落回原生实现。
+      try {
+        const tw = window.top;
+        if (tw && tw !== window && tw.Function && tw.Function.prototype) {
+          const t = tw.Function.prototype.toString;
+          if (t !== faked) {
+            const r = t.call(this);
+            if (typeof r === 'string') return r;
+          }
+        }
+      } catch (e) {}
+      return origFts.call(this);
+    } }).toString;
+    setMeta(faked, 'toString', 0);
+    try { registry.set(faked, jscSrc('toString')); } catch (e) {}
     try {
-      const src = 'function ' + name + '() { [native code] }';
-      Object.defineProperty(fn, 'toString', { value: () => src, configurable: true });
+      Object.defineProperty(Function.prototype, 'toString', {
+        value: faked, writable: true, configurable: true, enumerable: false });
     } catch (e) {}
-    return fn;
-  };
+    return mask;
+  })();
+  // 旧调用点的兼容名。语义变了：返回值才是要安装的载体，`fn` 本身保持
+  // 原样（不再被挂自有 toString）。调用方必须使用返回值。
+  const __nativeSrc = (fn, name, opts) => __wkMask(fn, name, opts);
 """
 
 
@@ -187,10 +266,15 @@ def _build_host_patch(spec: dict[str, Any]) -> str:
     }
     return ("(() => {\n"
             "  const S = " + _json.dumps(payload, ensure_ascii=False) + ";\n"
-            "  if (window.__fpwbWKInstalled) return;\n"
-            "  window.__fpwbWKInstalled = true;\n"
+            "  // 幂等哨兵不新增任何全局（旧实现挂了一个可枚举的字符串全局，\n"
+            "  // getOwnPropertyNames(window) 一眼可见，F-240）。改为读两个已\n"
+            "  // 被本脚本改写的读数：两者同时命中说明装过了。未装时 webdriver\n"
+            "  // 为 true、maxTouchPoints 为 0。\n"
+            "  if (navigator.webdriver === false\n"
+            "      && navigator.maxTouchPoints === S.maxTouchPoints) return;\n"
             + _NATIVE_TOSTRING +
             _HOST_PATCH_BODY + "\n"
+            + (_WORKER_WRAP_BODY % _json.dumps(_worker_boot_source(spec))) +
             "})();\n")
 
 
@@ -298,19 +382,35 @@ _HOST_PATCH_BODY = r"""
       if (attr.indexOf('env(safe-area-inset') < 0) return cs;
       const ins = pickInsets() || {};
       const px = (v) => (typeof v === 'number' ? v + 'px' : String(v || '0px'));
+      // camelCase 与 CSS 名两种读法必须同值：只改 paddingBottom 而
+      // getPropertyValue('padding-bottom') 仍返回引擎的 0px，是一行自洽性
+      // 检查就能判假的矛盾（F-240）。
+      const padOf = (k) => {
+        switch (String(k).toLowerCase().replace(/-/g, '')) {
+          case 'paddingtop': return px(ins.top);
+          case 'paddingbottom': return px(ins.bottom);
+          case 'paddingleft': return px(ins.left);
+          case 'paddingright': return px(ins.right);
+        }
+        return undefined;
+      };
+      const gpv = __nativeSrc(function getPropertyValue(n) {
+        const q = padOf(n);
+        return q !== undefined ? q : cs.getPropertyValue(n);
+      }, 'getPropertyValue', { length: 1 });
       return new Proxy(cs, {
         get(t, k) {
-          if (k === 'paddingTop') return px(ins.top);
-          if (k === 'paddingBottom') return px(ins.bottom);
-          if (k === 'paddingLeft') return px(ins.left);
-          if (k === 'paddingRight') return px(ins.right);
+          if (k === 'getPropertyValue') return gpv;
+          const p = (typeof k === 'string') ? padOf(k) : undefined;
+          if (p !== undefined) return p;
           const v = t[k];
           return typeof v === 'function' ? v.bind(t) : v;
         },
       });
     };
-    __nativeSrc(wrapped, 'getComputedStyle');
-    window.getComputedStyle = wrapped;
+    // 真机 getComputedStyle 是 window 上的自有数据属性，length 1。
+    window.getComputedStyle = __nativeSrc(wrapped, 'getComputedStyle',
+                                          { length: 1 });
   }
 
   // ---- 6) 存储配额 ------------------------------------------------------
@@ -326,9 +426,9 @@ _HOST_PATCH_BODY = r"""
           return { quota: S.quota, usage: usage };
         });
       };
-      __nativeSrc(wrapped, 'estimate');
       Object.defineProperty(SM, 'estimate', {
-        value: wrapped, writable: true, enumerable: true, configurable: true,
+        value: __nativeSrc(wrapped, 'estimate', { length: 0 }),
+        writable: true, enumerable: true, configurable: true,
       });
     }
   } catch (e) {}
@@ -367,16 +467,24 @@ _HOST_PATCH_BODY = r"""
       });
     }
 
-    // webkitCompassHeading / webkitCompassAccuracy：真机有、桌面构建无
+    // webkitCompassHeading / webkitCompassAccuracy：真机有、桌面构建无。
+    // 值存在 WeakMap 里，不能写成实例自有属性——真机实例的自有属性只有
+    // isTrusted，多两个 `__webkitCompass*` 是一行判据（F-240）。
+    const compass = new WeakMap();
+    const compassSlot = (el) => {
+      let s = compass.get(el);
+      if (!s) { s = {}; compass.set(el, s); }
+      return s;
+    };
     const addCompass = (name) => {
       if (name in doP) return;
       Object.defineProperty(doP, name, {
         get: __nativeSrc(function () {
-          const v = this['__' + name];
+          const v = compassSlot(this)[name];
           return v === undefined ? null : v;
-        }, 'get ' + name),
-        set: __nativeSrc(function (v) { this['__' + name] = v; },
-                         'set ' + name),
+        }, 'get ' + name, { length: 0 }),
+        set: __nativeSrc(function (v) { compassSlot(this)[name] = v; },
+                         'set ' + name, { length: 1 }),
         configurable: true, enumerable: true,
       });
     };
@@ -393,16 +501,15 @@ _HOST_PATCH_BODY = r"""
           type, bubbles, cancelable, alpha, beta, gamma, heading, accuracy) {
         const r = origInit.call(this, type, bubbles, cancelable,
                                 alpha, beta, gamma, false);
-        this.__webkitCompassHeading = heading === undefined ? null : heading;
-        this.__webkitCompassAccuracy = accuracy === undefined ? null : accuracy;
+        const s = compassSlot(this);
+        s.webkitCompassHeading = heading === undefined ? null : heading;
+        s.webkitCompassAccuracy = accuracy === undefined ? null : accuracy;
         return r;
       };
-      __nativeSrc(patched, 'initDeviceOrientationEvent');
       // 真机的 init 不带形参（length 0），覆写后必须还原
-      Object.defineProperty(patched, 'length',
-                            { value: 0, configurable: true });
       Object.defineProperty(doP, 'initDeviceOrientationEvent', {
-        value: patched, writable: true, enumerable: true, configurable: true,
+        value: __nativeSrc(patched, 'initDeviceOrientationEvent', { length: 0 }),
+        writable: true, enumerable: true, configurable: true,
       });
     }
 
@@ -427,9 +534,9 @@ _HOST_PATCH_BODY = r"""
         return;
       }
       const rp = function requestPermission() { return rpImpl.call(this); };
-      __nativeSrc(rp, 'requestPermission');
       Object.defineProperty(C, 'requestPermission', {
-        value: rp, writable: true, enumerable: false, configurable: true,
+        value: __nativeSrc(rp, 'requestPermission', { length: 0 }),
+        writable: true, enumerable: false, configurable: true,
       });
     });
 
@@ -471,7 +578,7 @@ _HOST_PATCH_BODY = r"""
       if (s.indexOf(TC) >= 0) return true;
       if (s.indexOf('-webkit-overflow-scrolling') >= 0) return false;
       return origSupports.apply(null, arguments);
-    }, 'supports');
+    }, 'supports', { length: 1 });
     CSS.supports = supports;
     const tcProto = CSSStyleDeclaration.prototype;
     const tcKey = (n) => String(n).toLowerCase() === TC;
@@ -567,13 +674,13 @@ _HOST_PATCH_BODY = r"""
 """
 
 
-def _build_worker_patch(spec: dict[str, Any]) -> str:
-    """Worker 作用域的宿主修正。
+def _worker_boot_source(spec: dict[str, Any]) -> str:
+    """Worker 作用域的宿主修正（拼在 Worker 源码前面）。
 
     Playwright 的 init script **不进** Worker 作用域（实测
     `self.__initRan` 在 Worker 里为 0），而 Worker 是独立全局，页面上的
-    覆盖一个都继承不到。真机 iPad 的 Worker 读数与页面一致，所以这里
-    包装 Worker 构造器，把补丁拼到 Worker 源码前面。
+    覆盖一个都继承不到。真机 iPad 的 Worker 读数与页面一致，所以这里把
+    补丁拼到 Worker 源码前面。
 
     两处真差异要补：
     - **storage.estimate().quota**：WebKit 按宿主磁盘算配额（实测 20.6 GB），
@@ -590,12 +697,10 @@ def _build_worker_patch(spec: dict[str, Any]) -> str:
     而是制造一个真机不存在的新面——检测站 `'maxTouchPoints' in navigator`
     一行就能分辨。
 
-    包装方式：blob: worker 的源码**同步 XHR 读出来内联**，不靠
-    `importScripts`。WebKit 对没有 MIME type 的 blob 拒绝 importScripts
-    （实测 `new Blob([src])` → NetworkError: Load failed，而带
-    `{type:'text/javascript'}` 才通过），而仓库探针恰恰是不带 type 的那种；
-    内联后无论调用方怎么造 blob 都不受影响。http(s) worker 没有这个问题，
-    走 importScripts 即可。
+    Worker 作用域里没有 window，跨 realm 回退无从谈起，所以这里放一份
+    **本 realm 自足**的遮罩：接管 Worker 全局的 Function#toString，用
+    WeakMap 登记 estimate 的载体（F-240；旧实现给 wrapped 挂自有 toString，
+    `Function.prototype.toString.call` 一行就读出真实源码）。
     """
     import json as _json
     # Worker 全局差集：removeGlobals 整份下放没有意义（323 项里桌面 WebKit
@@ -613,7 +718,7 @@ def _build_worker_patch(spec: dict[str, Any]) -> str:
         "quota": int(spec.get("storageQuotaBytes") or 1048576000),
         "drops": worker_drops,
     }
-    body = (
+    return (
         "(() => {\n"
         "  const S = " + _json.dumps(payload) + ";\n"
         "  // 真机 Worker 里不存在的全局：先删，再补配额\n"
@@ -631,6 +736,46 @@ def _build_worker_patch(spec: dict[str, Any]) -> str:
         "      } catch (e) {}\n"
         "    }\n"
         "  } catch (e) {}\n"
+        "  const wkMask = (() => {\n"
+        "    const origFts = Function.prototype.toString;\n"
+        "    if (typeof WeakMap === 'undefined') { return (fn) => fn; }\n"
+        "    const registry = new WeakMap();\n"
+        "    const jscSrc = (n) => 'function '\n"
+        "      + String(n).replace(/^(?:get|set)\\s+/, '')\n"
+        "      + '() {\\n    [native code]\\n}';\n"
+        "    const setMeta = (fn, name, len) => {\n"
+        "      try { Object.defineProperty(fn, 'name',\n"
+        "            { value: name, configurable: true }); } catch (e) {}\n"
+        "      if (typeof len === 'number') {\n"
+        "        try { Object.defineProperty(fn, 'length',\n"
+        "              { value: len, configurable: true }); } catch (e) {}\n"
+        "      }\n"
+        "    };\n"
+        "    const mask = (fn, name, opts) => {\n"
+        "      if (typeof fn !== 'function') return fn;\n"
+        "      opts = opts || {};\n"
+        "      const src = jscSrc(name);\n"
+        "      try { registry.set(fn, src); } catch (e) {}\n"
+        "      if (opts.asCtor) { setMeta(fn, name, opts.length); return fn; }\n"
+        "      const carrier = ({ m() { return fn.apply(this, arguments); } }).m;\n"
+        "      setMeta(carrier, name,\n"
+        "              (typeof opts.length === 'number') ? opts.length : fn.length);\n"
+        "      try { registry.set(carrier, src); } catch (e) {}\n"
+        "      return carrier;\n"
+        "    };\n"
+        "    const faked = ({ toString() {\n"
+        "      const v = registry.get(this);\n"
+        "      return v !== undefined ? v : origFts.call(this);\n"
+        "    } }).toString;\n"
+        "    setMeta(faked, 'toString', 0);\n"
+        "    try { registry.set(faked, jscSrc('toString')); } catch (e) {}\n"
+        "    try {\n"
+        "      Object.defineProperty(Function.prototype, 'toString', {\n"
+        "        value: faked, writable: true, configurable: true,\n"
+        "        enumerable: false });\n"
+        "    } catch (e) {}\n"
+        "    return mask;\n"
+        "  })();\n"
         "  try {\n"
         "    const P = self.StorageManager && StorageManager.prototype;\n"
         "    if (!P || !P.estimate) return;\n"
@@ -641,59 +786,79 @@ def _build_worker_patch(spec: dict[str, Any]) -> str:
         "                 usage: (r && typeof r.usage === 'number') ? r.usage : 0 };\n"
         "      });\n"
         "    };\n"
-        "    try {\n"
-        "      Object.defineProperty(wrapped, 'toString', { value: function () {\n"
-        "        return 'function estimate() { [native code] }';\n"
-        "      }, configurable: true });\n"
-        "    } catch (e) {}\n"
         "    Object.defineProperty(P, 'estimate', {\n"
-        "      value: wrapped, writable: true, enumerable: true, configurable: true,\n"
+        "      value: wkMask(wrapped, 'estimate', { length: 0 }),\n"
+        "      writable: true, enumerable: true, configurable: true,\n"
         "    });\n"
         "  } catch (e) {}\n"
         "})();\n"
     )
-    return r"""
-(() => {
-  const BOOT = %s;
-  const OrigWorker = window.Worker;
-  if (!OrigWorker) return;
-  // blob: worker 的源码读不出来就原样放行——宁可漏一个配额校准，也不能
-  // 把用户页面的 Worker 弄坏。
-  const inlineBlobSource = (abs) => {
-    try {
-      const x = new XMLHttpRequest();
-      x.open('GET', abs, false);
-      x.send();
-      return (typeof x.responseText === 'string' && x.responseText.length)
-        ? x.responseText : null;
-    } catch (e) { return null; }
-  };
-  const wrapped = function Worker(url, opts) {
-    let abs;
-    try { abs = new URL(String(url), location.href).href; }
-    catch (e) { return new OrigWorker(url, opts); }
-    let src;
-    if (abs.slice(0, 5) === 'blob:') {
-      const text = inlineBlobSource(abs);
-      if (text === null) return new OrigWorker(url, opts);
-      src = text + '\n;\n' + BOOT;
-    } else {
-      src = 'importScripts(' + JSON.stringify(abs) + ');\n' + BOOT;
-    }
-    try {
-      return new OrigWorker(
-        URL.createObjectURL(new Blob([src], { type: 'text/javascript' })), opts);
-    } catch (e) {
-      return new OrigWorker(url, opts);
-    }
-  };
+
+
+_WORKER_WRAP_BODY = r"""
+  // ---- 11) Worker 构造器包装 --------------------------------------------
+  // 包装方式：blob: worker 的源码**同步 XHR 读出来内联**，不靠
+  // importScripts。WebKit 对没有 MIME type 的 blob 拒绝 importScripts
+  // （实测 `new Blob([src])` → NetworkError: Load failed，而带
+  // `{type:'text/javascript'}` 才通过），而仓库探针恰恰是不带 type 的那种；
+  // 内联后无论调用方怎么造 blob 都不受影响。http(s) worker 没有这个问题，
+  // 走 importScripts 即可。
   try {
-    Object.defineProperty(wrapped, 'toString', {
-      value: () => 'function Worker() { [native code] }', configurable: true });
+    const BOOT = %s;
+    const OrigWorker = window.Worker;
+    if (OrigWorker) {
+      const inlineBlobSource = (abs) => {
+        try {
+          const x = new XMLHttpRequest();
+          x.open('GET', abs, false);
+          x.send();
+          return (typeof x.responseText === 'string' && x.responseText.length)
+            ? x.responseText : null;
+        } catch (e) { return null; }
+      };
+      const bootedSource = (abs) => {
+        if (abs.slice(0, 5) === 'blob:') {
+          const text = inlineBlobSource(abs);
+          return text === null ? null : (text + '\n;\n' + BOOT);
+        }
+        return 'importScripts(' + JSON.stringify(abs) + ');\n' + BOOT;
+      };
+      // 形状必须与原生一致（F-240）：`new` 出来的实例要 instanceof Worker /
+      // EventTarget，Worker.length 要是 1，Worker.prototype 的成员表与
+      // constructor 回指都要对。普通 function 包装做不到（旧实现 length 2、
+      // prototype 为空对象、instanceof 为 false），改用 Proxy 转发到原生
+      // 构造器，形状全部继承自目标；只有 construct 陷阱里改源码。
+      const proxy = new Proxy(OrigWorker, {
+        construct(target, args, newTarget) {
+          let abs;
+          try { abs = new URL(String(args[0]), location.href).href; }
+          catch (e) { return Reflect.construct(target, args, newTarget); }
+          const src = bootedSource(abs);
+          if (src === null) return Reflect.construct(target, args, newTarget);
+          try {
+            const blobUrl = URL.createObjectURL(
+              new Blob([src], { type: 'text/javascript' }));
+            return Reflect.construct(target, [blobUrl, args[1]], newTarget);
+          } catch (e) {
+            return Reflect.construct(target, args, newTarget);
+          }
+        },
+      });
+      // 原型上的 constructor 回指也要指向代理，否则
+      // `Worker.prototype.constructor === Worker` 为 false——一行判据。
+      try {
+        Object.defineProperty(OrigWorker.prototype, 'constructor', {
+          value: proxy, writable: true, enumerable: false, configurable: true,
+        });
+      } catch (e) {}
+      Object.defineProperty(window, 'Worker', {
+        value: __nativeSrc(proxy, 'Worker', { asCtor: true, length: 1 }),
+        writable: true, enumerable: false, configurable: true,
+      });
+    }
   } catch (e) {}
-  window.Worker = wrapped;
-})();
-""" % (_json.dumps(body),)
+"""
+
 
 
 # ---------------------------------------------------------------- 启动
@@ -785,10 +950,8 @@ async def start(
         raise
 
     host_patch = _build_host_patch(spec)
-    worker_patch = _build_worker_patch(spec)
-    for script in (host_patch, worker_patch):
-        with contextlib.suppress(Exception):
-            await context.add_init_script(script)
+    with contextlib.suppress(Exception):
+        await context.add_init_script(host_patch)
 
     page = context.pages[0] if context.pages else await context.new_page()
     url = start_url or launch.start_url
