@@ -325,6 +325,45 @@ _HOST_PATCH_BODY = r"""
               function () { return S.maxTouchPoints; });
   }
 
+  // ---- 2b) navigator.platform -------------------------------------------
+  // 宿主 macOS 的 WebKit 恒报 MacIntel。真机 iPad 的移动形态（iPad UA）
+  // 报 "iPad"，只有 iPadOS 桌面模式才是 MacIntel（F-235）——spec 里
+  // platform 一直带着，但此前从未落到 Navigator 上，移动形态于是出现
+  // 「UA 是 iPad、platform 是 MacIntel」的自相矛盾读数，一行判据即穿帮。
+  //
+  // 值相同时（桌面模式）不安装 getter：原生读数本来就是 MacIntel，
+  // 多一层补丁只是多一个可被检测的面。
+  if (S.platform && navigator.platform !== S.platform) {
+    defineGet(Navigator.prototype, 'platform',
+              function () { return S.platform; });
+  }
+
+  // ---- 2c) 语音列表 ------------------------------------------------------
+  // 桌面 WebKit 在文档后约 200ms 把宿主 macOS 的 69 条语音灌进
+  // speechSynthesis（`getVoices()` 一开始是 0，随后 voiceschanged 触发）。
+  // 那 69 条（Tingting / Meijia / Alice / Alva…）是 macOS 系统语音，在 iOS
+  // 身份上是泄漏面：项目对 iOS 的口径是**空列表**（F-45、§14 排除表、
+  // `docs/移动端真实指纹库.md`「语音列表为空」），fp-chromium 内核也按这个
+  // 口径改写，两内核必须同值。
+  //
+  // 只改 getVoices 的返回值，不动 voiceschanged 的派发：事件本身是引擎
+  // 原生行为，且「事件派发 + 列表为空」与真机检测场景的读数一致。
+  // 返回新数组（原生每次也返回副本），避免调用方改到共享实例。
+  //
+  // 按 S.ios 收口：空列表是 **iOS** 的口径，Android 真机 Chrome 有 TTS
+  // 语音表（F-45），若将来 WebKit 内核支持 Android，这条不能跟着过去。
+  try {
+    const SSP = (typeof SpeechSynthesis !== 'undefined')
+      ? SpeechSynthesis.prototype : null;
+    if (S.ios && SSP && SSP.getVoices) {
+      Object.defineProperty(SSP, 'getVoices', {
+        value: __nativeSrc(function getVoices() { return []; },
+                           'getVoices', { length: 0 }),
+        writable: true, enumerable: true, configurable: true,
+      });
+    }
+  } catch (e) {}
+
   // ---- 3) 窗口几何 ------------------------------------------------------
   // Playwright 的 persistent context 把窗口摆在屏幕外（screenX=-10000），
   // 且 outerHeight == innerHeight（无浏览器 chrome）。真机 Safari：
@@ -717,6 +756,9 @@ def _worker_boot_source(spec: dict[str, Any]) -> str:
     payload = {
         "quota": int(spec.get("storageQuotaBytes") or 1048576000),
         "drops": worker_drops,
+        # WorkerNavigator.platform 与页面同源（真机 Worker 读数与页面一致）。
+        # 桌面 WebKit 的 Worker 同样报 MacIntel，移动形态下与 iPad UA 矛盾。
+        "platform": str(spec.get("platform") or ""),
     }
     return (
         "(() => {\n"
@@ -776,6 +818,19 @@ def _worker_boot_source(spec: dict[str, Any]) -> str:
         "    } catch (e) {}\n"
         "    return mask;\n"
         "  })();\n"
+        "  // WorkerNavigator.platform：与页面同值（真机 Worker 读数与页面一致）。\n"
+        "  // 值相同时不装 getter，理由同页面侧。\n"
+        "  try {\n"
+        "    const WN = (typeof WorkerNavigator !== 'undefined')\n"
+        "      ? WorkerNavigator.prototype : null;\n"
+        "    if (WN && S.platform && self.navigator.platform !== S.platform) {\n"
+        "      Object.defineProperty(WN, 'platform', {\n"
+        "        get: wkMask(function platform() { return S.platform; },\n"
+        "                    'get platform', { length: 0 }),\n"
+        "        configurable: true, enumerable: true,\n"
+        "      });\n"
+        "    }\n"
+        "  } catch (e) {}\n"
         "  try {\n"
         "    const P = self.StorageManager && StorageManager.prototype;\n"
         "    if (!P || !P.estimate) return;\n"
@@ -803,6 +858,19 @@ _WORKER_WRAP_BODY = r"""
   // `{type:'text/javascript'}` 才通过），而仓库探针恰恰是不带 type 的那种；
   // 内联后无论调用方怎么造 blob 都不受影响。http(s) worker 没有这个问题，
   // 走 importScripts 即可。
+  //
+  // F-241：BOOT 必须排在**源码首行之前**。旧实现把 BOOT 追加在末尾，
+  // Worker 首行同步读 navigator.platform / storage.estimate 拿到的仍是
+  // 宿主值——实测移动形态下 Worker 报 MacIntel、页面报 iPad，一处自相
+  // 矛盾就足够判假。
+  //
+  // 唯一的例外是指令序言：'use strict' 只有作为**首条语句**才生效，把
+  // BOOT 插到它前面会让整个 Worker 从严格模式变回宽松模式（未声明变量
+  // 赋值不再抛错），那是行为改变而不是修正。所以先吃掉开头的
+  // 'use strict' / 'use asm'（含前导注释与空白），再插 BOOT。
+  // 只认这两个字面量且必须带分号：别的开头字符串语句（许可证横幅之类）
+  // 挪到 BOOT 之后没有语义影响，而 ASI 无分号的序言在打包产物里不存在，
+  // 保守到「认不出就 BOOT 在前」即可。
   try {
     const BOOT = %s;
     const OrigWorker = window.Worker;
@@ -816,12 +884,21 @@ _WORKER_WRAP_BODY = r"""
             ? x.responseText : null;
         } catch (e) { return null; }
       };
+      // 返回序言结束位置（0 表示没有序言）。只匹配紧跟在开头的注释 /
+      // 空白之后的 'use strict'; / "use strict"; / 'use asm'; / "use asm";
+      const prologueEnd = (text) => {
+        const re = /^(?:\s|\/\/[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*((?:['"]use (?:strict|asm)['"]\s*;\s*)*)/;
+        const m = re.exec(text);
+        return m ? m[0].length : 0;
+      };
       const bootedSource = (abs) => {
         if (abs.slice(0, 5) === 'blob:') {
           const text = inlineBlobSource(abs);
-          return text === null ? null : (text + '\n;\n' + BOOT);
+          if (text === null) return null;
+          const cut = prologueEnd(text);
+          return text.slice(0, cut) + BOOT + '\n;\n' + text.slice(cut);
         }
-        return 'importScripts(' + JSON.stringify(abs) + ');\n' + BOOT;
+        return BOOT + '\n;\nimportScripts(' + JSON.stringify(abs) + ');';
       };
       // 形状必须与原生一致（F-240）：`new` 出来的实例要 instanceof Worker /
       // EventTarget，Worker.length 要是 1，Worker.prototype 的成员表与

@@ -93,6 +93,8 @@ SURFACE_JS = r"""() => {
 
   probe('getComputedStyle', window.getComputedStyle, 1, 'getComputedStyle');
   probe('webdriver', d(Navigator.prototype, 'webdriver').get, 0, 'get webdriver');
+  if (d(Navigator.prototype, 'platform'))
+    probe('platform', d(Navigator.prototype, 'platform').get, 0, 'get platform');
   probe('maxTouchPoints', d(Navigator.prototype, 'maxTouchPoints').get, 0,
         'get maxTouchPoints');
   probe('screenX', d(window, 'screenX').get, 0, 'get screenX');
@@ -106,6 +108,10 @@ SURFACE_JS = r"""() => {
   probe('toString', fts, 0, 'toString');
   if (typeof StorageManager !== 'undefined' && StorageManager.prototype.estimate)
     probe('estimate', StorageManager.prototype.estimate, 0, 'estimate');
+  if (typeof SpeechSynthesis !== 'undefined' &&
+      d(SpeechSynthesis.prototype, 'getVoices'))
+    probe('getVoices', d(SpeechSynthesis.prototype, 'getVoices').value, 0,
+          'getVoices');
   if (window.DeviceOrientationEvent) {
     const P = DeviceOrientationEvent.prototype;
     probe('initOri', P.initDeviceOrientationEvent, 0, 'initDeviceOrientationEvent');
@@ -208,6 +214,10 @@ WORKER_JS = r"""() => new Promise((resolve, reject) => {
     + ' out.estSrc = Function.prototype.toString.call(est);'
     + ' out.estOwn = Object.getOwnPropertyNames(est);'
     + ' out.estLen = est.length;'
+    + ' out.platform = self.navigator.platform;'
+    + ' var pd = Object.getOwnPropertyDescriptor(WorkerNavigator.prototype, "platform");'
+    + ' out.platSrc = pd ? Function.prototype.toString.call(pd.get) : null;'
+    + ' out.platOwn = pd ? Object.getOwnPropertyNames(pd.get) : null;'
     + ' navigator.storage.estimate().then(function (r) {'
     + '   out.quota = r.quota; out.usage = r.usage; postMessage(out);'
     + ' }).catch(function (e) { out.err = String(e); postMessage(out); });'
@@ -234,7 +244,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-async def run(device: str) -> int:
+async def run(device: str, desktop_mode: bool = False) -> int:
     from app.fingerprint_engine import create_fingerprint
     from app.launcher import LaunchManager
     from app.mobile_cdp_injector import derive_spec
@@ -256,7 +266,8 @@ async def run(device: str) -> int:
 
     cfg.ensure_dirs()
     db.init_db()
-    fp = create_fingerprint("ios", "preset", "Apple", device_model=device)
+    fp = create_fingerprint("ios", "preset", "Apple", device_model=device,
+                            desktop_mode=desktop_mode)
     fpd = fp["fingerprint"]
     screen = fpd["screen"]
     extra = fpd["mobileExtra"]
@@ -360,6 +371,79 @@ async def run(device: str) -> int:
             "() => navigator.storage.estimate().then((r) => r.quota)")
         check(f"页面 quota = {page_quota}", page_quota == exp_quota)
         check("页面 / Worker quota 一致", page_quota == wout.get("quota"))
+
+        section("8) 身份面（F-241：platform / 语音列表）")
+        # 移动形态（iPad UA）的真机 platform 是 "iPad"，桌面模式是 "MacIntel"。
+        # 两者都必须与档案一致——「UA 是 iPad、platform 是 MacIntel」是一行判据。
+        want_platform = str(spec.get("platform") or "")
+        got_platform = await page.evaluate("() => navigator.platform")
+        check(f"页面 platform = {got_platform}（档案 {want_platform}）",
+              got_platform == want_platform, repr(got_platform))
+        check(f"Worker platform = {wout.get('platform')}（档案 {want_platform}）",
+              wout.get("platform") == want_platform, repr(wout.get("platform")))
+        if want_platform != "MacIntel":
+            check("platform 是补丁面（非原生 MacIntel）",
+                  "[native code]" in (wout.get("platSrc") or "")
+                  and "\n" in (wout.get("platSrc") or ""),
+                  str(wout.get("platSrc")))
+            check("Worker platform 自有属性 = length,name",
+                  wout.get("platOwn") == ["length", "name"],
+                  str(wout.get("platOwn")))
+        # 语音列表：iOS 口径恒为空（F-45 / §14 排除表）。宿主 macOS 会在
+        # ~200ms 后灌入 69 条，必须等到那之后仍为空才算数。
+        voices = await page.evaluate(r"""async () => {
+          await new Promise((r) => setTimeout(r, 1200));
+          const v = speechSynthesis.getVoices();
+          const gv = Object.getOwnPropertyDescriptor(
+            SpeechSynthesis.prototype, 'getVoices');
+          return {n: v.length, isArray: Array.isArray(v),
+                  src: gv && gv.value ? Function.prototype.toString.call(gv.value) : null,
+                  own: gv && gv.value ? Object.getOwnPropertyNames(gv.value) : null};
+        }""")
+        check(f"语音列表为空（宿主 macOS 有 69 条）→ {voices['n']}",
+              voices["n"] == 0, str(voices))
+        check("getVoices 返回数组", voices["isArray"] is True)
+        check("getVoices 读作 JSC 原生形态",
+              "[native code]" in (voices["src"] or "")
+              and "\n" in (voices["src"] or ""), str(voices["src"]))
+        check("getVoices 自有属性 = length,name",
+              voices["own"] == ["length", "name"], str(voices["own"]))
+        # F-241：BOOT 排在 Worker 首行之前（旧实现追加在末尾，首行同步读
+        # 拿到的仍是宿主值）。三种源码形态：无序言 / 'use strict' 开头 /
+        # 注释后 strict。前两者验值，三者都要验严格模式没被 BOOT 打掉。
+        boot = await page.evaluate(r"""async () => {
+          const run = (code) => new Promise((res) => {
+            const w = new Worker(URL.createObjectURL(
+              new Blob([code], {type: 'text/javascript'})));
+            let out = null;
+            w.onmessage = (e) => { out = e.data; };
+            w.onerror = (e) => { out = {err: String(e.message || e)}; };
+            setTimeout(() => { w.terminate(); res(out); }, 1200);
+          });
+          const sloppy = (n) => '(function(){try{' + n + '=1;return "sloppy";}'
+            + 'catch(e){return "strict";}})()';
+          return {
+            plain: await run('self.postMessage({p: self.navigator.platform,'
+              + ' m: ' + sloppy('__u1') + '});'),
+            strict: await run("'use strict';\nself.postMessage({p: self.navigator.platform,"
+              + ' m: ' + sloppy('__u2') + '});'),
+            strictComment: await run('// banner\n/* lic */\n\'use strict\';\n'
+              + 'self.postMessage({p: self.navigator.platform, m: '
+              + sloppy('__u3') + '});'),
+          };
+        }""")
+        check("Worker 首行同步读到 platform（无序言）",
+              boot["plain"].get("p") == want_platform, str(boot["plain"]))
+        check("Worker 首行同步读到 platform（'use strict' 开头）",
+              boot["strict"].get("p") == want_platform, str(boot["strict"]))
+        check("'use strict' 仍生效（BOOT 未打掉严格模式）",
+              boot["strict"].get("m") == "strict", str(boot["strict"]))
+        check("注释后的 'use strict' 仍生效",
+              boot["strictComment"].get("m") == "strict"
+              and boot["strictComment"].get("p") == want_platform,
+              str(boot["strictComment"]))
+        check("无序言时仍是宽松模式（未被误加 strict）",
+              boot["plain"].get("m") == "sloppy", str(boot["plain"]))
     finally:
         try:
             await manager.stop(profile["id"])
@@ -378,8 +462,15 @@ async def run(device: str) -> int:
 
 
 def main() -> int:
+    """默认跑移动形态；VERIFY_DESKTOP=1 跑 iPadOS 桌面模式（F-235）。
+
+    两种形态的身份面必须分开验：移动形态 platform 是 iPad，桌面模式是
+    MacIntel，而桌面模式的原生值本来就是 MacIntel——补丁在值相同时不安装，
+    所以门禁得知道该期待哪一档。
+    """
     device = os.environ.get("VERIFY_DEVICE") or 'iPad Pro 11" (M4)'
-    return asyncio.run(run(device))
+    desktop = os.environ.get("VERIFY_DESKTOP") == "1"
+    return asyncio.run(run(device, desktop))
 
 
 if __name__ == "__main__":
