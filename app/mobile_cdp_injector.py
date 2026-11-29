@@ -1093,13 +1093,33 @@ def _normalize_locale(locale: Any) -> str:
     return "-".join(out)
 
 
-def _locale_languages(locale: str) -> List[str]:
-    """返回与 Chrome 真机首选语言形态一致的短列表（locale + 语族）。"""
+def _locale_languages(locale: str, *, ios: bool = False) -> List[str]:
+    """返回真机首选语言列表。
+
+    Android Chrome 会暴露 ``[locale, language-family]``，而本次 iPad
+    Safari 采样只暴露首选项本身（例如 ``["zh-CN"]``）。两种形态都由
+    同一个 locale 规范化入口生成，避免只改页面而漏掉 Worker。
+    """
     tag = _normalize_locale(locale)
     if not tag:
         return []
     base = tag.split("-", 1)[0]
-    return [tag] if tag == base else [tag, base]
+    return [tag] if ios or tag == base else [tag, base]
+
+
+def _ios_language_fallback(locale: str) -> str:
+    """返回 Safari HTTP 头使用的语族 fallback（不改变 JS languages）。"""
+    tag = _normalize_locale(locale)
+    if not tag:
+        return ""
+    lower = tag.lower()
+    if lower == "zh" or lower.startswith("zh-hans") \
+            or lower.startswith(("zh-cn", "zh-sg", "zh-my")):
+        return "zh-Hans"
+    if lower.startswith("zh-hant") \
+            or lower.startswith(("zh-tw", "zh-hk", "zh-mo")):
+        return "zh-Hant"
+    return tag.split("-", 1)[0]
 
 
 def derive_spec(fingerprint: dict, target_os: str,
@@ -1118,15 +1138,24 @@ def derive_spec(fingerprint: dict, target_os: str,
     runtime_locale = _normalize_locale(locale)
     if runtime_locale:
         runtime_language = runtime_locale
-        runtime_languages = _locale_languages(runtime_locale)
+        runtime_languages = _locale_languages(runtime_locale,
+                                              ios=target_os == "ios")
     else:
         # 无运行期 locale 时不擅自改写旧档案。这里只做类型收敛，避免把
         # None/字符串误当作可迭代对象塞入 JSON payload。
         runtime_language = str(nav.get("language") or "")
         stored_languages = nav.get("languages")
-        runtime_languages = (list(stored_languages)
+        if target_os == "ios":
+            # Safari 真机只公开首选项；存量 profile 可能保留生成器旧的
+            # 多项语言池，运行期按首项收敛而不回写档案。
+            _stored_first = (stored_languages[0]
                              if isinstance(stored_languages, (list, tuple))
-                             else [])
+                             and stored_languages else runtime_language)
+            runtime_languages = [str(_stored_first)] if _stored_first else []
+        else:
+            runtime_languages = (list(stored_languages)
+                                 if isinstance(stored_languages, (list, tuple))
+                                 else [])
 
     # F-140：UA 与 osVersion 脱钩时以 UA 为准。产品生成流内部一致，脱钩只
     # 发生在生成之后的变更路径（存量档案迁移、DB 手工编辑）；不改存档，
@@ -1379,10 +1408,72 @@ def derive_spec(fingerprint: dict, target_os: str,
         "p3" if target_os == "ios" else _android_display_gamut(_gamut_probe)
     )
 
-    # iOS 安全区：非 cover 页面在运行期置 0（见 _sync_safe_area）
+    # iOS 安全区：cover 与 no-cover 分开保存。2026-11-27 同一台
+    # iPad Pro 11 M4 的两份 no-cover 真机样本仍读到 bottom=25px；该结果
+    # 只对档案中明确带 safe_area_no_cover 的设备生效，不把单机观测外推。
     safe_area = None
+    safe_area_no_cover = None
     if target_os == "ios":
-        safe_area = _ios_safe_area(css_w, css_h, str(extra.get("deviceType") or ""))
+        cover = extra.get("safeAreaCover")
+        if not isinstance(cover, dict):
+            cover = extra.get("safe_area_cover")
+        if isinstance(cover, dict) and any(
+                key in cover for key in ("top", "bottom", "left", "right")):
+            try:
+                _cover_top = int(cover.get("top", 0))
+                _cover_bottom = int(cover.get("bottom", 0))
+                _cover_left = int(cover.get("left", 0))
+                _cover_right = int(cover.get("right", 0))
+                if min(_cover_top, _cover_bottom, _cover_left, _cover_right) >= 0:
+                    safe_area = {"top": _cover_top, "bottom": _cover_bottom,
+                                 "left": _cover_left, "right": _cover_right}
+            except (TypeError, ValueError):
+                safe_area = None
+        if safe_area is None:
+            safe_area = _ios_safe_area(css_w, css_h,
+                                       str(extra.get("deviceType") or ""))
+        no_cover = extra.get("safeAreaNoCover")
+        if not isinstance(no_cover, dict):
+            no_cover = extra.get("safe_area_no_cover")
+        if isinstance(no_cover, dict) and any(
+                key in no_cover for key in ("top", "bottom", "left", "right")):
+            try:
+                _plain_top = int(no_cover.get("top", 0))
+                _plain_bottom = int(no_cover.get("bottom", 0))
+                _plain_left = int(no_cover.get("left", 0))
+                _plain_right = int(no_cover.get("right", 0))
+                if min(_plain_top, _plain_bottom, _plain_left, _plain_right) >= 0:
+                    safe_area_no_cover = {
+                        "top": _plain_top, "bottom": _plain_bottom,
+                        "left": _plain_left, "right": _plain_right,
+                    }
+            except (TypeError, ValueError):
+                safe_area_no_cover = None
+        # 兼容已经落库的旧环境：它们在本轮新增 no-cover 字段前已保存
+        # 同一档案的 cover 校准。仅对「平板 + 834×1210 CSS 屏 + cover
+        # bottom=25」这一组完整观测特征回填，避免把普通 iPad 的默认
+        # 24/20 安全区泛化成 25px。
+        if (safe_area_no_cover is None
+                and str(extra.get("deviceType") or "") == "tablet"
+                and css_w == 834 and css_h == 1210
+                and safe_area == {
+                    "top": 0, "bottom": 25, "left": 0, "right": 0}):
+            safe_area_no_cover = dict(safe_area)
+
+    # WebKit 的配额受设备存储池影响，不能继续把所有 iPad 固定成 1 GiB。
+    # 采样值以十进制 GB 记录（probe: quota / 1e9），因此这里保留同一
+    # 口径转成字节；没有校准项的旧 profile 继续使用历史 1 GiB 回退。
+    storage_quota_bytes = 1048576000
+    if target_os == "ios":
+        _quota_gb = extra.get("storageQuotaGB")
+        if _quota_gb is None:
+            _quota_gb = extra.get("storage_quota_gb")
+        try:
+            _quota_gb = float(_quota_gb)
+            if _quota_gb > 0:
+                storage_quota_bytes = int(round(_quota_gb * 1_000_000_000))
+        except (TypeError, ValueError):
+            pass
 
     # HDR 屏：iPhone X / XS / 11 Pro 及 iPhone 12 以后全系为 HDR 屏，
     # (dynamic-range: high) 报 true；SE 系列无 HDR，报 false。CDP 的
@@ -1436,6 +1527,8 @@ def derive_spec(fingerprint: dict, target_os: str,
         "viewportHeight": vp_h,
         "dpr": dpr,
         "safeArea": safe_area,
+        "safeAreaNoCover": safe_area_no_cover,
+        "storageQuotaBytes": storage_quota_bytes,
         "dynamicRangeHigh": dynamic_range_high,
         "displayGamut": display_gamut,
         # F-94：iOS 17+ WebKit 有 AVIF canvas 编码。Blink 没有同步 AVIF
@@ -1622,7 +1715,7 @@ def safari_wire_headers(headers: Dict[str, str], resource_type: str, *,
             del out[name]
             changed = True
         elif low == "accept-language" and locale:
-            out[name] = accept_language_header(locale)
+            out[name] = accept_language_header(locale, ios=ios)
             changed = True
     if ios:
         accept = _SAFARI_ACCEPT_BY_TYPE.get(resource_type)
@@ -1634,13 +1727,13 @@ def safari_wire_headers(headers: Dict[str, str], resource_type: str, *,
     return out if changed else headers
 
 
-def accept_language_header(locale: str) -> str:
-    """locale → 真机形态的 Accept-Language（主语言全权重 + 语族 q=0.9）。
+def accept_language_header(locale: str, *, ios: bool = False) -> str:
+    """locale → 真机形态的 Accept-Language。
 
-    两引擎实测一致：Chrome 156 与 WebKit 26.6 都发
-    `zh-CN,zh;q=0.9` / `en-US,en;q=0.9`，与 `navigator.languages`
-    （`[zh-CN, zh]` / `[en-US, en]`）逐段对应。单段 locale（`en`）只发
-    一段、无 q 值。
+    Android Chrome 发 `zh-CN,zh;q=0.9` / `en-US,en;q=0.9`，与
+    `navigator.languages` 的两段列表逐段对应。iPad Safari 的 JS 列表只有
+    首选项，但 HTTP 头仍带语族 fallback；简体中文实测为
+    `zh-CN,zh-Hans;q=0.9`。
 
     内核走 `Emulation.setUserAgentOverride.acceptLanguage` 只发**裸单值**
     （实测传入 `en-US,en;q=0.9` 后头仍是 `en-US`，CDP 把列表归一掉了），
@@ -1648,9 +1741,14 @@ def accept_language_header(locale: str) -> str:
     矛盾，BrowserScan 的 `isLanguageCorrect` 正是拿 uaLang/headerLang/intlLang
     三者对拍。故必须在请求阶段改写，不能只靠 UA 覆盖。
     """
-    langs = _locale_languages(locale)
+    langs = _locale_languages(locale, ios=ios)
     if not langs:
         return locale
+    if ios:
+        fallback = _ios_language_fallback(locale)
+        if fallback and fallback.lower() != langs[0].lower():
+            return f"{langs[0]},{fallback};q=0.9"
+        return langs[0]
     if len(langs) == 1:
         return langs[0]
     return f"{langs[0]},{langs[1]};q=0.9"
@@ -20310,10 +20408,10 @@ __SVG_SRC__
             } catch (e) {}
         }
 
-        // ---- StorageManager.estimate：真机 iOS 配额约 1 GiB（F-31）----
+        // ---- StorageManager.estimate：按 iOS 设备 profile 配额（F-31）----
         // 桌面 Chromium 按磁盘 60% 计算 → 10 GiB 级；WebKit 的 per-origin
-        // 配额固定为 1 GiB（macOS WebKit 实测 quota=1048576000），且返回体
-        // 没有 usageDetails（Chromium 扩展字段）。
+        // 配额随设备存储池变化。旧 profile 回退 1 GiB，新采样的 iPad Pro
+        // 11 (M4) 使用 mobileExtra.storageQuotaGB=41.2。
         if (D.ios && typeof StorageManager !== 'undefined' && StorageManager.prototype
                 && StorageManager.prototype.estimate) {
             try {
@@ -20321,7 +20419,8 @@ __SVG_SRC__
                 defineFn(StorageManager.prototype, 'estimate', function () {
                     return __estOrig.apply(this, arguments).then(function (r) {
                         var usage = (r && typeof r.usage === 'number') ? r.usage : 0;
-                        return { quota: 1048576000, usage: usage };
+                        return { quota: Number(D.storageQuotaBytes || 1048576000),
+                                 usage: usage };
                     });
                 });
             } catch (e) {}
@@ -26016,6 +26115,9 @@ def build_mobile_patch(spec: Dict[str, Any]) -> str:
         "cssHeight": int(spec.get("cssHeight") or 0),
         "viewportHeight": int(spec.get("viewportHeight") or 0),
         "dpr": float(spec.get("dpr") or 0),
+        # iOS StorageManager.estimate() 的设备级配额（字节）。旧 profile
+        # 缺失校准项时由 derive_spec/build_mobile_patch 回退到 1 GiB。
+        "storageQuotaBytes": int(spec.get("storageQuotaBytes") or 1048576000),
         "dropMembers": dict(spec.get("dropMembers") or {}),
         "protoOrder": dict(spec.get("protoOrder") or {}),
         # F-89：CSS.supports 白名单的版本门控（低于 profile 版本的属性 false）
@@ -28856,6 +28958,7 @@ def build_worker_patch(spec: Dict[str, Any]) -> str:
         "webgpu": spec.get("webgpu"),
         "webgl": spec.get("webgl"),
         "webglProfile": spec.get("webglProfile"),
+        "storageQuotaBytes": int(spec.get("storageQuotaBytes") or 1048576000),
         # F-142：Worker 侧 MediaSource.isTypeSupported 与页面同表
         "av1": bool(spec.get("av1")),
         "mseTypes": spec.get("mseTypes") or {},
@@ -29225,11 +29328,11 @@ __WT_SRC__
         }
     } catch (e) {}
     // ---- F-31：Worker 侧 storage.estimate().quota 与页面同口径 ----
-    // 页面补丁把 quota 固定为 1 GiB（真机 WebKit 的 per-origin 配额），但
+    // 页面补丁按设备 profile 提供 quota，但
     // StorageManager 在 Worker 里同样是「首脚本开始时才安装」的接口对象，
     // 暂停态读不到；不打这一层，同源 Worker 报 Chromium 的宿主磁盘配额
-    // （10 GiB 级），与页面的 1 GiB 构成跨作用域不一致。真机 WebKit 实测
-    // Window 与 Worker 两侧都是 1048576000（/tmp/fa01/wkgb.py）。
+    // （10 GiB 级），与页面构成跨作用域不一致。Window 与 Worker 必须逐值
+    // 使用同一个 profile quota。
     if (D.ios) {
         try {
             var __wSM = self.StorageManager;
@@ -29240,7 +29343,8 @@ __WT_SRC__
                     value: __maskNative(function () {
                         return __wEstOrig.apply(this, arguments).then(function (r) {
                             var usage = (r && typeof r.usage === 'number') ? r.usage : 0;
-                            return { quota: 1048576000, usage: usage };
+                            return { quota: Number(D.storageQuotaBytes || 1048576000),
+                                     usage: usage };
                         });
                     }, 'estimate'),
                     writable: true, enumerable: true, configurable: true,
@@ -29405,7 +29509,8 @@ class MobileEmulationSession:
                 "ua": ua, "platform": platform, "vendor": "",
                 "locale": self.locale,
                 "language": self.locale,
-                "languages": _locale_languages(self.locale),
+                "languages": _locale_languages(self.locale,
+                                                ios=target_os == "ios"),
                 "maxTouchPoints": int(max_touch_points or 5),
                 "deviceMemory": None, "colorDepth": None, "uaCh": None,
                 "battery": None,
@@ -29442,6 +29547,8 @@ class MobileEmulationSession:
                 "cssWidth": css_w, "cssHeight": css_h,
                 "viewportHeight": css_h, "dpr": scale,
                 "safeArea": None,
+                "safeAreaNoCover": None,
+                "storageQuotaBytes": 1048576000,
                 "dynamicRangeHigh": False,
                 "displayGamut": "p3" if target_os == "ios" else "srgb",
                 "naturalLandscape": target_os != "ios",
@@ -29466,6 +29573,7 @@ class MobileEmulationSession:
         self.viewport_h = spec["viewportHeight"]
         self.dpr = spec["dpr"]
         self.safe_area = spec.get("safeArea") or None
+        self.safe_area_no_cover = spec.get("safeAreaNoCover") or None
 
         self._ws = None
         self._reader: Optional[asyncio.Task] = None
@@ -30300,7 +30408,8 @@ class MobileEmulationSession:
             oopif_headers: dict[str, str] = (
                 dict(sec_ch_headers(ua_ch)) if ua_ch else {})
             if self.locale and not self.spec.get("ios"):
-                oopif_headers["Accept-Language"] = accept_language_header(self.locale)
+                oopif_headers["Accept-Language"] = accept_language_header(
+                    self.locale, ios=False)
             if oopif_headers:
                 with contextlib.suppress(CDPError):
                     await self._send("Network.enable", {}, session_id=session_id)
@@ -30891,7 +31000,15 @@ class MobileEmulationSession:
         #     解析 meta 时决定是否避让，页面载入后改写 meta 不会重新生效）。
         if self.ios and self.safe_area:
             self._safe_sessions.add(sid)
-            await self._clear_safe_area(sid)
+            # 两份同设备 iPad Pro 11 (M4) 真机样本显示，cover 与
+            # no-cover 的 bottom inset 都是 25px。两组校准完全相同时，
+            # 启动阶段直接下发，避免首个文档在 meta / 导航事件竞态窗口
+            # 中先读到 0px；只有两组校准不同的旧档案才按文档判定。
+            if (self.safe_area_no_cover
+                    and self.safe_area_no_cover == self.safe_area):
+                await self._set_safe_area(sid, self.safe_area)
+            else:
+                await self._clear_safe_area(sid)
 
         # 3. UA 覆盖（内核层只会按桌面平台拼 UA，必须显式覆盖为移动端 UA）
         if self.ua:
@@ -30905,7 +31022,8 @@ class MobileEmulationSession:
         ua_ch = self.spec.get("uaCh")
         android_headers: dict[str, str] = dict(sec_ch_headers(ua_ch)) if ua_ch else {}
         if self.locale and not self.spec.get("ios"):
-            android_headers["Accept-Language"] = accept_language_header(self.locale)
+            android_headers["Accept-Language"] = accept_language_header(
+                self.locale, ios=False)
         if android_headers:
             with contextlib.suppress(CDPError):
                 await self._send("Network.enable", {}, session_id=sid)
@@ -30972,6 +31090,19 @@ class MobileEmulationSession:
 
     # ---------------- 安全区（iOS）----------------
 
+    async def _set_safe_area(self, sid: str, effective: Optional[dict]) -> None:
+        """下发一组安全区覆盖值，统一处理连接关闭和 CDP 竞态。"""
+        if sid not in self._safe_sessions:
+            return
+        with contextlib.suppress(Exception):
+            await self._send("Emulation.setSafeAreaInsetsOverride", {
+                # max-inset 与 inset 同值：真机 Safari 竖屏下浏览器 UI
+                # 可收缩的余量尚未观测到差异，取保守口径。
+                "insets": ({**effective,
+                            **{k + "Max": v for k, v in effective.items()}}
+                           if effective else {}),
+            }, session_id=sid, timeout=5.0)
+
     async def _clear_safe_area(self, sid: str) -> None:
         """清零安全区覆盖（非 cover 页面 / 新文档起点 / 非 iOS 页面）。"""
         if sid not in self._safe_sessions:
@@ -30981,18 +31112,22 @@ class MobileEmulationSession:
         # 本层的 CDPError。安全区只是视觉校准，连接已关闭时直接结束任务，不能
         # 把一个正常的浏览器停止动作变成 ``Task exception was never retrieved``。
         with contextlib.suppress(Exception):
-            # 空 insets：未给出的边按 0 计算（实测 fp-chromium 148，152 复核
-            # 一致：env() 均返回 0px，与真机非 cover 页面的计算值一致）
+            # 空 insets：未给出的边按 0 计算。对于 cover/no-cover
+            # 校准不同的旧档案仍需在文档切换时清零，再按 viewport meta
+            # 选择对应值；已确认同值的 iPad Pro 11 M4 不会进入此路径。
             await self._send("Emulation.setSafeAreaInsetsOverride",
                              {"insets": {}}, session_id=sid, timeout=5.0)
 
     async def _sync_safe_area(self, sid: str) -> None:
-        """按当前主文档的 <meta viewport> 决定安全区数值（幂等）。
+        """按当前主文档的 <meta viewport> 决定安全区覆盖值（幂等）。
 
-        WebKit 的真机语义：viewport-fit=cover 时页面铺到系统 UI 之下，
-        env() 才为非 0；其余一律 0。内核不区分 viewport-fit，只能在此判定。
+        默认仍只在 ``viewport-fit=cover`` 页面应用安全区；只有设备档案
+        明确提供 ``safeAreaNoCover`` 时，plain 页面才使用该校准值。这样
+        已采样的 iPad Pro 11 M4 能复现 no-cover 的 bottom=25px，同时不会
+        把单台设备观测泛化到其它 iPad 或 iPhone。
         """
-        if sid not in self._safe_sessions or not self.safe_area:
+        if sid not in self._safe_sessions or (
+                not self.safe_area and not self.safe_area_no_cover):
             return
         try:
             res = await self._send("Runtime.evaluate", {
@@ -31003,14 +31138,8 @@ class MobileEmulationSession:
         content = str(((res or {}).get("result") or {}).get("value") or "")
         # 关键字大小写不敏感、允许 "viewport-fit = cover"（空白归一化后判定）
         cover = "viewport-fit=cover" in "".join(content.lower().split())
-        with contextlib.suppress(Exception):
-            await self._send("Emulation.setSafeAreaInsetsOverride", {
-                # max-inset 与 inset 同值：真机 Safari 竖屏下浏览器 UI 可收缩
-                # 的余量未观测到差异，取保守口径（见方案文档 §2.16.1）
-                "insets": {**self.safe_area,
-                           **{k + "Max": v for k, v in self.safe_area.items()}}
-                if cover else {},
-            }, session_id=sid, timeout=5.0)
+        effective = self.safe_area if cover else self.safe_area_no_cover
+        await self._set_safe_area(sid, effective)
 
     async def _safe_area_after_nav(self, sid: str) -> None:
         """主文档提交后：清零并按新文档重新判定。
@@ -31020,6 +31149,13 @@ class MobileEmulationSession:
         DOMContentLoaded 再兜底一次（见 _read_loop）。
         """
         try:
+            # 同一设备的 cover/no-cover 校准完全相同时，真机两种页面
+            # 口径一致，导航不应先清零再等待 meta 解析；直接重放值可
+            # 消除首帧读数为 0 的短窗口。不同校准继续走原有判定流程。
+            if (self.safe_area_no_cover
+                    and self.safe_area_no_cover == self.safe_area):
+                await self._set_safe_area(sid, self.safe_area)
+                return
             await self._clear_safe_area(sid)
             for delay in (0.0, 0.03, 0.12):
                 if delay:
@@ -31153,7 +31289,7 @@ class MobileEmulationSession:
         if self.platform:
             ua_params["platform"] = self.platform
         if self.locale:
-            langs = _locale_languages(self.locale)
+            langs = _locale_languages(self.locale, ios=self.ios)
             ua_params["acceptLanguage"] = ",".join(langs) if langs else self.locale
         try:
             await self._send("Emulation.setUserAgentOverride", ua_params,

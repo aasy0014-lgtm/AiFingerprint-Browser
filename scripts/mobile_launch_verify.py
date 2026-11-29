@@ -7068,7 +7068,7 @@ async def viewport_overflow_probe(page, port: int) -> dict:
 
 
 async def safe_area_probe(page, port: int) -> dict:
-    """安全区：cover 页面按机型取真机口径，普通页面为 0，跨导航不残留。"""
+    """读取仿真在 cover/plain 页面及跨导航后的安全区值。"""
     out: dict = {}
     for name, path in (("cover", "/safe-area-cover"),
                        ("plain", "/safe-area-plain"),
@@ -7186,19 +7186,21 @@ _INTL_TZ_STYLE = {
 def _accept_language_matches(header: str | None, languages) -> bool:
     """Accept-Language 头是否与 navigator.languages 同构。
 
-    真机两引擎都把首选语言放在最前、语族按 q=0.9 追加：
-    `navigator.languages == ["en-US", "en"]` ↔ `en-US,en;q=0.9`。
-    裸单值（`en-US`）说明走的是内核 acceptLanguage 覆盖的归一化结果，
-    与 `navigator.languages` 的两段列表对不上。
+    Android Chrome 把语族按 q=0.9 追加；iPad Safari 的 JS 列表只有
+    首选项，但 HTTP 头仍可带 WebKit 的语族 fallback。故单项列表要求头
+    的首段精确相等，多项列表才要求第二段为 q=0.9。
     """
     if not header or not isinstance(languages, (list, tuple)) or not languages:
         return False
     parts = [p.strip().lower() for p in str(header).split(",") if p.strip()]
-    if len(parts) < 2:
-        return False
-    head, second = parts[0], parts[1]
+    head = parts[0]
     if head != str(languages[0]).lower():
         return False
+    if len(languages) == 1:
+        return head == str(languages[0]).lower()
+    if len(parts) < 2:
+        return False
+    second = parts[1]
     if ";" not in second:
         return False
     lang, _, weight = second.partition(";")
@@ -7904,10 +7906,27 @@ async def main() -> int:
             print("\n== 自动播放策略（无手势）==")
             print(json.dumps(autoplay_state, ensure_ascii=False))
 
-            # ---- 安全区（P2-5 后半）：env(safe-area-inset-*) 计算值 ----
+            # ---- 安全区：报告当前仿真读数及已采真机参照 ----
             safe_area_state = await safe_area_probe(page, oopif_state["port"])
-            print("\n== 安全区（cover / 普通页面 / 二次 cover）==")
+            if (target_os == "ios"
+                    and fp.get("device_model") == 'iPad Pro 11" (M4)'):
+                plain = safe_area_state.get("plain") or {}
+                reference = {"top": "0px", "bottom": "25px"}
+                simulated = {key: plain.get(key) for key in reference}
+                safe_area_state["real_device_reference"] = {
+                    "source": "two same-device no-cover captures, 2026-11-27",
+                    "sample_count": 2,
+                    "variant": "no-cover",
+                    "observed": reference,
+                    "simulated": simulated,
+                    "matches": simulated == reference,
+                }
+            print("\n== 安全区（当前仿真读数 / 已采真机参照）==")
             print(json.dumps(safe_area_state, ensure_ascii=False))
+            _safe_ref = safe_area_state.get("real_device_reference") or {}
+            if _safe_ref and not _safe_ref.get("matches"):
+                print("⚠️ 已知安全区兼容性差异：no-cover 仿真读数与两份 iPad "
+                      "真机样本不同；该参照单独报告，不计入策略自检通过项。")
 
             # ---- F-238：横向溢出页的视口读数（shrink-to-fit 分歧）----
             vp_overflow_state = await viewport_overflow_probe(
@@ -7952,6 +7971,8 @@ async def main() -> int:
     except (TypeError, ValueError):
         browser_major = 0
     runtime_spec = derive_spec(fpd, target_os)
+    expected_launch_languages = ["zh-CN"] if target_os == "ios" \
+        else ["zh-CN", "zh"]
     expected_p3 = runtime_spec.get("displayGamut") == "p3"
     ev_touch = [str(e) for e in (event_state.get("touch") or [])]
     ev_mouse = [str(e) for e in (event_state.get("mouse") or [])]
@@ -8184,7 +8205,7 @@ async def main() -> int:
         ),
         "Navigator 语言与 launch.locale 同源": (
             state.get("language") == "zh-CN"
-            and state.get("languages") == ["zh-CN", "zh"]),
+            and state.get("languages") == expected_launch_languages),
         "时区覆盖生效（launch.timezone）": state.get("timezone") == "America/Los_Angeles",
         # 内核 --lang/acceptLanguage 只改 navigator.language，改不动 ICU 默认
         # locale；Intl 必须由 Emulation.setLocaleOverride 对齐，否则宿主中文机器
@@ -8218,7 +8239,7 @@ async def main() -> int:
         "竞态：首文档时区已对齐": probe.get("tz") == "America/Los_Angeles",
         "竞态：首文档语言序列已对齐": (
             probe.get("lang") == "zh-CN"
-            and probe.get("langs") == ["zh-CN", "zh"]),
+            and probe.get("langs") == expected_launch_languages),
         "竞态：首文档 GPU 已替换": (probe.get("webgl") or "") == vc.get("renderer"),
         # ---- F-86：UA 竞态兜底 ----
         # 首文档 UA 一旦落成内核默认 iOS 形态（iPad 机型表现为 UA 与
@@ -8354,12 +8375,13 @@ async def main() -> int:
     rp = sensor.get("requestPermission") or {}
     rp_no_gesture = sensor.get("noGesture") or {}
     rp_gesture = sensor.get("gesture") or {}
-    # ---- 安全区（P2-5 后半）：cover 页面取机型口径，普通页面为 0 ----
+    # ---- 安全区：当前运行策略和本次动态读数 ----
     sa = safe_area_state if isinstance(safe_area_state, dict) else {}
     sa_cover = sa.get("cover") or {}
     sa_plain = sa.get("plain") or {}
     sa_again = sa.get("coverAgain") or {}
     sa_spec = derive_spec(fpd, target_os).get("safeArea") or {}
+    sa_plain_spec = derive_spec(fpd, target_os).get("safeAreaNoCover") or {}
     # ---- F-238：横向溢出页的视口读数 ----
     vpo = vp_overflow_state if isinstance(vp_overflow_state, dict) else {}
     # ---- 引擎面「一行判假」信号（iOS 批次）----
@@ -10159,10 +10181,10 @@ async def main() -> int:
                 sa_cover.get("viewportFitCover") is True
                 and sa_cover.get("top") == f"{int(sa_spec.get('top', 0))}px"
                 and sa_cover.get("bottom") == f"{int(sa_spec.get('bottom', 0))}px"),
-            "安全区：普通页面 env() == 0（WebKit 只在 cover 下避让）": (
+            "安全区：no-cover 按机型校准值（缺省仍为 0）": (
                 sa_plain.get("viewportFitCover") is False
-                and sa_plain.get("top") == "0px"
-                and sa_plain.get("bottom") == "0px"),
+                and sa_plain.get("top") == f"{int(sa_plain_spec.get('top', 0))}px"
+                and sa_plain.get("bottom") == f"{int(sa_plain_spec.get('bottom', 0))}px"),
             "安全区：跨导航不残留（二次 cover 与首次一致）": (
                 sa_again.get("top") == sa_cover.get("top")
                 and sa_again.get("bottom") == sa_cover.get("bottom")),
@@ -10635,10 +10657,11 @@ async def main() -> int:
                     and h.get("bodyOwn") is False
                     and h.get("frameOwn") is False)(
                     (state.get("protoDrop") or {}).get("webkitHandlers"))),
-            # ---- F-31：storage.estimate 为 1 GiB 且无 usageDetails ----
-            "storage.estimate：quota == 1048576000 且仅 {quota, usage}": (
+            # ---- F-31：storage.estimate 按设备 profile 配额且无 usageDetails ----
+            "storage.estimate：quota == profile 配额且仅 {quota, usage}": (
                 isinstance(state.get("storageEstimate"), dict)
-                and state["storageEstimate"].get("quota") == 1048576000
+                and state["storageEstimate"].get("quota")
+                    == int(runtime_spec.get("storageQuotaBytes") or 1048576000)
                 and state["storageEstimate"].get("keys") == ["quota", "usage"]
                 and state["storageEstimate"].get("usageDetails") is False),
             # ---- F-32：enumerateDevices 无 audiooutput ----

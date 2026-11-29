@@ -31,6 +31,7 @@ from app.mobile_cdp_injector import (
     _normalize_locale,
     _parse_ios_version,
     _ua_ios_version,
+    accept_language_header,
     build_mobile_patch,
     build_worker_patch,
     derive_spec,
@@ -403,6 +404,13 @@ def test_android(devices: dict) -> None:
     fp = create_mobile_fingerprint("android", "preset", "Google", device_model="Pixel 8 Pro")
     check("具体机型筛选生效", fp["manufacturer"] == "Google" and fp["device_model"] == "Pixel 8 Pro",
           f"{fp['manufacturer']} {fp['device_model']}")
+    ipad_prefixed = create_mobile_fingerprint(
+        "ios", "preset", "Apple",
+        device_model='Apple iPad Pro 11" (M4)')
+    check("摘要中的品牌前缀机型名可直接用于 VERIFY_DEVICE",
+          ipad_prefixed["manufacturer"] == "Apple"
+          and ipad_prefixed["device_model"] == 'iPad Pro 11" (M4)',
+          f"{ipad_prefixed['manufacturer']} {ipad_prefixed['device_model']}")
     for brand, model in (
         ("Xiaomi", "Xiaomi 14T"),
         ("Xiaomi", "Xiaomi 15 Ultra"),
@@ -566,10 +574,12 @@ def test_generate_randomness(devices: dict) -> None:
             if fp["health"]["warnings"]:
                 bad += 1
     check("40 套均无体检告警", bad == 0, f"{bad} 套告警")
-    # 真机 Chrome Android 110+ 全量 UA 缩减：所有 Android 机型共用同一条
-    # `Android 10; K` 串，差异只落在 UA-CH 高熵（机型 / 系统版本）。
-    # iOS 不在缩减范围，UA 仍随版本多元。旧的「≥12 种 UA」断言前提已不成立。
-    check("Android UA 已收敛为单一缩减形态", len(seen_android_ua) <= 1,
+    # 真机 Chrome Android 110+ 全量 UA 缩减：所有 Android 机型共用
+    # `Android 10; K` 串；手机与平板只在标准的 `Mobile` 标记上有两种形态，
+    # 机型/系统版本差异只落在 UA-CH 高熵提示。iOS 不在缩减范围，UA 仍多元。
+    android_shapes_ok = len(seen_android_ua) <= 2 and all(
+        _RE_ANDROID_UA.match(u) is not None for u in seen_android_ua)
+    check("Android UA 已收敛为手机/平板两种缩减形态", android_shapes_ok,
           f"{len(seen_android_ua)} 种: {sorted(seen_android_ua)[:2]}")
     check("UA-CH 高熵面保持多元（≥12 种 机型/版本组合）",
           len(seen_ch) >= 12, f"{len(seen_ch)} 种")
@@ -632,6 +642,33 @@ def test_engines_compat() -> None:
           _normalize_locale("not a locale") == ""
           and _normalize_locale("en-US,en;q=0.9") == ""
           and _locale_languages("not a locale") == [])
+
+    # F-238：iPad Safari 真机语言面。页面/Worker 只暴露首选项，HTTP
+    # 仍保留 WebKit 的语族 fallback（简体中文为 zh-Hans）。
+    _ios_probe = create_mobile_fingerprint(
+        "ios", "preset", "Apple", device_model='iPad Pro 11" (M4)')
+    _ios_fp = _ios_probe["fingerprint"]
+    _ios_spec = derive_spec(_ios_fp, "ios", "zh-CN")
+    check("F-238：iOS navigator.languages 仅首选项",
+          _ios_spec.get("language") == "zh-CN"
+          and _ios_spec.get("languages") == ["zh-CN"])
+    _ios_stored_spec = derive_spec(_ios_fp, "ios")
+    check("F-238：iOS 未指定 locale 也收敛存档语言池",
+          _ios_stored_spec.get("languages") == [
+              _ios_fp["navigator"]["languages"][0]])
+    check("F-238：iOS Accept-Language 使用 zh-Hans fallback",
+          accept_language_header("zh-CN", ios=True) == "zh-CN,zh-Hans;q=0.9")
+    check("F-238：iOS 页面/Worker 语言序列一致",
+          '"languages": ["zh-CN"]' in build_mobile_patch(_ios_spec)
+          and '"languages": ["zh-CN"]' in build_worker_patch(_ios_spec))
+    check("F-238：iPad Pro 11 配额按真机校准",
+          _ios_spec.get("storageQuotaBytes") == 41200000000)
+    check("F-238：iPad Pro 11 cover 安全区按真机校准",
+          _ios_spec.get("safeArea") == {
+              "top": 0, "bottom": 25, "left": 0, "right": 0})
+    check("F-238：页面/Worker quota 使用同一 profile 值",
+          '"storageQuotaBytes": 41200000000' in build_mobile_patch(_ios_spec)
+          and '"storageQuotaBytes": 41200000000' in build_worker_patch(_ios_spec))
 
     # ---- F-99：Android 显示色域按机型/可选字段下发 ----
     _engine_major = (chrome_version() or "156.0.0.0").split(".", 1)[0]
@@ -759,7 +796,8 @@ def test_engines_compat() -> None:
     check("F-199：WebM/Ogg 按 iOS 17.4/18.4 分别门控",
           _media_gate_ok, str(_media_gate_got))
 
-    # ---- WebGPU 适配器口径（内核 148 二进制内嵌的 Dawn gpu_info 字面量实证：
+    # ---- WebGPU 适配器口径（内核 152.0.7977.82 二进制内嵌的 Dawn gpu_info 字面量
+    #      实证，10 个架构 token 逐个 grep 命中；148 时代同一结论亦成立：
     #      Qualcomm 代际 adreno-Nxx / ARM valhall·gen-5 / Samsung rdna-N /
     #      ImgTec d-series；非库内 GPU 不伪造）----
     for renderer, want in (
@@ -854,11 +892,10 @@ def test_engines_compat() -> None:
     check("F-103：iOS 27 按版本只摘 getDisplayMedia，Capture Handle 仍删",
           (derive_spec(_ios27, "ios")["dropMembers"].get("MediaDevices")
            or []) == ["setCaptureHandleConfig"])
-    check("F-104：iOS Canvas 2D 六项删除，filter 保留",
+    check("F-104/F-226：iOS Canvas 2D 专有属性删除",
           _dropped(dm_ios, "CanvasRenderingContext2D",
                    ["fontKerning", "fontStretch", "fontVariantCaps",
-                    "isContextLost", "lang", "textRendering"])
-          and "filter" not in (dm_ios.get("CanvasRenderingContext2D") or [])
+                    "isContextLost", "lang", "textRendering", "filter"])
           and "CanvasRenderingContext2D" not in dm_and)
     check("iOS ScreenOrientation：lock/unlock 缺席（WebKit 只读方向面）",
           _dropped(dm_ios, "ScreenOrientation", ["lock", "unlock"])
@@ -879,11 +916,11 @@ def test_engines_compat() -> None:
     check("F-105：Element.startViewTransition 删除，Document 级不受影响",
           _dropped(dm_ios, "Element", ["startViewTransition"])
           and "startViewTransition" not in (dm_ios.get("Document") or []))
-    check("F-108：HTMLMediaElement 三项删除，webkit 计数器保留",
+    check("F-108/F-226：HTMLMediaElement 专有属性删除",
           _dropped(dm_ios, "HTMLMediaElement",
                    ["captureStream", "controlsList", "loading"])
-          and not {"webkitAudioDecodedByteCount", "webkitVideoDecodedByteCount"}
-              & set(dm_ios.get("HTMLMediaElement") or []))
+          and {"webkitAudioDecodedByteCount", "webkitVideoDecodedByteCount"} <=
+              set(dm_ios.get("HTMLMediaElement") or []))
     check("F-109：iOS 删 3 名；Android 只删 phrases/processLocally",
           _dropped(dm_ios, "webkitSpeechRecognition",
                    ["grammars", "phrases", "processLocally"])
@@ -930,14 +967,17 @@ def test_engines_compat() -> None:
           and all(r.get("enum") is False
                   for r in (add_ios.get("handlers") or [])
                   if r.get("ctor") == "Element"))
+    ios_handlers_182 = _ios_handlers((18, 2))
     check("F-119：body/frameset 补 onpageswap/onpagereveal（可枚举）",
-          all((c, n) in h_ios for c in ("HTMLBodyElement",
-                                        "HTMLFrameSetElement")
+          all((c, n) in {(r.get("ctor"), r.get("name"))
+                         for r in ios_handlers_182}
+              for c in ("HTMLBodyElement", "HTMLFrameSetElement")
               for n in ("onpageswap", "onpagereveal"))
           and all(r.get("enum") is not False
-                  for r in (add_ios.get("handlers") or [])
+                  for r in ios_handlers_182
                   if r.get("ctor") in ("HTMLBodyElement",
-                                       "HTMLFrameSetElement")))
+                                       "HTMLFrameSetElement")
+                  and r.get("name") in ("onpageswap", "onpagereveal")))
     check("F-119：18.2 以下不补（版本门控）",
           not any(h.get("name") in ("onpageswap", "onpagereveal")
                   for h in _ios_handlers((18, 0)))

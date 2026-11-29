@@ -79,14 +79,26 @@ def _memory_class(ram_gb: int) -> int:
 
 
 def _device_identifier_matches(device: Dict[str, Any], device_model: str) -> bool:
-    """匹配用户可见机型名或设备型号代码（大小写不敏感）。"""
+    """匹配用户可见机型名或设备型号代码（大小写不敏感）。
+
+    管理端摘要会把品牌显示在机型名前（例如
+    ``Apple iPad Pro 11" (M4)``），而设备库的 ``market_name`` 只保存
+    ``iPad Pro 11" (M4)``。命令行复制摘要文本时也应能直接命中，因此同时
+    接受 ``品牌 + market_name/model`` 的展示形态。
+    """
     wanted = str(device_model or "").strip().casefold()
     if not wanted:
         return False
-    return wanted in {
-        str(device.get("market_name") or "").strip().casefold(),
-        str(device.get("model") or "").strip().casefold(),
-    }
+    brand = str(device.get("brand") or "").strip()
+    market_name = str(device.get("market_name") or "").strip()
+    model = str(device.get("model") or "").strip()
+    candidates = {market_name.casefold(), model.casefold()}
+    if brand:
+        if market_name:
+            candidates.add(f"{brand} {market_name}".casefold())
+        if model:
+            candidates.add(f"{brand} {model}".casefold())
+    return wanted in candidates
 
 
 def find_device(target_os: str, device_model: str,
@@ -4220,6 +4232,13 @@ def generate_mobile_fingerprint(
         "cssViewportHeight": viewport_h,
     }
 
+    # iPadOS Safari 真机的语言列表是单项（HTTP 层仍会带一个脚本语族
+    # fallback，例如 zh-CN,zh-Hans;q=0.9）。Android Chrome 继续沿用
+    # Chromium 的 locale + 语族短列表；两者不能共用一份 languages 数组。
+    default_language = "zh-CN"
+    default_languages = ([default_language] if target_os == "ios"
+                         else [default_language, "zh", "en-US", "en"])
+
     navigator = {
         "userAgent": user_agent,
         "userAgentData": ua_ch,
@@ -4229,8 +4248,8 @@ def generate_mobile_fingerprint(
         "appVersion": app_version,
         "oscpu": None,  # Chrome/Safari 均不暴露 oscpu（Firefox 专有属性）
         "webdriver": False,
-        "language": "zh-CN",
-        "languages": ["zh-CN", "zh", "en-US", "en"],
+        "language": default_language,
+        "languages": default_languages,
         "platform": nav_platform,
         # F-237：iOS 不能照抄 SoC 标称核数。WebKit 把 hardwareConcurrency
         # 硬钳成 4 或 8，与机型无关——源码（NavigatorBase.cpp，自 2023 年
@@ -4330,6 +4349,15 @@ def generate_mobile_fingerprint(
             # platform 为 MacIntel，其余读数不变。运行期注入层据此区分
             # 「iPad 屏 + 桌面 UA」这一组合，check_health 也据此放宽 platform。
             "desktopMode": bool(desktop_mode),
+            # 真机采样校准项（允许按机型覆盖，缺失时由运行期保守回退）：
+            # iPad Pro 11 (M4) / iPadOS 27.2.1 HTTPS 实测 quota≈41.2 GB，
+            # viewport-fit=cover 的 safe-area 为 top=0、bottom=25。
+            "storageQuotaGB": device.get("storage_quota_gb"),
+            "safeAreaCover": dict(device.get("safe_area_cover") or {}),
+            # 同一台设备的两份 no-cover 真机样本也读到 bottom=25px。
+            # 这是按机型校准的显式事实，不外推到其它 iPad；缺失时运行期
+            # 继续使用 cover-only 的保守策略。
+            "safeAreaNoCover": dict(device.get("safe_area_no_cover") or {}),
             "connectionType": connection_type,
             "downlinkMax": downlink_max,
             # F-123：机型能力位随档案落库（与 derive_spec 同口径），否则 A17

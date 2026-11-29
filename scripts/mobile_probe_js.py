@@ -134,6 +134,10 @@ async function fpwbProbe(opts) {
       status.textContent = '采集中（约 3 秒）… 授权结果 ' + JSON.stringify(perm);
       try {
         payload = await run();
+        // 真机采集页会在页面外层声明 viewport 变体；把它写入结果，
+        // 这样 cover / no-cover 对拍时不依赖文件名或手工备注。
+        payload.collection_variant = window.__fpwbCollectorVariant || null;
+        payload.collection_viewport_meta = window.__fpwbCollectorViewportMeta || null;
         payload.sensor_permission = perm;
         out.value = JSON.stringify(payload, null, 1);
         document.title = 'fpwb-probe-done';
@@ -161,8 +165,11 @@ async function fpwbProbe(opts) {
     sendBtn.onclick = function () {
       if (!payload) { status.textContent = '还没有采集结果'; return; }
       status.textContent = '上传中…';
-      fetch('/submit', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-                         body: JSON.stringify(payload) })
+      var headers = { 'Content-Type': 'application/json' };
+      if (window.__fpwbCollectorVariant) {
+        headers['X-FPWB-Collection-Variant'] = window.__fpwbCollectorVariant;
+      }
+      fetch('/submit', { method: 'POST', headers: headers, body: JSON.stringify(payload) })
         .then(function (r) { return r.text(); })
         .then(function (t) { status.textContent = '已上传：' + t; })
         .catch(function (e) { status.textContent = '上传失败（可改用复制）：' + e.message; });
@@ -224,11 +231,11 @@ async function readMain() {
     gestureEvent: typeof GestureEvent,
   };
   out.sensors = {
-    doe: typeof DeviceOrientationEvent,
-    dme: typeof DeviceMotionEvent,
+    doe: typeof window.DeviceOrientationEvent,
+    dme: typeof window.DeviceMotionEvent,
     ondeviceorientation: 'ondeviceorientation' in window,
     ondevicemotion: 'ondevicemotion' in window,
-    reqPerm: safe(() => typeof DeviceOrientationEvent.requestPermission),
+    reqPerm: safe(() => typeof (window.DeviceOrientationEvent || {}).requestPermission),
   };
   out.sensors.accelPerm = await safeA(async () => (await navigator.permissions.query({ name: 'accelerometer' })).state);
   out.sensors.gyroPerm = await safeA(async () => (await navigator.permissions.query({ name: 'gyroscope' })).state);
@@ -396,11 +403,12 @@ function readEngine() {
     },
     sensors: (() => {
       // 读原型成员前必须逐个确认构造器存在：真机 iOS 未授权传感器时不一定
-      // 有这两个全局（Android 上也可能被裁剪），裸写 `DeviceOrientationEvent
-      // .prototype` 会抛 ReferenceError，把整份 readEngine 读数一起炸掉——
-      // 现场看到的是「探针崩了」，而不是「这项缺席」。
-      const DME = typeof DeviceMotionEvent === 'function' ? DeviceMotionEvent : null;
-      const DOE = typeof DeviceOrientationEvent === 'function' ? DeviceOrientationEvent : null;
+      // 这两个构造器在 iOS Safari 上可能完全缺席。始终从 window 取值，
+      // 避免 JSC 对缺失的裸全局抛 ReferenceError，把整段读数一起炸掉。
+      const DME = typeof window.DeviceMotionEvent === 'function'
+        ? window.DeviceMotionEvent : null;
+      const DOE = typeof window.DeviceOrientationEvent === 'function'
+        ? window.DeviceOrientationEvent : null;
       const dmeProto = DME && DME.prototype;
       const doeProto = DOE && DOE.prototype;
       return {
@@ -520,8 +528,8 @@ async function readSensor(ms) {
     requestPermission: {
       motion: typeof (window.DeviceMotionEvent || {}).requestPermission,
       orientation: typeof (window.DeviceOrientationEvent || {}).requestPermission },
-    orientationAbsoluteInProto: (typeof DeviceOrientationEvent === 'function')
-      && ('absolute' in DeviceOrientationEvent.prototype),
+    orientationAbsoluteInProto: (typeof window.DeviceOrientationEvent === 'function')
+      && ('absolute' in window.DeviceOrientationEvent.prototype),
     onDeviceOrientationAbsolute: 'ondeviceorientationabsolute' in window,
     intervals: { motion: null },
     samples: { motion: [], orientation: [] },
