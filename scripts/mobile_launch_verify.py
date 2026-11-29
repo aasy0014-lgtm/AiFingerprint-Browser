@@ -69,7 +69,8 @@ from app.mobile_cdp_injector import (
 )
 from app.mobile_fingerprints import (
     _add_members, _ios_av1_capable, _IOS_PROTO_ORDER, _IOS_PROTO_ORDER_IPAD,
-    _IOS_SW_GLOBAL_DROPS, _IOS_WORKER_NAV_PROTO, _worker_proto_order,
+    _IOS_SW_GLOBAL_DROPS, _IOS_WORKER_GLOBAL_DROPS, _IOS_WORKER_NAV_PROTO,
+    _worker_proto_order,
     find_device,
 )
 
@@ -90,6 +91,17 @@ def _sw_probe_globals() -> str:
     就有的接口，所以「在 SW 缺席」是这一条通道才成立的期望。
     """
     return json.dumps(sorted(_IOS_SW_GLOBAL_DROPS), ensure_ascii=False)
+
+
+def _worker_global_drops() -> str:
+    """F-239：专用 Worker 全局的删除表（`workerAdd.globalDrops`，32 名）。
+
+    名单从表本身生成，不在 HTML 里手抄——上一轮的泄漏正是「表里 32 名、
+    探针只测了 6 名」的盲区。与 `_IOS_REMOVE_WORKER_GLOBALS`（另 6 名，
+    由 `platW` 单独覆盖）互不重叠。
+    """
+    return json.dumps(list(_IOS_WORKER_GLOBAL_DROPS), ensure_ascii=False)
+
 
 # F-225：原型成员序批量探针。只回传顺序表里那些构造器的自有成员名——全量
 # 无排序扫描约 390 KB，没必要。构造器取不到（版本门控删掉了全局）或
@@ -4402,7 +4414,12 @@ try {
     + ' polygon: e.some(function (x) { return /polygon_mode/i.test(x); }),'
     + ' timer: e.some(function (x) { return /disjoint_timer_query/i.test(x); }),'
     + ' maxTex: g.getParameter(g.MAX_TEXTURE_SIZE)}; } catch (e) { return "ERR"; } })()'
-    + ' , platW: (function () { var ns = ["IdleDetector","WebSocketStream","ImageDecoder","FileSystemObserver","Scheduler","scheduler","VideoDecoder","BarcodeDetector","URLPattern","WebGL2RenderingContext","Notification","PushManager","PushSubscription","PushSubscriptionOptions"];'
+    + ' , platW: (function () { var ns = ["IdleDetector","WebSocketStream","ImageDecoder","FileSystemObserver","Scheduler","scheduler","VideoDecoder","BarcodeDetector","URLPattern","WebGL2RenderingContext","Notification","PushManager","PushSubscription","PushSubscriptionOptions","PressureObserver","PressureRecord"];'
+    + ' var o = {}; for (var i = 0; i < ns.length; i++) { try { o[ns[i]] = typeof self[ns[i]]; } catch (e) { o[ns[i]] = "ERR"; } } return o; })()'
+    // F-239：workerAdd.globalDrops 全表（32 名）。名单由 _worker_global_drops()
+    // 从表本身生成，不在 HTML 里手抄——上一轮的泄漏正是「表里 32 名、探针
+    // 只测了 6 名」的盲区。platW 只带固定的小名单（含正对照），这里覆盖整表。
+    + ' , wkDrop: (function () { var ns = __WORKER_DROPS__;'
     + ' var o = {}; for (var i = 0; i < ns.length; i++) { try { o[ns[i]] = typeof self[ns[i]]; } catch (e) { o[ns[i]] = "ERR"; } } return o; })()'
     + ' , intlV8: (function () { try { return "v8BreakIterator" in Intl; } catch (e) { return "ERR"; } })()'
     + ' , intlOwn: (function () { try { return Object.getOwnPropertyNames(Intl).indexOf("v8BreakIterator") !== -1; } catch (e) { return "ERR"; } })()'
@@ -5460,7 +5477,12 @@ try {
     + ' polygon: e.some(function (x) { return /polygon_mode/i.test(x); }),'
     + ' timer: e.some(function (x) { return /disjoint_timer_query/i.test(x); }),'
     + ' maxTex: g.getParameter(g.MAX_TEXTURE_SIZE)}; } catch (e) { return "ERR"; } })()'
-    + ' , platW: (function () { var ns = ["IdleDetector","WebSocketStream","ImageDecoder","FileSystemObserver","Scheduler","scheduler","VideoDecoder","BarcodeDetector","URLPattern","WebGL2RenderingContext","Notification","PushManager","PushSubscription","PushSubscriptionOptions"];'
+    + ' , platW: (function () { var ns = ["IdleDetector","WebSocketStream","ImageDecoder","FileSystemObserver","Scheduler","scheduler","VideoDecoder","BarcodeDetector","URLPattern","WebGL2RenderingContext","Notification","PushManager","PushSubscription","PushSubscriptionOptions","PressureObserver","PressureRecord"];'
+    + ' var o = {}; for (var i = 0; i < ns.length; i++) { try { o[ns[i]] = typeof self[ns[i]]; } catch (e) { o[ns[i]] = "ERR"; } } return o; })()'
+    // F-239：workerAdd.globalDrops 全表（32 名）。名单由 _worker_global_drops()
+    // 从表本身生成，不在 HTML 里手抄——上一轮的泄漏正是「表里 32 名、探针
+    // 只测了 6 名」的盲区。platW 只带固定的小名单（含正对照），这里覆盖整表。
+    + ' , wkDrop: (function () { var ns = __WORKER_DROPS__;'
     + ' var o = {}; for (var i = 0; i < ns.length; i++) { try { o[ns[i]] = typeof self[ns[i]]; } catch (e) { o[ns[i]] = "ERR"; } } return o; })()'
     + ' , intlV8: (function () { try { return "v8BreakIterator" in Intl; } catch (e) { return "ERR"; } })()'
     + ' , intlOwn: (function () { try { return Object.getOwnPropertyNames(Intl).indexOf("v8BreakIterator") !== -1; } catch (e) { return "ERR"; } })()'
@@ -7771,7 +7793,10 @@ async def main() -> int:
                     body = POST_FORM_HTML
                 else:
                     body = OOPIF_MAIN_HTML
-                data = body.replace("__PORT__", str(oopif_state["port"])).encode("utf-8")
+                data = body.replace("__PORT__", str(oopif_state["port"])).replace(
+                    "__WORKER_DROPS__",
+                    _worker_global_drops() if target_os == "ios" else "[]",
+                ).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 for hname, hvalue in extra_headers.items():
@@ -11466,15 +11491,35 @@ async def main() -> int:
                 == ("function" if _ios_at_least(26) else "undefined")),
             # F-90：Notification / Push 族在 iOS Worker 全局同样缺席
             # （页面侧由 notifAbsent 断言，Worker 是独立全局，须单独收口）。
-            "平台API：Worker 侧 Notification / Push 族缺席": (
+            # F-239：PressureObserver / PressureRecord 一并锁。它们与
+            # IdleDetector 那批一样是「首脚本首行执行前才安装」的接口，暂停态
+            # 删除落空；只靠主补丁会在 Worker 里留下 `typeof === 'function'`
+            # 而页面是 undefined 的跨上下文矛盾。断言放这里，靠的正是
+            # _attach_worker_body 把 workerAdd.globalDrops 并入插桩断点清单。
+            "平台API：Worker 侧 Notification / Push / Pressure 族缺席": (
                 all((wk_main.get("platW") or {}).get(n) == "undefined"
                     for n in ("Notification", "PushManager", "PushSubscription",
-                              "PushSubscriptionOptions"))),
+                              "PushSubscriptionOptions", "PressureObserver",
+                              "PressureRecord"))),
+            # F-239：workerAdd.globalDrops 全表（32 名）在 Worker 全局缺席。
+            # 名单由 _worker_global_drops() 从表本身生成，表里加名字探针自动
+            # 跟着测——上一轮泄漏就是「表 32 名、探针 6 名」的盲区造成的。
+            "平台API：Worker 侧 globalDrops 全表缺席（32 名）": (
+                isinstance(wk_main.get("wkDrop"), dict)
+                and len(wk_main["wkDrop"]) >= 32
+                and all(v == "undefined" for v in wk_main["wkDrop"].values())),
             "平台API：跨域 iframe Worker 同口径": (
                 (fr_worker.get("platW") or {}).get("IdleDetector") == "undefined"
                 and (fr_worker.get("platW") or {}).get("Scheduler") == "undefined"
                 and (fr_worker.get("platW") or {}).get("VideoDecoder") == "function"
-                and (fr_worker.get("platW") or {}).get("Notification") == "undefined"),
+                and (fr_worker.get("platW") or {}).get("Notification") == "undefined"
+                # F-239：压力观测族在跨域 frame 的 Worker 里同样要删净
+                and all((fr_worker.get("platW") or {}).get(n) == "undefined"
+                        for n in ("PressureObserver", "PressureRecord"))
+                # F-239：globalDrops 全表在跨域 frame 的 Worker 里同口径
+                and isinstance(fr_worker.get("wkDrop"), dict)
+                and len(fr_worker["wkDrop"]) >= 32
+                and all(v == "undefined" for v in fr_worker["wkDrop"].values())),
             # ---- JavaScriptCore 引擎面（iOS 目标）----
             # 声明 iOS 而引擎是 V8 有四条独立判据，逐条对齐 WebKit；取证见
             # app/mobile_cdp_injector.py 的「JavaScriptCore 引擎面」注释块。

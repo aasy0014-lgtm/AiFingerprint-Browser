@@ -26472,9 +26472,12 @@ __FF_SRC__
         // 里一行 `'FontFaceSet' in self` 即可判假，故必须与页面同源补齐。
         //
         // 注入时机：Worker 被 setAutoAttach 门控暂停时 Runtime.evaluate。实测
-        // （/tmp/wkworker4/probe_persist.py）此刻的全局面与运行态完全一致
-        // （242 项逐名相同），且暂停态做的 delete 在放行后依然生效——所以补建
-        // 与删除都可以在这里一次做完，不需要 beforeScriptExecution 插桩。
+        // （/tmp/wkworker4/probe_persist.py）此刻的全局面与运行态基本一致
+        // （242 项里逐名相同），且暂停态做的 delete 在放行后依然生效——所以
+        // 补建与删除都可以在这里一次做完。**例外**：globalDrops 里的
+        // PressureObserver / PressureRecord 是首脚本首行执行前才装上的，
+        // 暂停态删不到，这里那次删除会落空（见 _attach_worker_body 里把它们
+        // 并入插桩断点清单的补删）。
         var __wkWIface = __wkWA.interfaces || null;
         // 反方向：WorkerNavigator 只留真机那 16 个成员（实测顺序即 navProto），
         // connection / deviceMemory / userAgentData 等一律删。globalDrops 是
@@ -30484,6 +30487,17 @@ class MobileEmulationSession:
                                   target_type: str) -> None:
         patch = build_worker_patch(self.spec)
         drops = list(self.spec.get("removeWorkerGlobals") or [])
+        # workerAdd.globalDrops 是 Worker 全局面的另一张删除表（32 项）。
+        # 主补丁的 __wkDropGlobals 会在暂停态删一次，但其中
+        # PressureObserver / PressureRecord 实测是在「首脚本首行执行前」才
+        # 被内核装成 self 的自有属性（不是 WorkerGlobalScope.prototype 成员，
+        # 原型上始终 undefined）——暂停态删的是空位，随后被装回，Worker 首行
+        # 读到的就是 function。这类「首行前才安装」的名字只有插桩断点这条
+        # 链路删得掉，故并入 drops 让 build_worker_drop_patch 兜底再删一次
+        # （重复删除幂等）。webkit 内核的 worker_drops 早已是同样合并口径。
+        for _n in ((self.spec.get("workerAdd") or {}).get("globalDrops") or []):
+            if _n not in drops:
+                drops.append(_n)
         # Intl 成员（v8BreakIterator）在页面表 removeGlobals 里，但 Worker 首
         # 脚本前同样需要补删——否则「页面 false、Worker true」构成跨上下文
         # 矛盾。合并进插桩断点的删除清单（build_worker_drop_patch 已按名尝试
