@@ -64,6 +64,19 @@ from registration_trace import (  # noqa: E402
 # 只放行白名单内的参数名，其余一律沿用 registration_trace 的全量打码。
 URL_VALUE_ALLOWLIST = {"rpcids"}
 
+# HTTP high-entropy Client Hints are only expected after a response advertises
+# them with ``Accept-CH``.  Keep the names in one place so the report can tell
+# apart "the site did not ask" from "the site asked but the browser never sent
+# them"—the latter is a real mobile-surface mismatch.
+HIGH_ENTROPY_HEADER_NAMES = frozenset({
+    "sec-ch-ua-model", "sec-ch-ua-platform-version", "sec-ch-ua-arch",
+    "sec-ch-ua-bitness", "sec-ch-ua-full-version",
+    "sec-ch-ua-full-version-list", "sec-ch-ua-wow64", "sec-ch-ua-form-factors",
+    "dpr", "sec-ch-dpr", "device-memory", "sec-ch-device-memory",
+    "viewport-width", "sec-ch-viewport-width", "viewport-height",
+    "sec-ch-viewport-height",
+})
+
 
 def _redacted_url(value: str) -> str:
     """保留 URL 结构；仅 rpcids 等白名单参数保留原值，其余查询值打码。"""
@@ -332,6 +345,96 @@ def _slot_meaning(path: str) -> str:
     return BEACON_SLOT_MEANINGS.get(tail, "")
 
 
+# `MjyMj` carries a compact device-data message inside the second RPC
+# parameter.  The logger deliberately stores only the shape tokens, so the
+# helper below can validate the wire layout without ever recovering a device
+# id, model, or service result.  The expected layout is the one documented in
+# docs/移动端真实指纹库.md: 16 slots, with seven leading empty protobuf fields,
+# three numeric capability fields, one empty string, two empty fields, and
+# three trailing numeric fields.
+EXPECTED_MJY_SLOT_COUNT = 16
+EXPECTED_MJY_NULL_SLOTS = (1, 2, 3, 4, 5, 6, 7, 12, 13)
+EXPECTED_MJY_EMPTY_STRING_SLOTS = (11,)
+EXPECTED_MJY_NUMBER_SLOTS = (8, 9, 10, 14, 15, 16)
+
+
+def _find_mjy_device_slots(shape: Any) -> list[Any] | None:
+    """Find the redacted 16-slot device array in an ``MjyMj`` request shape."""
+    candidates: list[list[Any]] = []
+
+    def visit(node: Any) -> None:
+        if isinstance(node, dict):
+            # `$json` is the only wrapper emitted by _body_shape; visiting it
+            # directly avoids treating the wrapper key as a data slot.
+            if "$json" in node:
+                visit(node["$json"])
+            else:
+                for child in node.values():
+                    visit(child)
+            return
+        if not isinstance(node, list):
+            return
+        # The MjyMj parameter is `[result, account_count, device_slots]` in
+        # the redacted shape, hence the two scalar tokens before the array.
+        if (len(node) >= 3 and node[0] == "<number>"
+                and node[1] == "<number>" and isinstance(node[2], list)
+                and len(node[2]) >= 12):
+            candidates.append(node[2])
+        for child in node:
+            visit(child)
+
+    visit(shape)
+    if not candidates:
+        return None
+    # Prefer the exact documented size; otherwise return the largest candidate
+    # so a future schema expansion is reported as a shape mismatch instead of
+    # being silently ignored.
+    return min(candidates, key=lambda slots: abs(len(slots) - EXPECTED_MJY_SLOT_COUNT))
+
+
+def _mjy_slot_summary(shape: Any) -> dict[str, Any]:
+    """Return structural metadata for the MjyMj device array only."""
+    slots = _find_mjy_device_slots(shape)
+    if slots is None:
+        return {
+            "found": False,
+            "slot_count": None,
+            "null_slots": [],
+            "empty_string_slots": [],
+            "number_slots": [],
+            "shape_matches_expected": False,
+        }
+
+    def positions(token: str) -> list[int]:
+        return [index + 1 for index, value in enumerate(slots) if value == token]
+
+    null_slots = positions("<null>")
+    empty_string_slots = positions("<empty-str>")
+    number_slots = positions("<number>")
+    matches = (
+        len(slots) == EXPECTED_MJY_SLOT_COUNT
+        and tuple(null_slots) == EXPECTED_MJY_NULL_SLOTS
+        and tuple(empty_string_slots) == EXPECTED_MJY_EMPTY_STRING_SLOTS
+        and tuple(number_slots) == EXPECTED_MJY_NUMBER_SLOTS
+    )
+    return {
+        "found": True,
+        "slot_count": len(slots),
+        "null_slots": null_slots,
+        "empty_string_slots": empty_string_slots,
+        "number_slots": number_slots,
+        "shape_matches_expected": matches,
+    }
+
+
+def _shape_fingerprint(shape: Any) -> str | None:
+    """Hash a redacted shape tree for within-log consistency checks."""
+    if not shape:
+        return None
+    raw = json.dumps(shape, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def _is_page_content(resource_type: str, content_type: str) -> bool:
     """只探测页面级响应正文：脚本/图片的 recaptcha 字样是库代码，不是挑战。"""
     return resource_type in {"document", "xhr", "fetch"} and bool(
@@ -426,9 +529,17 @@ def _walk_envelopes(node: Any, depth: int = 0) -> list[dict[str, Any]]:
     if isinstance(node, list):
         if (len(node) >= 3 and isinstance(node[0], str) and node[0] == "wrb.fr"
                 and isinstance(node[1], str)):
+            payload_value = node[2]
+            payload_present = payload_value not in (None, "", [], {})
+            if isinstance(payload_value, str):
+                # A batchexecute envelope frequently encodes an empty JSON
+                # array as the string "[]".  Treat that as an empty response,
+                # otherwise the report would call a normal MjyMj acknowledgement
+                # a payload-bearing response.
+                payload_present = payload_value.strip() not in {"", "[]", "{}", "null"}
             envelope: dict[str, Any] = {
                 "rpcid": node[1][:80],
-                "payload_present": node[2] not in (None, "", [], {}),
+                "payload_present": payload_present,
                 "trailing": [("<null>" if v is None else "<value>") for v in node[3:7]],
             }
             payload = node[2]
@@ -820,6 +931,73 @@ def analyze(events: list[dict[str, Any]]) -> dict[str, Any]:
                 rpc_calls.append({"t": signal.get("t"), "sent": "",
                                   "responses": [entry]})
 
+    # Native-integrity RPC diagnostics.  This is intentionally structural:
+    # request values remain redacted, while the report records whether the
+    # expected 16-slot device message was actually sent and whether its shape
+    # stayed stable across repeated calls.
+    mjy_calls: list[dict[str, Any]] = []
+    for call in rpc_calls:
+        if str(call.get("sent") or "") != "MjyMj":
+            continue
+        summary = _mjy_slot_summary(call.get("body_shape"))
+        responses_for_call = call.get("responses") or []
+        mjy_calls.append({
+            "t": call.get("t"),
+            "body_length": call.get("body_length"),
+            "slot_summary": summary,
+            "response_count": len(responses_for_call),
+            "response_times": [row.get("t") for row in responses_for_call[:5]],
+            "response_payload_present": [
+                row.get("payload_present") for row in responses_for_call[:5]
+            ],
+        })
+    mjy_layouts = [
+        json.dumps(row["slot_summary"], sort_keys=True)
+        for row in mjy_calls if row["slot_summary"].get("found")
+    ]
+    integrity = {
+        "mjy_mj": {
+            "observed": bool(mjy_calls),
+            "count": len(mjy_calls),
+            "calls": mjy_calls[:20],
+            "shape_consistent": len(set(mjy_layouts)) <= 1,
+            "values_recorded": False,
+            "interpretation": (
+                "只记录结构；设备 ID、Play 服务版本、电话/SIM 结果和服务端证明值均未落盘"
+            ),
+        },
+    }
+
+    # Browserinfo should keep one stable shape during a run.  A shape hash is
+    # sufficient for drift detection and does not expose any payload value.
+    beacon_shapes = [_shape_fingerprint((row.get("body") or {}).get("shape"))
+                     for row in beacons]
+    beacon_lengths = [((row.get("body") or {}).get("length")) for row in beacons
+                      if (row.get("body") or {}).get("length") is not None]
+    integrity["browserinfo"] = {
+        "count": len(beacons),
+        "body_lengths": sorted(set(beacon_lengths)),
+        "shape_hashes": sorted(set(filter(None, beacon_shapes))),
+        "shape_consistent": len(set(filter(None, beacon_shapes))) <= 1,
+    }
+
+    # Response events are retained even when the body probe is unavailable
+    # (for example when navigation unloads the stream).  Use them for timing,
+    # so a missing body_signal does not erase the decisive server-side window.
+    rpc_response_times: dict[str, list[float]] = defaultdict(list)
+    for response in responses:
+        if "batchexecute" not in str(response.get("url") or ""):
+            continue
+        query = dict(parse_qsl(urlsplit(str(response.get("url") or "")).query))
+        rpcid = str(query.get("rpcids") or "")
+        if rpcid and response.get("t") is not None:
+            rpc_response_times[rpcid].append(float(response["t"]))
+    integrity["timing"] = {
+        "mjy_to_first_browserinfo_ms": None,
+        "mjy_response_to_challenge_ms": None,
+        "znd7td_response_to_challenge_ms": None,
+    }
+
     # 重定向链：按 redirected_from 串起来，只取顶层 document 请求。
     redirects: list[dict[str, Any]] = []
     for req in requests:
@@ -844,6 +1022,35 @@ def analyze(events: list[dict[str, Any]]) -> dict[str, Any]:
         nxt = steps[index + 1]["t"] if index + 1 < len(steps) else None
         step_dwell.append(round(nxt - step["t"], 2) if nxt is not None else None)
 
+    # Fill the timing fields now that navigation steps are available.  Keep
+    # the first challenge page only; later device-phone screens are downstream
+    # consequences and would blur the decisive password-step transition.
+    def _delta_ms(start: float | None, end: float | None) -> int | None:
+        if start is None or end is None:
+            return None
+        return round((end - start) * 1000)
+
+    first_mjy_request = next((row.get("t") for row in mjy_calls
+                              if row.get("t") is not None), None)
+    first_mjy_response = next(iter(rpc_response_times.get("MjyMj", [])), None)
+    first_browserinfo = next((row.get("t") for row in beacons
+                              if row.get("t") is not None), None)
+    first_challenge = next((step.get("t") for step in steps
+                            if step.get("challenge_step")), None)
+    first_znd_response = next(iter(rpc_response_times.get("ZNd7Td", [])), None)
+    integrity["timing"] = {
+        "mjy_to_first_browserinfo_ms": _delta_ms(
+            float(first_mjy_request) if first_mjy_request is not None else None,
+            float(first_browserinfo) if first_browserinfo is not None else None,
+        ),
+        "mjy_response_to_challenge_ms": _delta_ms(first_mjy_response,
+                                                   float(first_challenge)
+                                                   if first_challenge is not None else None),
+        "znd7td_response_to_challenge_ms": _delta_ms(first_znd_response,
+                                                      float(first_challenge)
+                                                      if first_challenge is not None else None),
+    }
+
     # 主机 -> 状态分布，用来找被拦截/限流的主机。
     host_status: dict[str, Counter[str]] = defaultdict(Counter)
     for resp in responses:
@@ -853,6 +1060,43 @@ def analyze(events: list[dict[str, Any]]) -> dict[str, Any]:
         ({"host": h, "status": dict(c)} for h, c in host_status.items()
          if any(int(s) in {401, 403, 409, 429} for s in c)),
         key=lambda row: -sum(row["status"].values()))
+
+    # Client-Hints negotiation is a two-step protocol.  A missing high-entropy
+    # request header is benign when no response advertised it; once an origin
+    # sends ``Accept-CH`` the next request should carry the requested values.
+    # The capture stores names/values only for non-sensitive diagnostic headers,
+    # so this check never persists cookies or flow tokens.
+    accept_ch = [
+        {
+            "t": e.get("t"),
+            "host": e.get("host"),
+            "url": e.get("url"),
+            "value": e.get("headers", {}).get("accept-ch", ""),
+        }
+        for e in responses
+        if e.get("headers", {}).get("accept-ch")
+    ]
+    high_entropy_requests = [
+        {
+            "t": e.get("t"),
+            "host": e.get("host"),
+            "url": e.get("url"),
+            "headers": {
+                name: value
+                for name, value in (e.get("headers") or {}).items()
+                if name.lower() in HIGH_ENTROPY_HEADER_NAMES
+            },
+        }
+        for e in requests
+        if any(name.lower() in HIGH_ENTROPY_HEADER_NAMES
+               for name in (e.get("headers") or {}))
+    ]
+    client_hints = {
+        "accept_ch": accept_ch[:30],
+        "high_entropy_requests": high_entropy_requests[:30],
+        "accept_ch_count": len(accept_ch),
+        "high_entropy_request_count": len(high_entropy_requests),
+    }
 
     hosts = Counter(str(e.get("host") or "") for e in requests if e.get("host"))
     buckets = Counter(str(e.get("bucket") or "") for e in requests if e.get("bucket"))
@@ -1023,6 +1267,45 @@ def analyze(events: list[dict[str, Any]]) -> dict[str, Any]:
                         for e in beacons})[:5]),
             "advice": "信标携带设备信号，是本环境被服务端建模的入口；对照信标前的页面状态定位差异",
         })
+    integrity_calls = integrity["mjy_mj"]
+    if integrity_calls["observed"]:
+        malformed = [row for row in integrity_calls["calls"]
+                     if not row["slot_summary"].get("shape_matches_expected")]
+        if malformed:
+            risks.append({
+                "id": "integrity_payload_shape_mismatch",
+                "severity": "medium",
+                "evidence": "MjyMj 设备数据 RPC 已出现，但至少一份请求不是预期的 16 槽结构",
+                "advice": "先检查设备数据组装链路是否被截断或写入空槽；本项只说明结构异常，"
+                          "不能从脱敏日志推断服务端证明结果",
+            })
+    elif challenge_pages or challenge_signaled:
+        # A listener attached after the first document can miss the initial
+        # integrity RPC.  Keep this low severity and explicit about the
+        # limitation rather than claiming that the RPC was never sent.
+        risks.append({
+            "id": "integrity_rpc_not_observed",
+            "severity": "low",
+            "evidence": "抓包出现设备检查页，但未观察到 MjyMj；可能是监听开始较晚",
+            "advice": "从首个文档加载前开始旁路抓包，再确认原生完整性链路是否出现；不要据此改写服务端结果",
+        })
+    if beacons and not integrity["browserinfo"]["shape_consistent"]:
+        risks.append({
+            "id": "device_beacon_shape_drift",
+            "severity": "medium",
+            "evidence": f"同一会话的 browserinfo 信标出现 {len(integrity['browserinfo']['shape_hashes'])} 种结构",
+            "advice": "核对导航前后 viewport、DPR、能力位和触控设置是否发生漂移；值本身未写入日志",
+        })
+    # Only flag a missing high-entropy surface when the server actually asked
+    # for it.  The absence of Accept-CH in a capture is normal and should not
+    # be misreported as a fingerprint defect.
+    if accept_ch and not high_entropy_requests:
+        risks.append({
+            "id": "client_hints_missing",
+            "severity": "medium",
+            "evidence": f"{len(accept_ch)} 个响应声明 Accept-CH，但后续请求未见高熵 Client Hints",
+            "advice": "检查 Fetch/Network 头部回送链路；Android 站点声明后应补齐 model、platform-version、full-version 等请求头",
+        })
     exit_hosts = [h for h in hosts if "ipify" in h or "ipinfo" in h or "ip-api" in h]
     if exit_hosts:
         risks.append({
@@ -1064,6 +1347,8 @@ def analyze(events: list[dict[str, Any]]) -> dict[str, Any]:
         "rpc_errors": rpc_errors[:20],
         "rpc_ok": sorted(set(filter(None, rpc_ok))),
         "rpc_markers": list(rpc_markers.values()),
+        "client_hints": client_hints,
+        "integrity": integrity,
         "risks": risks,
     }
 
@@ -1121,9 +1406,57 @@ def markdown(report: dict[str, Any]) -> str:
             lines.append(f"| {hop.get('t')} | `{hop.get('path')}` | {hop.get('kind')} "
                          f"| {hop.get('delta_ms')} | `{hop.get('rpcid') or '-'}` | `{shape}` |")
 
+    integrity = report.get("integrity") or {}
+    mjy = integrity.get("mjy_mj") or {}
+    browserinfo = integrity.get("browserinfo") or {}
+    timing = integrity.get("timing") or {}
+    lines.extend(["", "## 设备完整性链路（脱敏结构）", ""])
+    if mjy.get("observed"):
+        lines.append(
+            f"- MjyMj 设备完整性 RPC：{mjy.get('count', 0)} 次；"
+            f"结构一致：{'是' if mjy.get('shape_consistent') else '否'}；"
+            "设备值/证明结果未记录"
+        )
+        for row in (mjy.get("calls") or [])[:10]:
+            slot = row.get("slot_summary") or {}
+            lines.append(
+                f"- t={row.get('t')}，请求体 {row.get('body_length') or '-'} 字节，"
+                f"槽位数 {slot.get('slot_count') or '-'}，"
+                f"预期布局：{'是' if slot.get('shape_matches_expected') else '否'}，"
+                f"响应结构 {row.get('response_count', 0)} 条"
+            )
+    else:
+        lines.append("- 未观察到 MjyMj；若抓包从中途开始，不能据此判断该 RPC 未发送。")
+    lines.append(
+        f"- browserinfo 信标：{browserinfo.get('count', 0)} 次；"
+        f"请求体长度：{browserinfo.get('body_lengths') or '-'}；"
+        f"结构一致：{'是' if browserinfo.get('shape_consistent') else '否'}"
+    )
+    lines.append(
+        f"- 时间关系（毫秒）：MjyMj→首个 browserinfo="
+        f"{timing.get('mjy_to_first_browserinfo_ms') if timing.get('mjy_to_first_browserinfo_ms') is not None else '-'}；"
+        f"MjyMj 响应→挑战页="
+        f"{timing.get('mjy_response_to_challenge_ms') if timing.get('mjy_response_to_challenge_ms') is not None else '-'}；"
+        f"ZNd7Td 响应→挑战页="
+        f"{timing.get('znd7td_response_to_challenge_ms') if timing.get('znd7td_response_to_challenge_ms') is not None else '-'}"
+    )
+    lines.append("- 以上只用于定位兼容性和链路问题，不改写服务端验证结果。")
+
     lines.extend(["", "## 主机分布", "", "| 主机 | 请求数 |", "|---|---|"])
     for host, count in (report.get("host_counts") or {}).items():
         lines.append(f"| {host} | {count} |")
+
+    hints = report.get("client_hints") or {}
+    lines.extend(["", "## Client Hints 协商", ""])
+    lines.append(
+        f"- Accept-CH 响应数：{hints.get('accept_ch_count', 0)}；"
+        f"含高熵提示的请求数：{hints.get('high_entropy_request_count', 0)}"
+    )
+    if hints.get("accept_ch"):
+        for row in hints["accept_ch"][:10]:
+            lines.append(f"- `{row.get('host')}` `{row.get('value')}`")
+    else:
+        lines.append("- 抓包中未观察到 Accept-CH；高熵头缺失不单独判为异常。")
 
     lines.extend(["", "## 第三方依赖", "", "| 主机 | 归组 | 请求数 |", "|---|---|---|"])
     third = report.get("third_party_hosts") or []

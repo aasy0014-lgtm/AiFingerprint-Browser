@@ -77,6 +77,12 @@ SAFE_HEADER_NAMES = {
     # persisting cookies, flow tokens, or authorization material.
     "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform",
     "sec-ch-ua-platform-version", "sec-ch-ua-model", "sec-ch-ua-form-factors",
+    "sec-ch-ua-arch", "sec-ch-ua-bitness", "sec-ch-ua-full-version",
+    "sec-ch-ua-full-version-list", "sec-ch-ua-wow64",
+    "dpr", "sec-ch-dpr", "device-memory", "sec-ch-device-memory",
+    "viewport-width", "sec-ch-viewport-width", "viewport-height",
+    "sec-ch-viewport-height",
+    "accept-ch", "critical-ch",
     "user-agent", "x-requested-with",
 }
 
