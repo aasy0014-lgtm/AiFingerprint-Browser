@@ -170,6 +170,103 @@ FONT_JS = r"""async () => {
   probe('canvas font set', d(CanvasRenderingContext2D.prototype, 'font').set);
   probe('getComputedStyle', window.getComputedStyle);
   probe('FontFace', window.FontFace);
+  probe('setHTMLUnsafe', Element.prototype.setHTMLUnsafe);
+  probe('serializeToString', XMLSerializer.prototype.serializeToString);
+  probe('getHTML', Element.prototype.getHTML);
+  probe('CSSStyleValue#toString', CSSStyleValue.prototype.toString);
+  probe('StylePropertyMap#set', StylePropertyMap.prototype.set);
+
+  // 影子树 / @import / setHTMLUnsafe / XMLSerializer：前一轮只扫文档样式表，
+  // 这四条通道都原样命中宿主字体。
+  const ms = (root, cls) => {
+    const x = document.createElement('span');
+    x.className = cls; x.textContent = T;
+    x.style.cssText = 'display:inline-block;white-space:pre;margin:0;font-size:72px';
+    root.appendChild(x);
+    const v = +x.getBoundingClientRect().width.toFixed(3);
+    x.remove(); return v;
+  };
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const sr = host.attachShadow({mode: 'open'});
+  const ss = document.createElement('style');
+  ss.textContent = '.fw-sh{font-family:Tahoma, monospace}';
+  sr.appendChild(ss);
+  out.shadowStyle = ms(sr, 'fw-sh');
+  const acs = new CSSStyleSheet();
+  acs.replaceSync('.fw-sc{font-family:Tahoma, monospace}');
+  sr.adoptedStyleSheets = [acs];
+  out.shadowAdopted = ms(sr, 'fw-sc');
+  // setHTMLUnsafe：Element 与 ShadowRoot 两个归属，且不经任何已包 setter
+  const uh = document.createElement('div');
+  document.body.appendChild(uh);
+  uh.setHTMLUnsafe('<style>.fw-uh{font-family:Tahoma, monospace}</style>' +
+                   '<span class="fw-ua" style="font-family:Tahoma, monospace">' + T + '</span>');
+  out.unsafeStyle = ms(uh, 'fw-uh');
+  const ua = uh.querySelector('.fw-ua');
+  ua.style.cssText += ';display:inline-block;white-space:pre;margin:0;font-size:72px';
+  out.unsafeAttr = +ua.getBoundingClientRect().width.toFixed(3);
+  const usr = document.createElement('div');
+  document.body.appendChild(usr);
+  const uss = usr.attachShadow({mode: 'open'});
+  uss.setHTMLUnsafe('<style>.fw-us{font-family:Tahoma, monospace}</style>');
+  out.unsafeShadow = ms(uss, 'fw-us');
+
+  // 序列化出口：XMLSerializer 与 getHTML 都不走 innerHTML / getAttribute
+  // 那几条包装。
+  out.xmlWj = new XMLSerializer().serializeToString(
+    document.getElementById('fp-p')).indexOf('⁠') >= 0;
+  const gh = document.getElementById('fp-p');
+  const ghBox = document.createElement('div');
+  ghBox.appendChild(gh.cloneNode(true));
+  out.getHTMLWj = ghBox.getHTML().indexOf('⁠') >= 0;
+
+  // Typed OM：computedStyleMap / attributeStyleMap 两条出口都绕开
+  // CSSStyleDeclaration（probe_csm / probe_asm）。fp-p 的字体由上面写成
+  // `Tahoma, serif`，但它的字号仍是默认 16px——比较「读回 === 原生值」
+  // 而不是拿宽度比基线。
+  const fpp = document.getElementById('fp-p');
+  const show = (v) => (Array.isArray(v) ? v.map(String) : String(v));
+  out.typedRead = {
+    computedFam: String(fpp.computedStyleMap().get('font-family')),
+    computedAll: show(fpp.computedStyleMap().getAll('font-family')),
+    attrFam: String(fpp.attributeStyleMap.get('font-family')),
+    parseFam: String(CSSStyleValue.parse('font-family', 'Tahoma, serif')),
+  };
+  const typedEntry = (prop, val) => {
+    const d = document.createElement('span');
+    d.id = 'fp-typed';
+    d.textContent = T;
+    d.style.cssText = 'display:inline-block;white-space:pre;margin:0;font-size:72px';
+    document.body.appendChild(d);
+    let err = null;
+    try { d.attributeStyleMap.set(prop, val); } catch (e) { err = String(e); }
+    const v = +d.getBoundingClientRect().width.toFixed(3);
+    const attr = d.getAttribute('style') || '';
+    d.remove();
+    return {w: v, wj: attr.indexOf('⁠') >= 0, err};
+  };
+  // 行内布局宽（不是 canvas measureText 宽）由 monospace 定基线——
+  // typedEntry 量的是元素盒宽，两者差几个千分位，不能混用。
+  const monoSpan = (() => {
+    const d = document.createElement('span');
+    d.textContent = T;
+    d.style.cssText = 'display:inline-block;white-space:pre;margin:0;' +
+      'font-size:72px;font-family:monospace';
+    document.body.appendChild(d);
+    const v = +d.getBoundingClientRect().width.toFixed(3);
+    d.remove();
+    return v;
+  })();
+  out.spanBase = monoSpan;
+  out.typedWrite = {
+    string: typedEntry('font-family', 'Tahoma, monospace'),
+    shorthand: typedEntry('font', '72px Tahoma, monospace'),
+    list: typedEntry('font-family', ['Tahoma', 'monospace']),
+    parsed: typedEntry('font-family', CSSStyleValue.parse('font-family', 'Tahoma, monospace')),
+  };
+  // @import 链由引擎异步装载，这里只能查已到达的那一层；页面 fixture 在
+  // 门禁里没有服务端，跳过（probe_import 已单独验证两层都能收口）。
   return out;
 }"""
 
@@ -624,6 +721,36 @@ async def run(device: str, desktop_mode: bool = False) -> int:
         for k, v in font["styleWrite"].items():
             check(f"<style> {k} 写入后同步测量：{v} = 基线 {base}",
                   abs(v - base) < 0.01, str(font["styleWrite"]))
+        # 影子树里的样式表、声明式 shadow DOM 与 setHTMLUnsafe：这三条都
+        # 绕开 document.styleSheets（probe_shadow / probe_decl2 / probe_unsafe2）。
+        for label, key in (("shadow root <style>", "shadowStyle"),
+                           ("shadow 构造式样式表", "shadowAdopted"),
+                           ("setHTMLUnsafe 的 <style>", "unsafeStyle"),
+                           ("setHTMLUnsafe 的 style 属性", "unsafeAttr"),
+                           ("ShadowRoot#setHTMLUnsafe", "unsafeShadow")):
+            got = font.get(key)
+            check(f"{label}同步测量：{got} = 基线 {base}",
+                  isinstance(got, (int, float)) and abs(got - base) < 0.01, str(got))
+        check("XMLSerializer 序列化不含 U+2060",
+              font.get("xmlWj") is False, str(font.get("xmlWj")))
+        check("getHTML 序列化不含 U+2060",
+              font.get("getHTMLWj") is False, str(font.get("getHTMLWj")))
+        # Typed OM：读回要与原生逐字相同，写入口要在同一任务里被封住。
+        typed = font.get("typedRead") or {}
+        check(f"computedStyleMap 族名读回 {typed.get('computedFam')!r}",
+              typed.get("computedFam") == "Tahoma, serif", str(typed))
+        check(f"computedStyleMap getAll 读回 {typed.get('computedAll')!r}",
+              typed.get("computedAll") == ["Tahoma, serif"], str(typed))
+        check(f"attributeStyleMap 族名读回 {typed.get('attrFam')!r}",
+              typed.get("attrFam") == "Tahoma, serif", str(typed))
+        check(f"CSSStyleValue.parse 读回 {typed.get('parseFam')!r}",
+              typed.get("parseFam") == "Tahoma, serif", str(typed))
+        for k, v in (font.get("typedWrite") or {}).items():
+            ok = (isinstance(v.get("w"), (int, float))
+                  and abs(v["w"] - font["spanBase"]) < 0.01 and v.get("wj") is False
+                  and not v.get("err"))
+            check(f"attributeStyleMap.set({k}) 封堵：{v.get('w')} = 行内基线 {font['spanBase']}",
+                  ok, str(v))
         check(f"FontFace(local) 宿主族失败 → {font['ff']['blocked']}",
               font["ff"]["blocked"] == "NetworkError", str(font["ff"]))
         check(f"FontFace(local) 声明表族可用 → {font['ff']['allowed']}",

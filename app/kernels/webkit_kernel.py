@@ -1226,10 +1226,38 @@ try {
     replaceMethod(DOMParser.prototype, 'parseFromString',
                   function parseFromString(str, type) {
                     const t = String(type);
-                    return origParse.call(this,
-                      (t === 'text/html' || t === 'application/xhtml+xml')
+                    return origParse.call(this,                      (t === 'text/html' || t === 'application/xhtml+xml')
                         ? mapHtml(String(str)) : str, type);
                   });
+  }
+  // setHTMLUnsafe / Document.parseHTMLUnsafe（Element 与 ShadowRoot 各一份）
+  // 是第五条 HTML 字符串入口，且**不经过**任何被包的 setter（实测包了
+  // innerHTML / setAttribute / document.write / Range / DOMParser 之后
+  // 一条都不命中，probe_unsafe3/4）。它的第二个参数是声明式 shadow root
+  // 的选项，原样透传。
+  const mapUnsafeArgs = (args) => {
+    const a = Array.prototype.slice.call(args);
+    if (a.length > 0) a[0] = mapHtml(String(a[0]));
+    return a;
+  };
+  const HTMLUnsafeOwners = [Element.prototype];
+  if (typeof ShadowRoot !== 'undefined') HTMLUnsafeOwners.push(ShadowRoot.prototype);
+  for (const proto of HTMLUnsafeOwners) {
+    const orig = proto.setHTMLUnsafe;
+    if (typeof orig !== 'function') continue;
+    replaceMethod(proto, 'setHTMLUnsafe', function setHTMLUnsafe() {
+      const r = orig.apply(this, mapUnsafeArgs(arguments));
+      // 灌进来的 <style> 已在树里，同一任务内就会参与布局；声明式 shadow
+      // root 也在这一步建出来，所以要等写入之后再扫一次。
+      if (afterSheetWrite) afterSheetWrite();
+      return r;
+    });
+  }
+  if (typeof Document !== 'undefined' && typeof Document.parseHTMLUnsafe === 'function') {
+    const origDocUnsafe = Document.parseHTMLUnsafe;
+    replaceMethod(Document, 'parseHTMLUnsafe', function parseHTMLUnsafe() {
+      return origDocUnsafe.apply(this, mapUnsafeArgs(arguments));
+    });
   }
   // <style> / <link> 的规则变更在同一任务内就会被布局用到，MO（微任务）赶
   // 不上。下面这些写入口（含直接改文本节点的 data）走完都同步补一次扫描。
@@ -1397,10 +1425,49 @@ const walkRules = (rules, depth) => {
     const r = rules[i];
     n += fixRule(r);
     try { if (r.cssRules) n += walkRules(r.cssRules, depth + 1); } catch (e) {}
+    // @import 的样式表是另一张表，没有 cssRules，只有 styleSheet。里面的
+    // 规则是异步到达的（第二层比第一层晚），到达时 <style> 会派发一次 load
+    // （probe_nested_events：L1 4ms / load 5ms / L2 6ms）。只递归 cssRules
+    // 会把整条 @import 链漏掉——实测第一层 902.5、第二层深层族 1055.984
+    // 原样命中宿主字体（probe_shadow）。
+    try { if (r.styleSheet) n += fixSheet(r.styleSheet); } catch (e) {}
   }
   return n;
 };
 const fixSheet = (sh) => { try { return walkRules(sh.cssRules, 0); } catch (e) { return 0; } };
+// 样式表查找的四条通道：文档样式表、文档构造式样式表、文档里每个 shadow
+// root（原生声明式 / setHTMLUnsafe 建出来的也在内）以及它们各自构造式的表。
+// 只扫 document.styleSheets + document.adoptedStyleSheets 会漏掉影子树：
+// 声明式 shadow root 里的 <style> 实测裸值 902.5 原样落地（probe_decl2）。
+// shadow root 里还能再嵌 shadow root（嵌套组件），往下走一层。
+const fixShadowRoots = (n) => {
+  try {
+    const els = document.querySelectorAll('*');
+    for (let i = 0; i < els.length; i++) {
+      const sr = els[i].shadowRoot;
+      if (!sr) continue;
+      let roots = [sr];
+      for (let k = 0; k < roots.length && k < 8; k++) {
+        const r = roots[k];
+        try {
+          const sheets = r.styleSheets;
+          for (let j = 0; j < sheets.length; j++) n += fixSheet(sheets[j]);
+        } catch (e) {}
+        try {
+          const ad = r.adoptedStyleSheets || [];
+          for (let j = 0; j < ad.length; j++) n += fixSheet(ad[j]);
+        } catch (e) {}
+        try {
+          const inner = r.querySelectorAll('*');
+          for (let j = 0; j < inner.length; j++) {
+            if (inner[j].shadowRoot) roots.push(inner[j].shadowRoot);
+          }
+        } catch (e) {}
+      }
+    }
+  } catch (e) {}
+  return n;
+};
 const fixAll = () => {
   let n = 0;
   try {
@@ -1411,6 +1478,7 @@ const fixAll = () => {
     const ad = document.adoptedStyleSheets || [];
     for (let i = 0; i < ad.length; i++) n += fixSheet(ad[i]);
   } catch (e) {}
+  n += fixShadowRoots(0);
   return n;
 };
 try {
@@ -1471,6 +1539,102 @@ try {
     define(RD, 'cssText', {
       get: __nativeSrc(function () { return unmapCssText(d.get.call(this)); }, 'get cssText'),
       set: d.set, configurable: true, enumerable: d.enumerable,
+    });
+  }
+} catch (e) {}
+
+// XMLSerializer 是第六条序列化出口：innerHTML / outerHTML / getAttribute /
+// getHTML / cssText 都已摘掉 U+2060，它却直接按树序列化，吐出的 style 属性
+// 带 WJ（实测 /tmp/wkimp/probe_ser.py）。只处理 HTML 命名空间的结果——
+// 页面自己塞进 XML 文档的 U+2060 不归本补丁管。
+try {
+  const XS = (typeof XMLSerializer !== 'undefined') ? XMLSerializer.prototype : null;
+  if (XS && XS.serializeToString) {
+    const origSer = XS.serializeToString;
+    const HTML_NS = 'http://www.w3.org/1999/xhtml';
+    // Document / DocumentFragment 自身的 namespaceURI 是 null（实测），
+    // 要看它们承载的节点。
+    const htmlish = (n) => {
+      try {
+        if (!n) return false;
+        if (n.namespaceURI === HTML_NS) return true;
+        const root = n.nodeType === 9 ? n.documentElement
+          : (n.nodeType === 11 ? n.firstElementChild : null);
+        return !!(root && root.namespaceURI === HTML_NS);
+      } catch (e) { return false; }
+    };
+    replaceMethod(XS, 'serializeToString', function serializeToString(node) {
+      const s = origSer.apply(this, arguments);
+      if (typeof s !== 'string' || !hasWj(s)) return s;
+      return htmlish(node) ? unmapHtml(s) : s;
+    });
+  }
+} catch (e) {}
+
+// getHTML()（Element / ShadowRoot）是第七条序列化出口：它和 innerHTML
+// 一样按树序列化，但走的是独立方法，innerHTML 的包装拦不到（实测 patched
+// 下 Element#getHTML 与 ShadowRoot#getHTML 都吐带 WJ 的 style 属性）。
+try {
+  const getHtmlOwners = [Element.prototype];
+  if (typeof ShadowRoot !== 'undefined') getHtmlOwners.push(ShadowRoot.prototype);
+  for (const proto of getHtmlOwners) {
+    const origGet = proto.getHTML;
+    if (typeof origGet !== 'function') continue;
+    replaceMethod(proto, 'getHTML', function getHTML() {
+      return unmapHtml(origGet.apply(this, arguments));
+    });
+  }
+} catch (e) {}
+
+// 排版 API（Typed OM）是另外两条出口，getComputedStyle / cssText 的包装都
+// 拦不到（实测 /tmp/wkimp/probe_csm.py、probe_asm.py）：
+//   读：computedStyleMap()/attributeStyleMap 取回的 CSSStyleValue 自带
+//       toString，直接吐带 U+2060 的族名；descriptor 上的 `font` 属性与
+//       getPropertyValue 是另一套序列化，本来就是干净的。
+//       toString 只在 CSSStyleValue 基类上定义一次（子类都没有），包一层
+//       就盖住全部实例。
+//   写：StylePropertyMap#set/append 收字符串或 CSSStyleValue，完全不经过
+//       CSSStyleDeclaration，宿主族名原样进 style 属性（实测 902.5）；
+//       CSSStyleValue.parse/parseAll 造出来的值再喂给 set 也是同理。
+try {
+  const CV = (typeof CSSStyleValue !== 'undefined') ? CSSStyleValue : null;
+  const mapArg = (n, v) => {
+    const s = String(v);
+    return isFontShorthand(n) ? mapShorthand(s) : mapFamilies(s);
+  };
+  if (CV) {
+    const d = Object.getOwnPropertyDescriptor(CV.prototype, 'toString');
+    if (d && d.value) {
+      const orig = d.value;
+      define(CV.prototype, 'toString', {
+        value: __nativeSrc(function toString() {
+          const s = orig.call(this);
+          return hasWj(s) ? unmapFamilies(unmapShorthand(s)) : s;
+        }, 'toString'),
+        configurable: true, writable: true, enumerable: d.enumerable,
+      });
+    }
+    ['parse', 'parseAll'].forEach(function (m) {
+      const orig = CV[m];
+      if (typeof orig !== 'function') return;
+      replaceMethod(CV, m, function (prop, val) {
+        return orig.call(this, prop, isFamProp(prop) ? mapArg(prop, val) : val);
+      });
+    });
+  }
+  const SM = (typeof StylePropertyMap !== 'undefined') ? StylePropertyMap.prototype : null;
+  if (SM) {
+    ['set', 'append'].forEach(function (m) {
+      const orig = SM[m];
+      if (typeof orig !== 'function') return;
+      replaceMethod(SM, m, function (prop, val) {
+        if (!isFamProp(prop)) return orig.apply(this, arguments);
+        const args = Array.prototype.slice.call(arguments);
+        // 列表形态（`set('font-family', ['Tahoma', 'serif'])`）逐个改
+        args[1] = Array.isArray(val) ? val.map((x) => mapArg(prop, x))
+          : (typeof val === 'string' ? mapArg(prop, val) : val);
+        return orig.apply(this, args);
+      });
     });
   }
 } catch (e) {}
