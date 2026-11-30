@@ -942,8 +942,14 @@ _HOST_PATCH_BODY = (_FONT_CORE_JS + r"""
               function () { return S.orientType; });
     defineGet(ScreenOrientation.prototype, 'angle',
               function () { return S.orientAngle; });
-    // legacy window.orientation：真机竖持 0（iPad 竖持与自然方向转 90°
-    // 后的 orientation 读数；桌面 WebKit 没有该属性）
+  } catch (e) {}
+  // legacy window.orientation：真机竖持 0。**这个名字桌面 WebKit 没有**
+  // （`'orientation' in window` 为 false，g56 实测），要补；而
+  // `onorientationchange` 恰恰相反——**原生就有**，是 window 自有访问器、
+  // 可枚举（g56/g57 实测；IDL 里它走非标准的 WindowEventHandler 面，
+  // 不在 `GlobalEventHandlers.idl` 的可枚举声明里）。所以这里只补读数，
+  // 处理器属性交给原生，不要重复包装。
+  try {
     defineGet(window, 'orientation', function () { return 0; });
   } catch (e) {}
 

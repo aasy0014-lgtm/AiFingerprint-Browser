@@ -182,7 +182,26 @@ HANDLER_JS = r"""({names}) => {
   //     `enumerable: false`（`DOMWindow.idl:113-115`；codegen 映射见
   //     `CodeGeneratorJS.pm:2345`）。
   // 一律写成 true 会让 `Object.keys(window)` 比真机多三项，一行判据。
+  //
+  // `onorientationchange` 是个反例：它**原生就有且可枚举**（g56/g57 实测），
+  // 内核不碰它。把它放进 names 是为了同时锁住「不被我们误改」与
+  // 「Object.keys 里该出现」两条。
+  //
+  // touch 一系（`ontouch*` / `onwebkitmouseforce*`）在 IDL 里全是
+  // `[NotEnumerable]`（`GlobalEventHandlers.idl:113-121`），原生引擎如实执行；
+  // 内核同样不碰，另用 `nonenumNative` 单列回归断言。
   const wantEnum = (n) => n.indexOf('ongesture') !== 0;
+  // 内核完全不碰、但必须保持 [NotEnumerable] 的原生处理器（IDL 同上）。
+  // 这不是「我们装对了」，而是「我们没把它碰坏」——补丁一旦顺手用了
+  // defineGet 这类 enumerable:true 的装器，这里立刻红。
+  out.nonenumNative = [];
+  for (const n of ['ontouchstart', 'ontouchmove', 'ontouchend', 'ontouchcancel',
+                   'ontouchforcechange', 'onwebkitmouseforcechanged',
+                   'onwebkitmouseforcedown', 'onwebkitmouseforcewillbegin',
+                   'onwebkitmouseforceup']) {
+    const d = Object.getOwnPropertyDescriptor(window, n);
+    if (d && d.enumerable !== false) out.nonenumNative.push(n + '=' + d.enumerable);
+  }
   for (const n of names) {
     const d = Object.getOwnPropertyDescriptor(window, n);
     if (!d || !d.get || !d.set || d.configurable !== true
@@ -1244,15 +1263,19 @@ async def run(device: str, desktop_mode: bool = False) -> int:
         # 真机上这几个名是 window 自有访问器；补丁版必须逐项对齐原生
         # `onhashchange`（同一套操作序列，同名属性唯一的不同是名字本身）。
         # 旧实现把值存进 `this.__onxxx`，一行 getOwnPropertyNames 就露。
+        #
+        # `onorientationchange` 也算进来：它原生就有、可枚举，内核不碰
+        # （g56/g57 实测）。放进来是为了抓「被我们误改成另一套形状」。
         HANDLERS = ["ondeviceorientation", "ondevicemotion",
-                    "ongesturestart", "ongesturechange", "ongestureend"]
+                    "ongesturestart", "ongesturechange", "ongestureend",
+                    "onorientationchange"]
         hs = await page.evaluate(HANDLER_JS, {"names": HANDLERS})
-        check(f"五个处理器名都在 window 自身上 {hs.get('own')}",
+        check(f"{len(HANDLERS)} 个处理器名都在 window 自身上 {hs.get('own')}",
               hs.get("own") == HANDLERS, str(hs.get("own")))
-        # 只有 `ondeviceorientation` / `ondevicemotion` 该进 Object.keys：
-        # `ongesture*` 在真机带 `[NotEnumerable]`（DOMWindow.idl:113-115）。
-        # 旧断言要求五个全在，等于把真机的可枚举性写反了——这一条与
-        # 内核里 `enumerable: true` 的错误正好互为印证，所以一起改。
+        # 只有 `ongesture*` 不进 Object.keys：它们带 `[NotEnumerable]`
+        # （DOMWindow.idl:113-115）。旧断言要求五个全在，等于把真机的
+        # 可枚举性写反了——这一条与内核里 `enumerable: true` 的错误正好
+        # 互为印证，所以一起改。
         want_keys = [n for n in HANDLERS if not n.startswith("ongesture")]
         check(f"Object.keys(window) 里的处理器名 = {want_keys}",
               hs.get("keys") == want_keys, str(hs.get("keys")))
@@ -1260,8 +1283,12 @@ async def run(device: str, desktop_mode: bool = False) -> int:
               str(hs.get("leaks")))
         check("描述子是访问器：可配置 / length 0 / name 'get X'",
               not hs.get("badDesc"), "\n       ".join(hs.get("badDesc") or []))
-        check("可枚举性按 IDL（device* true / gesture* false）",
+        check("可枚举性按 IDL（device* / orientationchange true，gesture* false）",
               not hs.get("badEnum"), "\n       ".join(hs.get("badEnum") or []))
+        # 内核不碰但 IDL 标了 [NotEnumerable] 的一族（GlobalEventHandlers.idl:113-121）。
+        check(f"touch / mouseforce 一系仍是 [NotEnumerable] {hs.get('nonenumNative')}",
+              not hs.get("nonenumNative"),
+              "\n       ".join(hs.get("nonenumNative") or []))
         check("get/set 读作 JSC 原生形态", not hs.get("badSrc"),
               "\n       ".join(hs.get("badSrc") or []))
         for label, ok, detail in hs["per"]:
