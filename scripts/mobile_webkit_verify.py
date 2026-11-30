@@ -80,6 +80,100 @@ WORKER_NAMES = ["Notification", "PushManager", "PushSubscription",
                 "PushSubscriptionOptions", "PressureObserver", "PressureRecord",
                 "StorageManager", "CacheStorage"]
 
+# ---- F-243：http(s) / 模块 Worker 的引导面 ----
+# 这些 fixture 必须真从网络取（而不是 blob），才能证明引导之后
+# `self.location.href` 是**真 URL**、相对 URL 按真 URL 解析、且模块 Worker
+# 的依赖先于模块体就看到补丁。页面侧包装把 Worker 改道 blob 引导，所以每一条
+# 断言都在验「改道之后还剩多少原生语义」。
+W_PROBE = r"""
+const rep = {href: self.location.href, str: String(self.location),
+  origin: self.location.origin, path: self.location.pathname,
+  plat: self.navigator.platform};
+rep.leak = Object.getOwnPropertyNames(self)
+  .filter((n) => n.indexOf('__') === 0 || n.indexOf('wk') >= 0);
+rep.isTostr = self.importScripts.toString();
+rep.fTostr = self.fetch.toString();
+rep.wTostr = self.Worker.toString();
+rep.wLen = self.Worker.length;
+rep.wCtor = self.Worker.prototype.constructor === self.Worker;
+rep.locGetter = (() => {
+  try {
+    const d = Object.getOwnPropertyDescriptor(
+      Object.getPrototypeOf(self.location), 'href');
+    return d && d.get ? d.get.toString() : null;
+  } catch (e) { return null; }
+})();
+rep.reqUrl = (() => { try { return new Request('./wy-data.json').url; }
+                      catch (e) { return 'ERR ' + e.name; } })();
+try { importScripts('./wy-rel.js'); rep.relImport = self.__wyRel || 'no-set'; }
+catch (e) { rep.relImport = 'ERR ' + e.name + ': ' + e.message; }
+let pending = 4;  // 两个 fetch + 两个嵌套 Worker，谁先到都算数
+let posted = false;
+const fin = () => { if (--pending <= 0 && !posted) { posted = true; postMessage(rep); } };
+setTimeout(() => { if (!posted) { posted = true; postMessage(rep); } }, 3000);
+fetch('./wy-data.json').then((r) => r.json()).then((j) => { rep.relFetch = j.rel; fin(); })
+  .catch((e) => { rep.relFetch = 'ERR ' + e.name; fin(); });
+fetch(new Request('./wy-data.json')).then((r) => r.json())
+  .then((j) => { rep.reqFetch = j.rel; fin(); })
+  .catch((e) => { rep.reqFetch = 'ERR ' + e.name; fin(); });
+try {
+  const c = new Worker('./wy-child.js');
+  c.onmessage = (e) => { rep.child = e.data; c.terminate(); fin(); };
+  c.onerror = (e) => { rep.child = {err: String(e.message)}; fin(); };
+} catch (e) { rep.child = {err: 'THROW ' + e.name}; fin(); }
+try {
+  const m = new Worker('./wy-cm.js', {type: 'module'});
+  m.onmessage = (e) => { rep.childMod = e.data; m.terminate(); fin(); };
+  m.onerror = (e) => { rep.childMod = {err: String(e.message)}; fin(); };
+} catch (e) { rep.childMod = {err: 'THROW ' + e.name}; fin(); }
+"""
+
+M_PROBE = r"""
+import { marker } from './wy-dep.mjs';
+const rep = {href: self.location.href, str: String(self.location),
+  origin: self.location.origin, meta: import.meta.url, marker: marker,
+  plat: self.navigator.platform,
+  depPlat: globalThis.__wyDepPlat || '(unset)',
+  depLoc: globalThis.__wyDepLoc || '(unset)',
+  leak: Object.getOwnPropertyNames(self)
+    .filter((n) => n.indexOf('__') === 0 || n.indexOf('wk') >= 0)};
+import('./wy-dyn.mjs').then((m) => { rep.dyn = m.dy; postMessage(rep); })
+  .catch((e) => { rep.dyn = 'ERR ' + e.name; postMessage(rep); });
+"""
+
+W_COMMON = r"""postMessage({href: self.location.href, plat: self.navigator.platform,
+  leak: Object.getOwnPropertyNames(self)
+    .filter((n) => n.indexOf('__') === 0 || n.indexOf('wk') >= 0)});"""
+W_CM = r"""import { marker } from './wy-dep.mjs';
+postMessage({href: self.location.href, meta: import.meta.url, marker: marker,
+  plat: self.navigator.platform});"""
+W_DEP = (b"globalThis.__wyDepPlat = self.navigator.platform;"
+         b"globalThis.__wyDepLoc = self.location.href;"
+         b"export const marker = 'dep-ok';")
+
+# 页面里构造 Worker 并等第一条消息；超时/onerror 都折成可断言的形状。
+W_WORKER_RUN = """async ({url, type}) => new Promise((resolve) => {
+  let w;
+  try { w = new Worker(url, type ? {type: type} : undefined); }
+  catch (e) { resolve({ctor: String(e)}); return; }
+  const done = (v) => { try { w.terminate(); } catch (e) {} resolve(v); };
+  const t = setTimeout(() => done({err: 'timeout'}), 8000);
+  w.onmessage = (e) => { clearTimeout(t); done({msg: e.data}); };
+  w.onerror = (e) => { clearTimeout(t);
+    done({onerror: String(e.message), fn: String(e.filename)}); };
+})"""
+
+WORKER_FIXTURES = {
+    "/wy-w.js": (W_PROBE.encode(), "text/javascript; charset=utf-8"),
+    "/wy-m.js": (M_PROBE.encode(), "text/javascript; charset=utf-8"),
+    "/wy-rel.js": (b"self.__wyRel = 'ok';", "text/javascript; charset=utf-8"),
+    "/wy-data.json": (b'{"rel":"ok"}', "application/json"),
+    "/wy-child.js": (W_COMMON.encode(), "text/javascript; charset=utf-8"),
+    "/wy-cm.js": (W_CM.encode(), "text/javascript; charset=utf-8"),
+    "/wy-dep.mjs": (W_DEP, "text/javascript; charset=utf-8"),
+    "/wy-dyn.mjs": (b"export const dy = 'dyn-ok';", "text/javascript; charset=utf-8"),
+}
+
 # 字体门禁：用宽度判族是否解析到宿主字体。文本与字号固定，量的是
 # canvas 的 measureText 宽度——比读 font-family 更硬，因为族名会被补丁
 # 读出口还原成原生写法，只有宽度能证明引擎真的没用那张字体。
@@ -594,6 +688,8 @@ class Handler(BaseHTTPRequestHandler):
             body, ctype = IMP_L1.encode(), "text/css; charset=utf-8"
         elif path == "/imp-l2.css":
             body, ctype = IMP_L2.encode(), "text/css; charset=utf-8"
+        elif path in WORKER_FIXTURES:
+            body, ctype = WORKER_FIXTURES[path]
         else:
             body, ctype = PAGE.encode(), "text/html; charset=utf-8"
         self.send_response(200)
@@ -807,7 +903,83 @@ async def run(device: str, desktop_mode: bool = False) -> int:
         check("无序言时仍是宽松模式（未被误加 strict）",
               boot["plain"].get("m") == "sloppy", str(boot["plain"]))
 
-        section("9) 字体封堵（宿主字体不出现在任何测量通道）")
+        section("9) http(s)/模块 Worker 的引导面（F-243）")
+        # 页面侧包装把 Worker 改道 blob 引导。改道之后必须仍满足：
+        #   · location 是真 URL（不是 blob:）；
+        #   · 相对 URL 按真 URL 解析（importScripts / fetch / Request /
+        #     嵌套 Worker 四条入口）；
+        #   · 模块 Worker 能跑，依赖先于模块体就看到补丁平台；
+        #   · 影子面读作 JSC 原生、Worker 形状不变、Worker 全局不多东西。
+        wres = await page.evaluate(
+            W_WORKER_RUN, {"url": "/wy-w.js", "type": None})
+        cw = wres.get("msg") or {}
+        check(f"经典 http Worker 可用 {wres.get('onerror') or ''}",
+              bool(cw), str(wres))
+        if cw:
+            base = f"http://127.0.0.1:{port}/wy-w.js"
+            check(f"Worker location.href = {cw.get('href')}", cw.get("href") == base,
+                  repr(cw.get("href")))
+            check(f"Worker location 不是 blob: → {cw.get('str')}",
+                  cw.get("str") == base and cw.get("origin") == f"http://127.0.0.1:{port}",
+                  repr(cw.get("str")))
+            check(f"Worker platform = {cw.get('plat')}（档案 {want_platform}）",
+                  cw.get("plat") == want_platform, repr(cw.get("plat")))
+            check(f"Worker 全局无泄漏 {cw.get('leak')}", cw.get("leak") == [],
+                  str(cw.get("leak")))
+            check(f"importScripts 相对解析 → {cw.get('relImport')}",
+                  cw.get("relImport") == "ok", str(cw.get("relImport")))
+            check(f"fetch 相对解析 → {cw.get('relFetch')}", cw.get("relFetch") == "ok")
+            check(f"new Request 相对解析 → {cw.get('reqFetch')}",
+                  cw.get("reqFetch") == "ok")
+            check(f"Request.url 解析为真 URL → {cw.get('reqUrl')}",
+                  cw.get("reqUrl") == f"http://127.0.0.1:{port}/wy-data.json",
+                  repr(cw.get("reqUrl")))
+            for label, key in (("importScripts", "isTostr"), ("fetch", "fTostr"),
+                               ("Worker", "wTostr"), ("location href getter", "locGetter")):
+                src = cw.get(key) or ""
+                check(f"Worker 里 {label} 读作 JSC 原生",
+                      "[native code]" in src and "\n" in src, repr(src[:60]))
+            check(f"Worker.length = {cw.get('wLen')}", cw.get("wLen") == 1)
+            check("Worker.prototype.constructor === Worker", cw.get("wCtor") is True)
+            ch = cw.get("child") or {}
+            check(f"嵌套 Worker 的 location 是真 URL → {ch.get('href')}",
+                  ch.get("href") == f"http://127.0.0.1:{port}/wy-child.js", str(ch))
+            check(f"嵌套 Worker 也补丁 platform → {ch.get('plat')}",
+                  ch.get("plat") == want_platform, str(ch))
+            check(f"嵌套 Worker 也补丁作用域（quota 同页面 → "
+                  f"{ch.get('leak')}）", ch.get("leak") == [], str(ch))
+            cm = cw.get("childMod") or {}
+            check(f"嵌套模块 Worker 的 location/meta 是真 URL → {cm.get('href')}",
+                  cm.get("href") == f"http://127.0.0.1:{port}/wy-cm.js"
+                  and cm.get("meta") == cm.get("href"), str(cm))
+            check(f"嵌套模块 Worker 也补丁 platform → {cm.get('plat')}",
+                  cm.get("plat") == want_platform, str(cm))
+        mres = await page.evaluate(
+            W_WORKER_RUN, {"url": "/wy-m.js", "type": "module"})
+        mw = mres.get("msg") or {}
+        check(f"模块 Worker 可用 {mres.get('onerror') or ''}",
+              bool(mw), str(mres))
+        if mw:
+            mb = f"http://127.0.0.1:{port}/wy-m.js"
+            check(f"模块 Worker location.href = {mw.get('href')}",
+                  mw.get("href") == mb, repr(mw.get("href")))
+            check(f"模块 Worker import.meta.url = {mw.get('meta')}",
+                  mw.get("meta") == mb, repr(mw.get("meta")))
+            check(f"模块 Worker 静态依赖装载 → {mw.get('marker')}",
+                  mw.get("marker") == "dep-ok", str(mw.get("marker")))
+            check(f"模块 Worker 动态 import → {mw.get('dyn')}",
+                  mw.get("dyn") == "dyn-ok", str(mw.get("dyn")))
+            check(f"模块 Worker platform = {mw.get('plat')}",
+                  mw.get("plat") == want_platform, repr(mw.get("plat")))
+            check(f"模块依赖先于模块体看到补丁 platform → {mw.get('depPlat')}",
+                  mw.get("depPlat") == want_platform, str(mw.get("depPlat")))
+            check(f"模块依赖里 location 也是真 URL → {mw.get('depLoc')}",
+                  mw.get("depLoc") == mb, str(mw.get("depLoc")))
+            check(f"模块 Worker 全局无泄漏（含依赖写入）",
+                  [n for n in (mw.get("leak") or []) if n != "__wyDepPlat"
+                   and n != "__wyDepLoc"] == [], str(mw.get("leak")))
+
+        section("10) 字体封堵（宿主字体不出现在任何测量通道）")
         # 封锁表的差分编码先对拍：Python 侧编码、页面里解码，两边逐条一致
         # 才算这张表真的落到了页面上（不然宽度断言仍可能过，只是表的规模
         # 悄悄缩了）。

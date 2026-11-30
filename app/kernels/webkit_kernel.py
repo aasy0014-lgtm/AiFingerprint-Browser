@@ -1944,8 +1944,19 @@ def _worker_boot_source(spec: dict[str, Any]) -> str:
         "fontBlock": _font_block_encoded(spec),
         "fonts": [str(f) for f in (spec.get("fonts") or []) if str(f)],
     }
+    # F-243：BOOT 从「IIFE + 全局收件箱（self.__wkWURL / __wkBootFn）」
+    # 改成**自足函数** `function __wkBoot(REAL) { … }`，由引导源码末尾调用。
+    # 理由：
+    #   - 旧实现往 Worker 全局写了一串 `__wk*` 属性；`Object.getOwnPropertyNames(self)`
+    #     一行就是判据（s40 实测旧方案 leak 非空）。
+    #   - 嵌套 Worker 要重建引导，就得不靠全局收件箱拿到自身源码：
+    #     `origFts.call(__wkBoot)` 在函数体内部即可，且不受 Function#toString
+    #     遮罩影响（origFts 是装遮罩前的原生引用，在这里是**取真源**的正确工具）。
+    #   - 模块 Worker 里静态 import 会被提升，依赖先于模块体执行，导引必须靠
+    #     TLA 动态 `await import(abs)` 才能让 BOOT 先跑（见 _WORKER_WRAP_BODY）。
     return (
-        "(() => {\n"
+        "function __wkBoot(REAL) {\n"
+        "  const wkFts = Function.prototype.toString;  // 装遮罩前的原生引用\n"
         # ensure_ascii=False：族名里 1391 条含非 ASCII（`.Aqua かな`、
         # `Apple SD ªÍµπ∞ÌµÒ Neo`），默认转义成 \uXXXX 是每字符 6 字节，
         # 这一处就让 Worker BOOT 多出 4 KB 且全是噪声。
@@ -2087,31 +2098,200 @@ def _worker_boot_source(spec: dict[str, Any]) -> str:
         "    self.FontFace = wkMask(W, 'FontFace', { asCtor: true, length: 2 });\n"
         "  }\n"
         "} catch (e) {}\n"
-        "})();\n"
+        # ---- URL 影子：只对 http(s) 引导的 Worker 装 ----
+        # blob: 引导的 Worker（调用方的 blob、或下面模块 Worker 的引导本
+        # 身）没有真实 URL 可影子，REAL 传 null 就跳过——不制造一个真机不存
+        # 在的 location 读数比装错了更安全（原生 blob worker 的 location 就
+        # 是 blob:，它本来就是「真实 URL」）。
+        "  if (!REAL) return;\n"
+        "  const res = (u) => {\n"
+        "    try { return new URL(String(u), REAL).href; } catch (e) { return u; }\n"
+        "  };\n"
+        "  const U = new URL(REAL);\n"
+        # 影子 location：WorkerLocation.prototype 的 getter 换成常量。
+        # 用 wkMask 包一层载体，getter 的 toString 仍读作 JSC 原生形态（F-240）。
+        "  try {\n"
+        "    const LP = Object.getPrototypeOf(self.location);\n"
+        "    const fields = [['href', U.href], ['origin', U.origin],\n"
+        "                    ['protocol', U.protocol], ['host', U.host],\n"
+        "                    ['hostname', U.hostname], ['port', U.port],\n"
+        "                    ['pathname', U.pathname], ['search', U.search],\n"
+        "                    ['hash', U.hash]];\n"
+        "    for (let i = 0; i < fields.length; i++) {\n"
+        "      const k = fields[i][0], v = fields[i][1];\n"
+        "      Object.defineProperty(LP, k, {\n"
+        "        get: wkMask(function () { return v; }, 'get ' + k, { length: 0 }),\n"
+        "        configurable: true, enumerable: true,\n"
+        "      });\n"
+        "    }\n"
+        "    Object.defineProperty(LP, 'toString', {\n"
+        "      value: wkMask(function toString() { return U.href; },\n"
+        "                    'toString', { length: 0 }),\n"
+        "      writable: true, configurable: true, enumerable: true,\n"
+        "    });\n"
+        "  } catch (e) {}\n"
+        # 自身源码：遮罩装好之后取也行（registry 里没有 __wkBoot，落回原生），
+        # 但用装遮罩前的 wkFts 更直白——这里要的就是真源码。
+        "  const SRC = wkFts.call(__wkBoot);\n"
+        "  const guide = (abs, mod) => '(' + SRC + ')(' + JSON.stringify(abs) + ');\\n;\\n'\n"
+        "    + (mod ? 'await import(' + JSON.stringify(abs) + ');'\n"
+        "           : 'importScripts(' + JSON.stringify(abs) + ');');\n"
+        "  const replaceFn = (name, fn, enumerable) => {\n"
+        "    try {\n"
+        "      Object.defineProperty(self, name, { value: fn, writable: true,\n"
+        "        enumerable: !!enumerable, configurable: true });\n"
+        "    } catch (e) {}\n"
+        "  };\n"
+        # 影子的四个 I/O 入口。Worker 里没有 window，页面侧那套「先存原生
+        # 再包」在这里同样适用；每一个都过 wkMask，toString 读作 JSC 原生。
+        "  try {\n"
+        "    const natIS = self.importScripts;\n"
+        "    if (natIS) {\n"
+        "      replaceFn('importScripts', wkMask(function importScripts() {\n"
+        "        return natIS.apply(self, Array.prototype.map.call(arguments, res));\n"
+        "      }, 'importScripts', { length: 0 }), true);\n"
+        "    }\n"
+        "  } catch (e) {}\n"
+        "  try {\n"
+        "    const natFetch = self.fetch;\n"
+        "    if (natFetch) {\n"
+        "      replaceFn('fetch', wkMask(function fetch(input, init) {\n"
+        "        return natFetch.call(self,\n"
+        "          typeof input === 'string' ? res(input) : input, init);\n"
+        "      }, 'fetch', { length: 1 }), true);\n"
+        "    }\n"
+        "  } catch (e) {}\n"
+        + _WORKER_URL_SHIM_JS +
+        "}\n"
     )
+
+
+_WORKER_URL_SHIM_JS = r"""
+  // Request：`new Request('./x')` 的第一参数同样按真实 URL 解析。
+  // 这是 fetch 之外的第二条入口，漏掉它就等于「fetch 对了、Request 错了」。
+  try {
+    const NR = self.Request;
+    if (NR) {
+      const W = wkMask(function Request(input, init) {
+        const nt = new.target;
+        const a = (typeof input === 'string') ? [res(input), init] : [input, init];
+        if (!nt) return NR.apply(this, a);
+        return Reflect.construct(NR, a, nt);
+      }, 'Request', { asCtor: true, length: 1 });
+      try {
+        Object.defineProperty(W, 'prototype', {
+          value: NR.prototype, writable: false, enumerable: false, configurable: false,
+        });
+      } catch (e) {}
+      try {
+        Object.defineProperty(NR.prototype, 'constructor', {
+          value: W, writable: true, enumerable: false, configurable: true,
+        });
+      } catch (e) {}
+      replaceFn('Request', W, true);
+    }
+  } catch (e) {}
+  // XMLHttpRequest.open 的第二个参数。
+  try {
+    const XP = self.XMLHttpRequest && self.XMLHttpRequest.prototype;
+    const XO = XP && XP.open;
+    if (XO) {
+      Object.defineProperty(XP, 'open', {
+        value: wkMask(function open(m, url) {
+          const a = Array.prototype.slice.call(arguments);
+          if (typeof a[1] === 'string') a[1] = res(a[1]);
+          return XO.apply(this, a);
+        }, 'open', { length: XO.length }),
+        writable: true, enumerable: true, configurable: true,
+      });
+    }
+  } catch (e) {}
+  // 嵌套 Worker：Worker 里的 `self.Worker` 是另一个构造器（不属于页面），
+  // 页面侧那层 Proxy 继承不到，所以这里再包一层。子 Worker 是**新全局**，
+  // 可以安全地重跑 BOOT；引导里重新嵌入 BOOT 源码（递归）。
+  // blob: 子 Worker 不重引导——它的源码归调用方所有，内联会改变
+  // import.meta.url，且 blob 子 Worker 本来就是「没有真实 URL」的形态。
+  try {
+    const NW = self.Worker;
+    if (NW) {
+      const W = wkMask(function (url, opts) {
+        let abs;
+        try { abs = new URL(String(url), REAL).href; } catch (e) { return new NW(url, opts); }
+        if (abs.slice(0, 5) === 'blob:') return new NW(url, opts);
+        const mod = !!(opts && opts.type === 'module');
+        try {
+          const bu = URL.createObjectURL(new Blob([guide(abs, mod)],
+                                                 { type: 'text/javascript' }));
+          return new NW(bu, mod ? Object.assign({}, opts, { type: 'module' }) : opts);
+        } catch (e) { return new NW(abs, opts); }
+      }, 'Worker', { asCtor: true, length: 1 });
+      try {
+        Object.defineProperty(W, 'prototype', {
+          value: NW.prototype, writable: false, enumerable: false, configurable: false,
+        });
+      } catch (e) {}
+      try {
+        Object.defineProperty(NW.prototype, 'constructor', {
+          value: W, writable: true, enumerable: false, configurable: true,
+        });
+      } catch (e) {}
+      replaceFn('Worker', W, true);
+    }
+  } catch (e) {}
+  // SharedWorker：脚本在另一个全局里跑，这里只把相对 URL 按真实 URL 解析。
+  // 不重引导：SharedWorker 的全局被多个连接共享，按连接重跑 BOOT 会把
+  // Function#toString 一层层套下去，且无法判断「是否已装」而不留可探测的
+  // 标记。残留见台账 §126（与「init script 不进 Worker」同源）。
+  try {
+    const NS = self.SharedWorker;
+    if (NS) {
+      const W = wkMask(function (url, opts) {
+        let abs;
+        try { abs = new URL(String(url), REAL).href; } catch (e) { return new NS(url, opts); }
+        return new NS(abs, opts);
+      }, 'SharedWorker', { asCtor: true, length: 1 });
+      try {
+        Object.defineProperty(W, 'prototype', {
+          value: NS.prototype, writable: false, enumerable: false, configurable: false,
+        });
+      } catch (e) {}
+      try {
+        Object.defineProperty(NS.prototype, 'constructor', {
+          value: W, writable: true, enumerable: false, configurable: true,
+        });
+      } catch (e) {}
+      replaceFn('SharedWorker', W, true);
+    }
+  } catch (e) {}
+"""
 
 
 _WORKER_WRAP_BODY = r"""
   // ---- 11) Worker 构造器包装 --------------------------------------------
-  // 包装方式：blob: worker 的源码**同步 XHR 读出来内联**，不靠
-  // importScripts。WebKit 对没有 MIME type 的 blob 拒绝 importScripts
-  // （实测 `new Blob([src])` → NetworkError: Load failed，而带
-  // `{type:'text/javascript'}` 才通过），而仓库探针恰恰是不带 type 的那种；
-  // 内联后无论调用方怎么造 blob 都不受影响。http(s) worker 没有这个问题，
-  // 走 importScripts 即可。
+  // F-243：两种 Worker 各有自己的引导形态。
+  //   经典 http(s)：`(BOOT)(REAL)` 然后 `importScripts(REAL)`
+  //   模块 http(s)：`(BOOT)(REAL)` 然后 `await import(REAL)`，并以
+  //                 {type:'module'} 构造
+  // 模块 Worker 不能用静态 `import REAL` 引导：静态 import 会被提升，依赖
+  // 模块先于模块体执行，页面源码依赖里的首行同步读数会拿到宿主值（s40
+  // 实测原生就是这样）。TLA 动态 import 让 BOOT 先跑，依赖解析后置——
+  // 实测依赖里读 platform 已经是修正值。
   //
-  // F-241：BOOT 必须排在**源码首行之前**。旧实现把 BOOT 追加在末尾，
-  // Worker 首行同步读 navigator.platform / storage.estimate 拿到的仍是
-  // 宿主值——实测移动形态下 Worker 报 MacIntel、页面报 iPad，一处自相
-  // 矛盾就足够判假。
+  // blob: worker 的源码**同步 XHR 读出来内联**（WebKit 对没有 MIME type
+  // 的 blob 拒绝 importScripts：`new Blob([src])` → NetworkError: Load
+  // failed），内联后无论调用方怎么造 blob 都不受影响。
   //
-  // 唯一的例外是指令序言：'use strict' 只有作为**首条语句**才生效，把
-  // BOOT 插到它前面会让整个 Worker 从严格模式变回宽松模式（未声明变量
-  // 赋值不再抛错），那是行为改变而不是修正。所以先吃掉开头的
-  // 'use strict' / 'use asm'（含前导注释与空白），再插 BOOT。
-  // 只认这两个字面量且必须带分号：别的开头字符串语句（许可证横幅之类）
-  // 挪到 BOOT 之后没有语义影响，而 ASI 无分号的序言在打包产物里不存在，
-  // 保守到「认不出就 BOOT 在前」即可。
+  // F-241：BOOT 必须排在源码首行之前。唯一的例外是指令序言：'use strict'
+  // 只有作为**首条语句**才生效，把 BOOT 插到它前面会让整个 Worker 从严格
+  // 模式变回宽松模式（未声明变量赋值不再抛错），那是行为改变而不是修正。
+  // 所以先吃掉开头的 'use strict' / 'use asm'（含前导注释与空白），再插
+  // BOOT。只认这两个字面量且必须带分号：别的开头字符串语句（许可证横幅
+  // 之类）挪到 BOOT 之后没有语义影响，而 ASI 无分号的序言在打包产物里不
+  // 存在，保守到「认不出就 BOOT 在前」即可。
+  //
+  // 只代理 http(s) 与 blob: 两种 scheme。data: / file: 等一律原样放行：
+  // 它们的 Worker 本来就解析不了相对 URL，套一层 blob 引导反而会制造一个
+  // 原生不存在的失败面。
   try {
     const BOOT = %s;
     const OrigWorker = window.Worker;
@@ -2132,15 +2312,32 @@ _WORKER_WRAP_BODY = r"""
         const m = re.exec(text);
         return m ? m[0].length : 0;
       };
-      const bootedSource = (abs) => {
+      const bootedSource = (abs, isModule) => {
         if (abs.slice(0, 5) === 'blob:') {
           const text = inlineBlobSource(abs);
           if (text === null) return null;
+          if (isModule) {
+            // 模块 blob：源码按模块内联，BOOT 在前，TLA 不需要（没有可解析
+            // 的相对依赖——原生 blob 模块解析相对说明符同样失败）。
+            return { src: '(' + BOOT + ')(null);\n;\n' + text, mod: true };
+          }
+          // 序言必须**保住首位**：'use strict' 只在指令序言里生效，而指令
+          // 序言只能出现在脚本开头。先写序言、再写 BOOT，否则原 blob 的
+          // 严格模式会静默失效（s41 实测：'use strict' 的 blob 在包装后
+          // 未声明赋值不再抛错）。
           const cut = prologueEnd(text);
-          return text.slice(0, cut) + BOOT + '\n;\n' + text.slice(cut);
+          return { src: text.slice(0, cut) + '\n;\n'
+                     + '(' + BOOT + ')(null);\n;\n'
+                     + text.slice(cut), mod: false };
         }
-        return BOOT + '\n;\nimportScripts(' + JSON.stringify(abs) + ');';
+        if (isModule) {
+          return { src: '(' + BOOT + ')(' + JSON.stringify(abs) + ');\n;\n'
+                     + 'await import(' + JSON.stringify(abs) + ');\n', mod: true };
+        }
+        return { src: '(' + BOOT + ')(' + JSON.stringify(abs) + ');\n;\n'
+                   + 'importScripts(' + JSON.stringify(abs) + ');\n', mod: false };
       };
+      const isHttp = (abs) => abs.slice(0, 7) === 'http://' || abs.slice(0, 8) === 'https://';
       // 形状必须与原生一致（F-240）：`new` 出来的实例要 instanceof Worker /
       // EventTarget，Worker.length 要是 1，Worker.prototype 的成员表与
       // constructor 回指都要对。普通 function 包装做不到（旧实现 length 2、
@@ -2151,12 +2348,22 @@ _WORKER_WRAP_BODY = r"""
           let abs;
           try { abs = new URL(String(args[0]), location.href).href; }
           catch (e) { return Reflect.construct(target, args, newTarget); }
-          const src = bootedSource(abs);
-          if (src === null) return Reflect.construct(target, args, newTarget);
+          if (abs.slice(0, 5) !== 'blob:' && !isHttp(abs)) {
+            return Reflect.construct(target, args, newTarget);
+          }
+          const isModule = !!(args[1] && args[1].type === 'module');
+          const g = bootedSource(abs, isModule);
+          if (g === null) return Reflect.construct(target, args, newTarget);
           try {
             const blobUrl = URL.createObjectURL(
-              new Blob([src], { type: 'text/javascript' }));
-            return Reflect.construct(target, [blobUrl, args[1]], newTarget);
+              new Blob([g.src], { type: 'text/javascript' }));
+            // 模块引导必须把 type:'module' 交给原生构造器，否则 TLA 的
+            // `await` 在经典 Worker 里是语法错误；经典引导则原样透传
+            // opts（含 name）。
+            const opts = g.mod
+              ? Object.assign({}, args[1], { type: 'module' })
+              : args[1];
+            return Reflect.construct(target, [blobUrl, opts], newTarget);
           } catch (e) {
             return Reflect.construct(target, args, newTarget);
           }
