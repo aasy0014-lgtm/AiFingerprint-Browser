@@ -215,6 +215,132 @@ _NATIVE_TOSTRING = r"""
   // 旧调用点的兼容名。语义变了：返回值才是要安装的载体，`fn` 本身保持
   // 原样（不再被挂自有 toString）。调用方必须使用返回值。
   const __nativeSrc = (fn, name, opts) => __wkMask(fn, name, opts);
+
+  // ---- 事件处理属性（ondeviceorientation / ongesturestart …）------------
+  // 真机上这些名是 **window 自有访问器**，空槽读回 null，可配置。可枚举性
+  // 按 IDL 分开：`ondeviceorientation` / `ondevicemotion` 是可枚举的
+  // （`DOMWindow+DeviceOrientation.idl`），`ongesture{start,change,end}` 带
+  // `[NotEnumerable]`（`DOMWindow.idl:113-115`）——后者若写成可枚举，
+  // `Object.keys(window)` 一行就比真机多三项（F-244）。
+  //
+  // 旧实现把值存进 `this['__' + n]`——赋值后 window 上多一个 `__onresize`，
+  // `Object.getOwnPropertyNames(window)` 一行就露（F-244）。
+  //
+  // 赋值语义按 WebKit 实测（s44/s46/s51/g2）：
+  //   · 非「对象 / 可调用」值（null / undefined / 数字 / 字符串 / 布尔 /
+  //     bigint / symbol）一律读回 null；**对象会被留存**（含 handleEvent
+  //     对象），但派发时不会被调用（源码里 `if (m_isAttribute)` 对非可调用
+  //     值直接放弃，不取 handleEvent）；
+  //   · 派发时 `this` 是 window，事件对象原样传入；
+  //   · 返回 false 才 preventDefault，且只对可取消事件生效；
+  //   · **顺序**：属性处理器在监听表里的位置锚在「第一次赋对象/可调用值」
+  //     的时刻，之后重赋（含对象↔函数互换）都不换位；置空摘掉后再赋则排
+  //     到末尾；
+  //   · **接收者**：原生访问器带 Window 品牌检查（`The Window.X getter can
+  //     only be used on instances of Window`），`this` 为 null / undefined 时
+  //     当作当前 window 放行（g31 实测）。
+  // 顺序那条用一条**稳定的真 listener** 就能精确还原，所以下面按
+  // 「首次赋值挂上 / 重赋沿用 / 置空摘掉」管理，而不是用派发后转调。
+  //
+  // 品牌判据不自己复刻。真机上 window 自有访问器一大票（onresize /
+  // onhashchange / status / location / length / name …），对同一批接收者的
+  // 判定 16/16 完全一致（g51/g52/g54）——包括真 iframe window 放行、
+  // `Object.create(Window.prototype)` 与自指 window 拒绝、Proxy 拒绝。手写
+  // 原型链规则做不到这条，g49 一版就把跨 realm 的真 window 判成陌生接收者
+  // （门禁三条红）。所以这里**借一个原生访问器当判据**：捕获它（init script
+  // 阶段这些名已在 window 上，g54 实测），调用它的 getter，抛 TypeError 即
+  // 陌生接收者。
+  //
+  // 判据的选取：排除我们会改名/改写的（`ondeviceorientation` 等在真机上原生
+  // 存在、本函数会短路，但其它分支可能碰），取一个引擎自带的稳定访问器。
+  // `onresize` 在所有文档类型上都在（about:blank / data: / http 三态实测），
+  // 内核各处也从不写它，取它最安全。
+  const __wkBrand = (() => {
+    try {
+      const d = Object.getOwnPropertyDescriptor(self, 'onresize');
+      if (d && typeof d.get === 'function') {
+        // 只认真正原生：Function#toString 里带 [native code]（此时遮罩已装，
+        // 原生 getter 走遮罩的兜底分支仍返回原生串）。
+        let src = '';
+        try { src = Function.prototype.toString.call(d.get); } catch (e) {}
+        if (/\{\s*\[native code\]\s*\}/.test(src)) return d.get;
+      }
+    } catch (e) {}
+    return null;
+  })();
+  const __wkBindHandler = (target, name, type, enumerable) => {
+    if (name in target) return false;
+    // `v` 是「引擎会留存的值」（可调用值或任意对象，实测对象也留存，只是
+    // 派发时不调），`fn` 是真正要调的。锚点只由 attached 管，两者分开是
+    // 因为读回语义（对象留存）与调用语义（只调函数）本来就不是一回事。
+    let v = null;
+    let fn = null;
+    let attached = false;
+    const listener = function (e) {
+      const h = fn;
+      if (typeof h !== 'function') return;
+      let r;
+      try { r = h.call(target, e); }
+      catch (err) { setTimeout(function () { throw err; }, 0); return; }
+      if (r === false && e.cancelable && !e.defaultPrevented) {
+        try { e.preventDefault(); } catch (err) {}
+      }
+    };
+    // 品牌检查。原生访问器（含 WebKit 自己的 onhashchange）对陌生接收者抛
+    // TypeError，`this` 为 null / undefined 时当作当前 window；照抄这条，
+    // 否则 `Object.getOwnPropertyDescriptor(window,'ongesturestart').get.call({})`
+    // 读回 null 而原生抛错——一行判据（g31 / g41 实测）。
+    // 判据见上面的 __wkBrand：拿不到原生判据时退回原样放行（宁可少抛，
+    // 不要在无法判定时误抛——真机上的判据是有的，这里只是兜底）。
+    const badRecv = (self) => {
+      if (!__wkBrand) return false;
+      if (self === null || self === undefined) return false;
+      try { __wkBrand.call(self); return false; } catch (e) { return true; }
+    };
+    const throwBrand = (kind) => {
+      throw new TypeError('The Window.' + name + ' ' + kind
+                          + ' can only be used on instances of Window');
+    };
+    try {
+      Object.defineProperty(target, name, {
+        get: __nativeSrc(function () {
+          if (badRecv(this)) throwBrand('getter');
+          return v;
+        }, 'get ' + name, { length: 0 }),
+        set: __nativeSrc(function (x) {
+          if (badRecv(this)) throwBrand('setter');
+          const isFn = typeof x === 'function';
+          // 浏览器只认「对象或可调用」：null / undefined / 数字 / 字符串 /
+          // 布尔 / bigint / symbol 一律留空（实测 true、0、10n 都读回 null）。
+          const keep = isFn || (x !== null && typeof x === 'object');
+          v = keep ? x : null;
+          fn = isFn ? x : null;
+          // 位置语义（在原生真有的 onresize / onhashchange 上实测，s46/g2）：
+          //   空 → 函数：新挂，排在当前末尾（A,handler,B）；
+          //   函数 → 函数：沿用原位置（A,h2,B）；
+          //   对象 → 函数：**不换位**（A,h,B）——对象赋值那一刻就已占了锚点；
+          //   任何 → 空 → 函数：换到末尾（A,h3）。
+          // 所以锚点只由「是否为空」决定：可调用值与对象都占位（对象不派发，
+          // 但位置是真的），非对象值一律视为空。
+          if (keep) {
+            if (!attached) {
+              attached = true;
+              target.addEventListener(type, listener);
+            }
+          } else if (attached) {
+            attached = false;
+            target.removeEventListener(type, listener);
+          }
+        }, 'set ' + name, { length: 1 }),
+        configurable: true,
+        // `[NotEnumerable]` 的 IDL 属性在 WebKit 里映射成 DontEnum
+        // （`CodeGeneratorJS.pm:2345`），真机读数即 `enumerable: false`。
+        // 调用方必须按各自 IDL 传准，不能一律 true。
+        enumerable: enumerable !== false,
+      });
+      return true;
+    } catch (e4) { return false; }
+  };
 """
 
 
@@ -1009,16 +1135,20 @@ _HOST_PATCH_BODY = (_FONT_CORE_JS + r"""
       });
     });
 
-    // 事件处理属性 ondeviceorientation / ondevicemotion
-    ['ondeviceorientation', 'ondevicemotion'].forEach(function (n) {
-      if (n in window) return;
-      Object.defineProperty(window, n, {
-        get: __nativeSrc(function () { return this['__' + n] || null; },
-                         'get ' + n),
-        set: __nativeSrc(function (v) { this['__' + n] = v; }, 'set ' + n),
-        configurable: true, enumerable: true,
-      });
-    });
+    // 事件处理属性 ondeviceorientation / ondevicemotion。
+    //
+    // 这两个名字在 WebKit 的 IDL 里带 `[Conditional=DEVICE_ORIENTATION]
+    // [SecureContext]`，所以**安全上下文里是原生就有的**：http://127.0.0.1
+    // （回环 = 安全上下文）上 `'ondeviceorientation' in window` 为 true、
+    // 描述子是原生访问器（g39/g41 实测）。about:blank 与 data: 不是安全
+    // 上下文，那里才不存在——早先 s42 在 about:blank 上测出「桌面 WebKit
+    // 根本没有这两个名字」是**测错了页面**。
+    //
+    // 因此 __wkBindHandler 在安全页面上会因 `name in target` 短路，什么都不
+    // 做（原生已经对了）；只有在非安全上下文才补。两条路径都要保持：非安全
+    // 页面上确实要补，否则 `'ondeviceorientation' in window` 会比真机少。
+    __wkBindHandler(self, 'ondeviceorientation', 'deviceorientation', true);
+    __wkBindHandler(self, 'ondevicemotion', 'devicemotion', true);
   } catch (e) {}
 
   // 未授权 = 零事件流。真机 iPad 在 requestPermission 得到 granted 之前
@@ -1111,19 +1241,13 @@ _HOST_PATCH_BODY = (_FONT_CORE_JS + r"""
 
   // ---- 9) 手势事件处理属性 ----------------------------------------------
   // 真机 Safari 的 window 上有 ongesturestart（'ongesturestart' in window
-  // 为 true），桌面 WebKit 构建没有。
+  // 为 true），桌面 WebKit 构建没有。三个都带 `[NotEnumerable]`
+  // （`DOMWindow.idl:113-115`），所以第四个参数传 false——写 true 会让
+  // `Object.keys(window)` 比真机多三项（F-244）。
   try {
-    if (!('ongesturestart' in window)) {
-      ['ongesturestart', 'ongesturechange', 'ongestureend'].forEach(function (n) {
-        Object.defineProperty(window, n, {
-          get: __nativeSrc(function () { return this['__' + n] || null; },
-                           'get ' + n),
-          set: __nativeSrc(function (v) { this['__' + n] = v; },
-                           'set ' + n),
-          configurable: true, enumerable: true,
-        });
-      });
-    }
+    __wkBindHandler(self, 'ongesturestart', 'gesturestart', false);
+    __wkBindHandler(self, 'ongesturechange', 'gesturechange', false);
+    __wkBindHandler(self, 'ongestureend', 'gestureend', false);
   } catch (e) {}
 
   // ---- 10) 传感器事件流：不合成 -----------------------------------------

@@ -163,6 +163,267 @@ W_WORKER_RUN = """async ({url, type}) => new Promise((resolve) => {
     done({onerror: String(e.message), fn: String(e.filename)}); };
 })"""
 
+# F-244：事件处理属性。同一套操作序列跑补丁名与原生名（原生用
+# onhashchange，它本来就存在且是访问器），逐项比较——这样断言不依赖
+# 「原生没有这个名」，也就不会把「原生本来就没有」误当成通过。
+HANDLER_JS = r"""({names}) => {
+  const out = {semantics: [], pinned: [], per: []};
+  out.own = names.filter((n) => Object.getOwnPropertyNames(window).includes(n));
+  out.keys = names.filter((n) => Object.keys(window).includes(n));
+  out.leaks = Object.getOwnPropertyNames(window)
+    .filter((n) => n.indexOf('__') === 0);
+  out.badDesc = [];
+  out.badSrc = [];
+  out.badEnum = [];
+  // 真机的可枚举性按 IDL 分两档（F-244 实测 + WebKit 源码）：
+  //   · `ondeviceorientation` / `ondevicemotion` —— 无 `[NotEnumerable]`，
+  //     `enumerable: true`（`DOMWindow+DeviceOrientation.idl:30`）；
+  //   · `ongesture{start,change,end}` —— 带 `[NotEnumerable]`，
+  //     `enumerable: false`（`DOMWindow.idl:113-115`；codegen 映射见
+  //     `CodeGeneratorJS.pm:2345`）。
+  // 一律写成 true 会让 `Object.keys(window)` 比真机多三项，一行判据。
+  const wantEnum = (n) => n.indexOf('ongesture') !== 0;
+  for (const n of names) {
+    const d = Object.getOwnPropertyDescriptor(window, n);
+    if (!d || !d.get || !d.set || d.configurable !== true
+        || d.get.length !== 0 || d.get.name !== 'get ' + n
+        || d.set.length !== 1 || d.set.name !== 'set ' + n) {
+      out.badDesc.push(n + ' ' + JSON.stringify(d && {
+        get: !!d.get, set: !!d.set, enum: d.enumerable, cfg: d.configurable,
+        len: d.get && d.get.length, name: d.get && d.get.name}));
+    }
+    if (d && d.enumerable !== wantEnum(n)) {
+      out.badEnum.push(n + ' enumerable=' + d.enumerable
+                       + ' want=' + wantEnum(n));
+    }
+    for (const f of [d && d.get, d && d.set]) {
+      const s = f ? Function.prototype.toString.call(f) : '';
+      if (s.indexOf('[native code]') < 0 || s.indexOf('\n') < 0) {
+        out.badSrc.push(n + ': ' + s);
+      }
+    }
+  }
+  // 每条名单独跑一套语义，逐名对拍原生 onhashchange（同一套操作序列，
+  // 只有名与事件类型不同）——不能只测第一个名：`ondeviceorientation`
+  // 在 http 页上是原生自带的（`[Conditional=DEVICE_ORIENTATION,
+  // SecureContext]`，见 `DOMWindow+DeviceOrientation.idl`），补丁会按
+  // `if (name in target) return false` 短路，真正走我们代码的是 gesture
+  // 三个。只测第一个名就测不到我们的实现。
+  const run = (prop, type) => {
+    const r = {};
+    // 必须同时是读写口：`key(x)` 要真赋值。写成 `() => window[prop]`
+    // 会把参数丢掉，整段语义断言就退化成「空槽读回 null」——两侧同值、
+    // 全绿，却一个赋值都没发生（本节能被抓到过这一次）。
+    const key = (...a) => {
+      if (a.length) window[prop] = a[0];
+      return window[prop];
+    };
+    r.emptyNull = key() === null;
+    const f = function () {};
+    key(f); r.fn = key() === f;
+    key(null); r.nullv = key();
+    key(5); r.num = key();
+    key('s'); r.str = key();
+    const o = {a: 1}; key(o); r.obj = key() === o;
+    key(true); r.bool = key();
+    key(null);
+    const seq = [];
+    const L = () => seq.push('L');
+    window.addEventListener(type, L);
+    // 事件类型名两边不同（deviceorientation / hashchange），所以只记
+    // 「就是派发出去的那个事件」这个布尔，不把 type 字符串拼进读数。
+    key(function (e) { seq.push('H:' + (this === window) + ':'
+                                + (!!e && e.type === type)); return false; });
+    const e1 = new Event(type, {cancelable: true});
+    window.dispatchEvent(e1);
+    r.dispatch = seq.join(',') + '|' + e1.defaultPrevented;
+    window.removeEventListener(type, L);
+    key(null);
+    const ord = [];
+    const A = () => ord.push('A'), B = () => ord.push('B');
+    window.addEventListener(type, A);
+    key(() => ord.push('h1'));
+    window.addEventListener(type, B);
+    key(() => ord.push('h2'));
+    window.dispatchEvent(new Event(type));
+    r.order = ord.join(',');
+    window.removeEventListener(type, A);
+    window.removeEventListener(type, B);
+    // 段落之间必须复位：handler 是**状态**，上一段留下的锚点会让下一段
+    // 测出的位置不是它自己造的（s55 实测：漏了这行，原生侧也读出 h,A,B）。
+    key(null);
+    const o2 = [];
+    const A2 = () => o2.push('A'), B2 = () => o2.push('B');
+    window.addEventListener(type, A2);
+    key({x: 1});
+    window.addEventListener(type, B2);
+    key(() => o2.push('h'));
+    window.dispatchEvent(new Event(type));
+    r.objThenFn = o2.join(',');
+    window.removeEventListener(type, A2);
+    window.removeEventListener(type, B2);
+    key(null);
+    const o3 = [];
+    const A3 = () => o3.push('A');
+    window.addEventListener(type, A3);
+    key(() => o3.push('h1'));
+    key(null);
+    key(() => o3.push('h3'));
+    window.dispatchEvent(new Event(type));
+    r.resetOrder = o3.join(',');
+    window.removeEventListener(type, A3);
+    key(null);
+    const hs = [];
+    const ho = {handleEvent() { hs.push(1); }};
+    key(ho);
+    window.dispatchEvent(new Event(type));
+    r.handleEventObj = (key() === ho) + '|' + hs.length;
+    key(null);
+    // 访问器品牌（g31 / g41 实测）：原生访问器 `.call({})` 抛 TypeError，
+    // `this` 为 null / undefined 时照常走。包装器若不做这条检查，
+    // `.call({})` 读回 null 而原生抛错——一行判据。
+    //
+    // 四种「看起来像 window」的伪造一起来：`{get window(){return this}}`
+    // 骗过 `self === self.window`，`Object.create(Window.prototype)` 骗过
+    // 纯原型链命中，`{constructor: {prototype: <自>}}` 骗过朴素的原型环判定。
+    // 原生对这四种全抛（g44 / g46 / g49 实测），所以探针按同一个集合比。
+    //
+    // 补丁侧不是自己复刻这套规则，而是**借一个原生访问器当判据**
+    // （`__wkBrand`，取 window 自有的 `onresize` getter）：原生访问器对
+    // 同一批接收者的判定 16/16 一致（g51/g52/g54），手写规则做不到——
+    // g49 那一版就把跨 realm 的真 iframe window 判成陌生接收者。
+    // `brandIframeWin` 因此不是锦上添花：它是「别自己写规则」的那条钉子。
+    const dd = Object.getOwnPropertyDescriptor(window, prop);
+    const brand = (recv) => { try { dd.get.call(recv); return 'ok'; }
+                              catch (e) { return e.name; } };
+    // 错误消息也要逐字对：原生恒为
+    //   The Window.<name> getter can only be used on instances of Window
+    // （g55 实测，六个原生访问器格式一致）。消息写成别的样子，
+    // `try{...}catch(e){e.message}` 一行就露。
+    const brandMsg = (recv, kind) => {
+      try {
+        if (kind === 'set') dd.set.call(recv, function () {});
+        else dd.get.call(recv);
+        return 'ok';
+      } catch (e) { return e.message; }
+    };
+    r.brandObj = brand({});
+    r.brandMsgGet = brandMsg({}, 'get');
+    r.brandMsgSet = brandMsg({}, 'set');
+    r.brandNull = brand(null);
+    r.brandUndef = brand(undefined);
+    r.brandSelfRef = brand({get window() { return this; }});
+    r.brandCreateProto = brand(Object.create(
+      Object.getPrototypeOf(Object.getPrototypeOf(window))));
+    r.brandFakeCtor = brand((() => {
+      const o = {};
+      const c = function () {};
+      c.prototype = o;
+      Object.defineProperty(o, 'constructor', {value: c});
+      return o;
+    })());
+    // 真 iframe window 必须放行（跨 realm 是真 window，不是伪造）。
+    const __f = document.createElement('iframe');
+    document.body.appendChild(__f);
+    r.brandIframeWin = brand(__f.contentWindow);
+    __f.remove();
+    let setBrand;
+    try { dd.set.call({}, function () {}); setBrand = 'ok'; }
+    catch (e) { setBrand = e.name; }
+    r.setBrandObj = setBrand;
+    return r;
+  };
+  // 控制组：onhashchange 在原生与补丁页里都是 window 自有访问器（s54 实测）。
+  // 但要先确认它在**补丁之后**仍可读出描述子——run() 里读不到就会抛，
+  // 整个探针变 NaN，后面每条断言都失真。
+  if (!window.onhashchange && !Object.getOwnPropertyDescriptor(
+        window, 'onhashchange')) {
+    out.badControl = 'onhashchange 缺失';
+  }
+  const N = run('onhashchange', 'hashchange');
+  const nd = Object.getOwnPropertyDescriptor(window, 'onhashchange');
+  const labels = {
+    emptyNull: '空槽读回 null',
+    fn: '函数同一引用读回',
+    nullv: 'null 读回 null',
+    num: '数字读回 null',
+    str: '字符串读回 null',
+    obj: '对象留存（与原生同）',
+    bool: '布尔读回 null',
+    dispatch: '派发：this=window、参数是事件、返回 false → preventDefault',
+    order: '顺序 A→handler→B（重赋不换位）',
+    objThenFn: '对象占锚点：对象→函数不换位',
+    resetOrder: '置 null 再设 → 排到末尾',
+    handleEventObj: 'handleEvent 对象留存但不派发',
+    brandObj: '陌生接收者 .call({}) 抛 TypeError',
+    brandMsgGet: '品牌错误消息逐字（getter）',
+    brandMsgSet: '品牌错误消息逐字（setter）',
+    brandNull: 'this=null 照常走',
+    brandUndef: 'this=undefined 照常走',
+    brandSelfRef: '自指 window 的伪造对象也抛（不靠 self===self.window）',
+    brandCreateProto: 'Object.create(Window.prototype) 也抛',
+    brandFakeCtor: '自造 constructor.prototype 环也抛',
+    brandIframeWin: '真 iframe window 放行（跨 realm）',
+    setBrandObj: 'setter 陌生接收者也抛 TypeError',
+  };
+  // 两边同值只证明「与原生一致」，不证明原生本身是对的：探针自己写坏
+  // （上面 key 只读那次）时两侧会一起退化成空转。所以每条再钉一个
+  // **原生实测的期望值**，跑一次原生就能独立校验（s51 / g31 实测）。
+  const expect = {
+    emptyNull: true, fn: true, nullv: null, num: null, str: null, obj: true,
+    bool: null, dispatch: 'L,H:true:true|true', order: 'A,h2,B',
+    objThenFn: 'A,h,B',
+    resetOrder: 'A,h3', handleEventObj: 'true|0',
+    brandObj: 'TypeError', brandNull: 'ok', brandUndef: 'ok',
+    brandSelfRef: 'TypeError', brandCreateProto: 'TypeError',
+    brandFakeCtor: 'TypeError', brandIframeWin: 'ok',
+    setBrandObj: 'TypeError',
+  };
+  // 品牌错误消息按各自属性名逐字钉死（g55 实测）。
+  const msgFor = (n, kind) => 'The Window.' + n + ' ' + kind
+                             + ' can only be used on instances of Window';
+  // 「补丁 vs 原生」那一路要把属性名归一掉——两侧本来就只有名字不同
+  // （`onhashchange` 是控制组）。归一后剩余部分仍逐字比。
+  const normMsg = (s, n) => (typeof s === 'string' && s.indexOf('The Window.') === 0
+    ? s.split('The Window.' + n + ' ').join('The Window.<n> ') : s);
+  for (const prop of names) {
+    const P = run(prop, prop.slice(2));
+    for (const k of Object.keys(labels)) {
+      const isMsg = (k === 'brandMsgGet' || k === 'brandMsgSet');
+      const pv = isMsg ? normMsg(P[k], prop) : P[k];
+      const nv = isMsg ? normMsg(N[k], 'onhashchange') : N[k];
+      out.per.push([prop + ' · ' + labels[k] + '（补丁 ' +
+                    String(P[k]) + ' / 原生 ' + String(N[k]) + '）',
+        String(pv) === String(nv), 'patched=' + String(P[k])
+                                   + ' native=' + String(N[k])]);
+      const want = isMsg
+        ? msgFor(prop, k === 'brandMsgGet' ? 'getter' : 'setter')
+        : expect[k];
+      out.pinned.push([prop + ' · ' + labels[k] + '[补丁=实测期望]',
+        String(P[k]) === String(want),
+        'patched=' + String(P[k]) + ' expect=' + String(want)]);
+    }
+    const pd = Object.getOwnPropertyDescriptor(window, prop);
+    out.per.push([prop + ' · 描述子结构 = 原生 onhashchange',
+      !!pd && !!nd && !!pd.get && !!nd.get && !!pd.set && !!nd.set
+        && pd.get.length === nd.get.length
+        && pd.set.length === nd.set.length
+        && pd.configurable === nd.configurable,
+      JSON.stringify({patched: pd ? {get: !!pd.get, set: !!pd.set,
+                                     len: pd.get && pd.get.length,
+                                     enum: pd.enumerable} : null,
+                      native: nd ? {get: !!nd.get, set: !!nd.set,
+                                    len: nd.get && nd.get.length,
+                                    enum: nd.enumerable} : null})]);
+    out.per.push([prop + ' · 可枚举性按 IDL（' + (wantEnum(prop)
+                    ? '真机 true' : '真机 false') + '）',
+      !!pd && pd.enumerable === wantEnum(prop),
+      pd ? ('enumerable=' + pd.enumerable) : 'missing']);
+  }
+  return out;
+}
+"""
+
 WORKER_FIXTURES = {
     "/wy-w.js": (W_PROBE.encode(), "text/javascript; charset=utf-8"),
     "/wy-m.js": (M_PROBE.encode(), "text/javascript; charset=utf-8"),
@@ -979,7 +1240,36 @@ async def run(device: str, desktop_mode: bool = False) -> int:
                   [n for n in (mw.get("leak") or []) if n != "__wyDepPlat"
                    and n != "__wyDepLoc"] == [], str(mw.get("leak")))
 
-        section("10) 字体封堵（宿主字体不出现在任何测量通道）")
+        section("10) 事件处理属性（F-244：ondeviceorientation / ongesture*）")
+        # 真机上这几个名是 window 自有访问器；补丁版必须逐项对齐原生
+        # `onhashchange`（同一套操作序列，同名属性唯一的不同是名字本身）。
+        # 旧实现把值存进 `this.__onxxx`，一行 getOwnPropertyNames 就露。
+        HANDLERS = ["ondeviceorientation", "ondevicemotion",
+                    "ongesturestart", "ongesturechange", "ongestureend"]
+        hs = await page.evaluate(HANDLER_JS, {"names": HANDLERS})
+        check(f"五个处理器名都在 window 自身上 {hs.get('own')}",
+              hs.get("own") == HANDLERS, str(hs.get("own")))
+        # 只有 `ondeviceorientation` / `ondevicemotion` 该进 Object.keys：
+        # `ongesture*` 在真机带 `[NotEnumerable]`（DOMWindow.idl:113-115）。
+        # 旧断言要求五个全在，等于把真机的可枚举性写反了——这一条与
+        # 内核里 `enumerable: true` 的错误正好互为印证，所以一起改。
+        want_keys = [n for n in HANDLERS if not n.startswith("ongesture")]
+        check(f"Object.keys(window) 里的处理器名 = {want_keys}",
+              hs.get("keys") == want_keys, str(hs.get("keys")))
+        check(f"window 上无 __ 影子属性 {hs.get('leaks')}", hs.get("leaks") == [],
+              str(hs.get("leaks")))
+        check("描述子是访问器：可配置 / length 0 / name 'get X'",
+              not hs.get("badDesc"), "\n       ".join(hs.get("badDesc") or []))
+        check("可枚举性按 IDL（device* true / gesture* false）",
+              not hs.get("badEnum"), "\n       ".join(hs.get("badEnum") or []))
+        check("get/set 读作 JSC 原生形态", not hs.get("badSrc"),
+              "\n       ".join(hs.get("badSrc") or []))
+        for label, ok, detail in hs["per"]:
+            check(f"{label}", ok, detail)
+        for label, ok, detail in hs["pinned"]:
+            check(f"{label}", ok, detail)
+
+        section("11) 字体封堵（宿主字体不出现在任何测量通道）")
         # 封锁表的差分编码先对拍：Python 侧编码、页面里解码，两边逐条一致
         # 才算这张表真的落到了页面上（不然宽度断言仍可能过，只是表的规模
         # 悄悄缩了）。
