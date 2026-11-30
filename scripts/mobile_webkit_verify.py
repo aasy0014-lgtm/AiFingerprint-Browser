@@ -83,7 +83,7 @@ WORKER_NAMES = ["Notification", "PushManager", "PushSubscription",
 # 字体门禁：用宽度判族是否解析到宿主字体。文本与字号固定，量的是
 # canvas 的 measureText 宽度——比读 font-family 更硬，因为族名会被补丁
 # 读出口还原成原生写法，只有宽度能证明引擎真的没用那张字体。
-FONT_JS = r"""async () => {
+FONT_JS = r"""async (args) => {
   const T = 'mmmmmmmmmmlli1|WQ@';
   const out = {blocked: {}, allow: {}, patch: {}};
   const c = document.createElement('canvas').getContext('2d');
@@ -305,6 +305,31 @@ FONT_JS = r"""async () => {
   };
   if (out.imp.loaded1) out.imp.w1 = impw('fw-imp1');
   if (out.imp.loaded2) out.imp.w2 = impw('fw-imp2');
+
+  // 封锁表的差分编码：页面里按同一套规则解一遍，与 Python 侧逐条对拍。
+  // 只验宽度会漏掉「表缩水但恰好还是把 Tahoma 封住了」这种退化。
+  out.dec = (() => {
+    const enc = args && args.enc;
+    if (typeof enc !== 'string' || !enc) return {n: 0, same: false};
+    const t0 = performance.now();
+    const outArr = []; const lines = enc.split('\n'); let prev = '';
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (line.length < 3) continue;
+      const k = parseInt(line.slice(0, 2), 36);
+      if (!(k >= 0) || k > prev.length) { outArr.length = 0; break; }
+      const raw = line.slice(2); let suf = '';
+      for (let j = 0; j < raw.length; j++) {
+        const ch = raw.charAt(j);
+        if (ch === '\\' && j + 1 < raw.length) {
+          const nx = raw.charAt(++j); suf += (nx === 'n') ? '\n' : nx;
+        } else suf += ch;
+      }
+      prev = prev.slice(0, k) + suf; outArr.push(prev);
+    }
+    return {n: outArr.length, ms: +(performance.now() - t0).toFixed(1),
+            sample: outArr.slice(0, 2).concat(outArr.slice(-2))};
+  })();
   return out;
 }"""
 
@@ -728,11 +753,17 @@ async def run(device: str, desktop_mode: bool = False) -> int:
               boot["plain"].get("m") == "sloppy", str(boot["plain"]))
 
         section("9) 字体封堵（宿主字体不出现在任何测量通道）")
+        # 封锁表的差分编码先对拍：Python 侧编码、页面里解码，两边逐条一致
+        # 才算这张表真的落到了页面上（不然宽度断言仍可能过，只是表的规模
+        # 悄悄缩了）。
+        from app.kernels import webkit_kernel as _wk
+        _names = sorted(_wk._font_block_payload(spec))
+        _enc = _wk._font_block_encoded(spec)
+        font = await page.evaluate(FONT_JS, {"enc": _enc})
         # 判据用「宽度」而不是族名：宿主有、真机没有的族（Tahoma / Krungthep /
         # Luminari）在未打补丁时量出各自字形宽，打了补丁后回退到后备族，
         # 宽度必须与 monospace 基线相同。声明表内的族（Menlo / Helvetica）
         # 必须保持各自宽度——把真机也有的字体一并封掉就是另一种穿帮。
-        font = await page.evaluate(FONT_JS)
         base = font["base"]
         for name in ("Tahoma", "Krungthep", "Luminari"):
             got = font["blocked"][name]
@@ -808,6 +839,17 @@ async def run(device: str, desktop_mode: bool = False) -> int:
             check(f"@import 第{level}层测量：{got} = 行内基线 {font['spanBase']}",
                   isinstance(got, (int, float))
                   and abs(got - font["spanBase"]) < 0.01, str(imp))
+        # 封锁表编码：条数与首尾样本都要对上（n 相同但内容漂移的退化能抓到）。
+        dec = font.get("dec") or {}
+        want_sample = _names[:2] + _names[-2:]
+        check(f"封锁表解码条数 {dec.get('n')} = 原表 {len(_names)}",
+              dec.get("n") == len(_names), str(dec))
+        check(f"封锁表解码样本 {dec.get('sample')!r}",
+              dec.get("sample") == want_sample,
+              f"want {want_sample!r} got {dec.get('sample')!r}")
+        # 编码体积不得回涨：明文紧凑 JSON 88,925 B；差分后应显著更小。
+        check(f"封锁表编码体积 {len(_enc)} B < 60,000 B（明文 88,925）",
+              len(_enc) < 60000, str(len(_enc)))
         check(f"FontFace(local) 宿主族失败 → {font['ff']['blocked']}",
               font["ff"]["blocked"] == "NetworkError", str(font["ff"]))
         check(f"FontFace(local) 声明表族可用 → {font['ff']['allowed']}",

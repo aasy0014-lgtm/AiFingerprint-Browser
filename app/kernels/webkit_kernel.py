@@ -231,7 +231,7 @@ _FONT_GENERIC_NAMES = frozenset({
 def _font_block_payload(spec: dict[str, Any]) -> list[str]:
     """页面侧字体封堵表：spec.fontBlock 去掉通用族、别名与声明子集。
 
-    `derive_spec` 的 fontBlock 是「宿主有、设备没有」的差集（4287 项），
+    `derive_spec` 的 fontBlock 是「宿主有、设备没有」的差集（4254 项保留），
     其中混着 `system-ui` / `BlinkMacSystemFont` 两个通用别名——它们在真机
     上同样可用，封堵只会改变行为而不是修正读数。声明子集（spec.fonts）
     同样必须放行：这些族真机确实有。
@@ -247,6 +247,50 @@ def _font_block_payload(spec: dict[str, Any]) -> list[str]:
         seen.add(key)
         out.append(name)
     return out
+
+
+# 封锁表随补丁下发两次（页面 S.fontBlock 一份，Worker BOOT 里再一份），
+# 明文紧凑 JSON 是 88,925 B ×2。macOS 的族名高度同前缀（`.Aqua …`、
+# `Apple SD … Gothic Neo …`、`… Bold Italic`），排序后做前缀差分能把
+# 四万多字节的公共前缀全部省掉。
+#
+# 编码：按序排列后每条记 `<2 位 base36 公共前缀长度><剩余部分>`，`\n` 分隔；
+# 剩余部分里的反斜杠与换行转义成 `\\` / `\n`（4254 条里有 3 条的族名本身
+# 带 `|`、0 条带换行，但换行必须防——它是记录分隔符）。2 位 base36 能表示
+# 0–1295，实测最长公共前缀 37，够用；超界时生成期直接抛错（下发一张
+# 解码后会错位的表，比构建时炸掉危险得多）。
+#
+# 为什么不用 zlib：JS 端要凭空造一个解压器，几百行代码换 18 KB，
+# 而差分解码是十来行。实测：表 88,925 → 41,700，页面补丁 344,379 →
+# 211,829，Worker BOOT 159,396 → 63,605。
+_FONT_B36 = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def _font_block_encoded(spec: dict[str, Any]) -> str:
+    names = sorted(_font_block_payload(spec))
+    out: list[str] = []
+    prev = ""
+    for n in names:
+        k = 0
+        m = min(len(prev), len(n))
+        while k < m and prev[k] == n[k]:
+            k += 1
+        if k > 1295:  # 2 位 base36 的上界，退到 3 位
+            raise ValueError("font block 公共前缀超出 2 位 base36")
+        suf = n[k:].replace("\\", "\\\\").replace("\n", "\\n")
+        out.append(_font_block_b36(k) + suf)
+        prev = n
+    return "\n".join(out)
+
+
+def _font_block_b36(k: int) -> str:
+    if k == 0:
+        return "00"
+    r = ""
+    while k:
+        r = _FONT_B36[k % 36] + r
+        k //= 36
+    return r.rjust(2, "0")
 
 
 def _build_host_patch(spec: dict[str, Any]) -> str:
@@ -297,7 +341,8 @@ def _build_host_patch(spec: dict[str, Any]) -> str:
         # F-241：真机上不存在的字体族（与 fp-chromium 的 fontBlock 同源）。
         # 通用族关键字不能进表——`system-ui` / `BlinkMacSystemFont` 是别名，
         # 给它们加 U+2060 等于让 `font-family: system-ui` 整条作废。
-        "fontBlock": _font_block_payload(spec),
+        # 前缀差分编码（见 _font_block_encoded），页面里由核心段解码。
+        "fontBlock": _font_block_encoded(spec),
         # 设备声明的字体子集：这些族真机确实有，必须放行。
         "fonts": [str(f) for f in (spec.get("fonts") or []) if str(f)],
     }
@@ -334,8 +379,37 @@ _FONT_CORE_JS = r"""
 // 的微任务才能改写，页面若在同一次任务里同步测量就能读到宿主宽度。
 // innerHTML / outerHTML / document.write 走的是我们包过的入口，无此窗口。
 const WJ = '⁠';
+// 封锁表是前缀差分编码（见 Python 侧 _font_block_encoded）：每条是
+// `<2 位 base36 公共前缀长度><剩余部分>`，换行分隔，剩余部分里 `\\` 与
+// `\n` 已转义。解码出来是**排序后**的族名列表，正好也省掉一次 sort。
+// 解码器必须容错：编码坏掉时宁可一张空表（字体不封）也不能让整个补丁段
+// 抛错——外层 try/catch 会把异常吞掉，后面的安装会静默失效。
+const decodeBlock = (enc) => {
+  const out = [];
+  if (typeof enc !== 'string' || !enc) return out;
+  const lines = enc.split('\n');
+  let prev = '';
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.length < 3) continue;
+    const k = parseInt(line.slice(0, 2), 36);
+    if (!(k >= 0) || k > prev.length) return [];
+    const raw = line.slice(2);
+    let suf = '';
+    for (let j = 0; j < raw.length; j++) {
+      const ch = raw.charAt(j);
+      if (ch === '\\' && j + 1 < raw.length) {
+        const nx = raw.charAt(++j);
+        suf += (nx === 'n') ? '\n' : nx;
+      } else suf += ch;
+    }
+    prev = prev.slice(0, k) + suf;
+    out.push(prev);
+  }
+  return out;
+};
 const blockMap = Object.create(null);
-const blockList = S.fontBlock || [];
+const blockList = typeof S.fontBlock === 'string' ? decodeBlock(S.fontBlock) : (S.fontBlock || []);
 for (let i = 0; i < blockList.length; i++) {
   blockMap[String(blockList[i]).replace(/^\s+|\s+$/g, '').toLowerCase()] = 1;
 }
@@ -1745,12 +1819,15 @@ def _worker_boot_source(spec: dict[str, Any]) -> str:
         "platform": str(spec.get("platform") or ""),
         # 字体封堵：Worker 的 OffscreenCanvas 与 FontFace 读的是同一份宿主
         # 字体表，页面上的补丁在 Worker 里一个都继承不到，所以整份下放。
-        "fontBlock": _font_block_payload(spec),
+        "fontBlock": _font_block_encoded(spec),
         "fonts": [str(f) for f in (spec.get("fonts") or []) if str(f)],
     }
     return (
         "(() => {\n"
-        "  const S = " + _json.dumps(payload) + ";\n"
+        # ensure_ascii=False：族名里 1391 条含非 ASCII（`.Aqua かな`、
+        # `Apple SD ªÍµπ∞ÌµÒ Neo`），默认转义成 \uXXXX 是每字符 6 字节，
+        # 这一处就让 Worker BOOT 多出 4 KB 且全是噪声。
+        "  const S = " + _json.dumps(payload, ensure_ascii=False) + ";\n"
         # 字体封堵的核心逻辑与页面侧同源，直接复用 _FONT_CORE_JS（它只依赖
         # S，不碰 DOM）。漏了这一段时下面的安装会抛 ReferenceError，而外层
         # try/catch 会把它吞掉——Worker 通道静默失效，读数仍是宿主字体。
