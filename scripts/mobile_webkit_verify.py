@@ -156,6 +156,52 @@ FONT_JS = r"""async (args) => {
   out.ff = {blocked: await t('Tahoma'), allowed: await t('Menlo')};
   out.leakWj = document.documentElement.outerHTML.indexOf('⁠') >= 0;
 
+  // @font-face 的 local()：被封锁的族不删、也不换成占位名，只在族名尾部插
+  // U+2060——引擎解析不到（face 状态与真机缺字一致），而文本与 CSSOM 读回
+  // 摘掉 U+2060 后与原生逐字相同。读回里有 `__fp_absent__` 或 U+2060 都算
+  // 穿帮，所以这里既断文本又断 CSSOM。
+  const ff = (css) => {
+    const s = document.createElement('style');
+    s.textContent = css;
+    document.head.appendChild(s);
+    const r = s.sheet.cssRules[0];
+    const res = {
+      src: r.style.getPropertyValue('src'),
+      attr: r.style.src,
+      cssText: r.cssText,
+      text: s.textContent,
+      dom: s.innerHTML,
+      fam: r.style.fontFamily,
+      w: null,
+    };
+    // 量宽必须在样式表还在文档里时做，移除之后 face 就不存在了，量到的是
+    // 后备族（会把「根本没封住」误判成通过）。
+    c.font = '72px ' + res.fam + ', monospace';
+    res.w = +c.measureText(T).width.toFixed(3);
+    s.remove();
+    return res;
+  };
+  out.ffSrc = {
+    one: ff('@font-face{font-family:G1;src:local("Tahoma")}'),
+    mixed: ff('@font-face{font-family:G2;src:local("Tahoma"),local("Menlo")}'),
+    url: ff('@font-face{font-family:G3;src:url(x.woff) format("woff"),local("Tahoma")}'),
+  };
+  // 同一个 <style> 的六条文本读口必须给同一份原生写法
+  const tp = document.createElement('style');
+  tp.textContent = '@font-face{font-family:G4;src:local("Tahoma")}'
+    + '.g{font-family:Tahoma, monospace}';
+  document.head.appendChild(tp);
+  const rg = document.createRange();
+  rg.selectNodeContents(tp);
+  const tpTexts = [tp.textContent, tp.innerHTML, tp.firstChild.data,
+                   tp.firstChild.wholeText, rg.toString()];
+  out.ffText = {
+    texts: tpTexts,
+    hasWj: tpTexts.some((s) => s.indexOf('⁠') >= 0),
+    absent: tpTexts.some((s) => s.indexOf('__fp_absent__') >= 0),
+  };
+  tp.remove();
+
   // 补丁面不自曝：与 §1 同一套判据，但只覆盖字体这条链。
   const fts = Function.prototype.toString;
   const d = Object.getOwnPropertyDescriptor;
@@ -185,6 +231,15 @@ FONT_JS = r"""async (args) => {
   probe('getHTML', Element.prototype.getHTML);
   probe('CSSStyleValue#toString', CSSStyleValue.prototype.toString);
   probe('StylePropertyMap#set', StylePropertyMap.prototype.set);
+  {
+    const fd = Object.getOwnPropertyDescriptor(CSSFontFaceDescriptors.prototype, 'src');
+    probe('FontFaceDescriptors#src get', fd && fd.get);
+    probe('FontFaceDescriptors#src set', fd && fd.set);
+  }
+  probe('CharacterData#data get', d(CharacterData.prototype, 'data').get);
+  probe('Text#wholeText get', d(Text.prototype, 'wholeText').get);
+  probe('Node#textContent get', d(Node.prototype, 'textContent').get);
+  probe('Range#toString', Range.prototype.toString);
 
   // 影子树 / @import / setHTMLUnsafe / XMLSerializer：前一轮只扫文档样式表，
   // 这四条通道都原样命中宿主字体。
@@ -855,6 +910,43 @@ async def run(device: str, desktop_mode: bool = False) -> int:
         check(f"FontFace(local) 声明表族可用 → {font['ff']['allowed']}",
               font["ff"]["allowed"] == "loaded", str(font["ff"]))
         check("序列化面不含 U+2060", font["leakWj"] is False, str(font["leakWj"]))
+        # @font-face 的 local()：原生写法逐字读回、face 照样解析不到。
+        fs_ = font.get("ffSrc") or {}
+        want_src = {
+            "one": ('local("Tahoma")',
+                    '@font-face { font-family: G1; src: local("Tahoma"); }',
+                    '@font-face{font-family:G1;src:local("Tahoma")}'),
+            "mixed": ('local("Tahoma"), local("Menlo")',
+                      '@font-face { font-family: G2; src: local("Tahoma"), local("Menlo"); }',
+                      '@font-face{font-family:G2;src:local("Tahoma"),local("Menlo")}'),
+            "url": ('url("x.woff") format("woff"), local("Tahoma")',
+                    None,
+                    '@font-face{font-family:G3;src:url(x.woff) format("woff"),local("Tahoma")}'),
+        }
+        for key, (src, ctxt, text) in want_src.items():
+            got = fs_.get(key) or {}
+            check(f"@font-face src({key}) 读回 {got.get('src')!r}", got.get("src") == src, str(got))
+            check(f"@font-face src({key}) 属性与 getPropertyValue 一致",
+                  got.get("attr") == src, str(got))
+            if ctxt:
+                check(f"@font-face src({key}) cssText 读回 {got.get('cssText')!r}",
+                      got.get("cssText") == ctxt, str(got))
+            check(f"@font-face src({key}) 文本读回 {got.get('text')!r}",
+                  got.get("text") == text and got.get("dom") == text, str(got))
+        # 只有被封锁的 local()：face 解析不到，宽度回到基线；带放行族/url() 的
+        # 那条源照常往后走。两条都是 canvas 量宽，基线用 canvas 的 monospace。
+        check(f"全封锁 local() 的 face 量回基线 {fs_.get('one', {}).get('w')}",
+              isinstance(fs_.get("one", {}).get("w"), (int, float))
+              and abs(fs_["one"]["w"] - base) < 0.01, str(fs_.get("one")))
+        check(f"封锁+放行 local() 走到 Menlo {fs_.get('mixed', {}).get('w')}",
+              isinstance(fs_.get("mixed", {}).get("w"), (int, float))
+              and abs(fs_["mixed"]["w"] - base) > 0.01, str(fs_.get("mixed")))
+        ft = font.get("ffText") or {}
+        texts = ft.get("texts") or []
+        check("同一 <style> 的 textContent/innerHTML/data/wholeText/Range 一致",
+              len(texts) == 5 and len(set(texts)) == 1, str(ft))
+        check("文本读口不含 U+2060", ft.get("hasWj") is False, str(ft))
+        check("文本读口不含占位名 __fp_absent__", ft.get("absent") is False, str(ft))
         for label, bad in font["patch"].items():
             check(f"字体补丁面 {label} 不自曝", not bad, str(bad))
         # Worker 作用域的 OffscreenCanvas 与 FontFace 是另一份全局，

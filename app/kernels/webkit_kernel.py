@@ -421,6 +421,9 @@ for (let i = 0; i < allowList.length; i++) {
 const hasWj = (s) => typeof s === 'string' && s.indexOf(WJ) >= 0;
 const stripWj = (s) => hasWj(s) ? s.split(WJ).join('') : s;
 const trim = (s) => String(s).replace(/^\s+|\s+$/g, '');
+// 写入口包装之后 getPropertyValue 会摘掉 U+2060，规则扫描要判「这条是不是
+// 已经改过」只能看原生值，先在这里占位（_build_host_patch 里赋真身）。
+let rawDeclValue = null;
 
 // 顶层切分：引号内、括号内的分隔符不算
 const splitTop = (s, sep) => {
@@ -534,28 +537,54 @@ const isFamProp = (n) => {
   return k === 'font' || /^(?:-[a-z]+-)?font-family$/.test(k);
 };
 
-// @font-face 的 local() 源：按设备声明表裁剪。真机上 local("Menlo") 能解析、
-// local("Tahoma") 不能；宿主上两者都能。声明里没有的族一律丢掉，整条源被
-// 裁空时换成永不解析的占位名，face 状态与真机一致（error）。页面自带的
-// url() 源原样保留——那是页面自己的字体，不是宿主泄漏。
+// @font-face 的 local() 源：按设备声明表改写。真机上 local("Menlo") 能解析、
+// local("Tahoma") 不能；宿主上两者都能。声明里没有的族**既不删也不换成占位
+// 名**，而是在族名尾部插一个 U+2060——带 U+2060 的族名在任何引擎上都解析
+// 不到（probe_saved：单独一条 → face error；跟在后面的源照常往后走，
+// probe_src3），语义与真机「该字体不存在」逐项一致，而文本里仍是页面自己写
+// 的族名（读出口摘掉 U+2060 后与原生逐字相同）。换成 __fp_absent__ 占位名会
+// 让 textContent / CSSOM 读出页面从没写过的字符串，本身就是一处判据。
+// 页面自带的 url() 源原样保留——那是页面自己的字体，不是宿主泄漏。
 const famOfLocal = (part) => {
   const m = /^\s*local\s*\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)\s*$/i.exec(part);
   if (!m) return null;
   return trim(m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3]));
 };
+// 在 local() 的族名尾部插 U+2060；三种引号写法统一成带引号（CSSOM 读回
+// 本来就一律带引号）。
+const wjLocal = (part, fam) => {
+  const m = /^(\s*local\s*\(\s*)(?:"([^"]*)"|'([^']*)'|([^)]*?))(\s*\)\s*)$/i.exec(part);
+  if (!m) return part;
+  const q = m[3] !== undefined ? "'" : '"';
+  return m[1] + q + fam + WJ + q + m[5];
+};
 const fixSrc = (src) => {
   if (typeof src !== 'string' || src.indexOf('local(') < 0) return src;
-  const parts = splitTop(src, ',');
-  const keep = [];
-  let locals = 0;
-  for (let i = 0; i < parts.length; i++) {
-    const fam = famOfLocal(parts[i]);
-    if (fam === null) { keep.push(parts[i]); continue; }
-    locals++;
-    if (allowMap[fam.toLowerCase()]) keep.push(parts[i]);
-  }
-  if (!locals) return src;
-  return trim(keep.join(',')) || 'local("__fp_absent__")';
+  let changed = false;
+  const out = splitTop(src, ',').map((part) => {
+    const fam = famOfLocal(part);
+    if (fam === null || !fam) return part;
+    // 已带 U+2060 的（上一轮改写过的）原样保留，重复扫描不会叠加
+    if (fam.charAt(fam.length - 1) === WJ) return part;
+    if (allowMap[fam.toLowerCase()]) return part;
+    changed = true;
+    return wjLocal(part, fam);
+  }).join(',');
+  return changed ? out : src;
+};
+// fixSrc 的逆：只摘「不是设备声明的族名」尾部那一个 U+2060
+const unmapSrc = (src) => {
+  if (typeof src !== 'string' || src.indexOf(WJ) < 0) return src;
+  let changed = false;
+  const out = splitTop(src, ',').map((part) => {
+    const fam = famOfLocal(part);
+    if (!fam || fam.charAt(fam.length - 1) !== WJ) return part;
+    if (allowMap[trim(fam.slice(0, -1)).toLowerCase()]) return part;
+    changed = true;
+    const i = part.lastIndexOf(WJ);
+    return part.slice(0, i) + part.slice(i + 1);
+  }).join(',');
+  return changed ? out : src;
 };
 
 // 声明块（style 属性的值、cssText、addRule 的 body）
@@ -584,7 +613,7 @@ const unmapDecls = (s) => {
     const p = trim(decl.slice(0, c)).toLowerCase();
     const val = decl.slice(c + 1);
     const fixed = isFontShorthand(p) ? unmapShorthand(val)
-      : (isFamProp(p) ? unmapFamilies(val) : val);
+      : (isFamProp(p) ? unmapFamilies(val) : (p === 'src' ? unmapSrc(val) : val));
     return fixed === val ? decl : decl.slice(0, c + 1) + fixed;
   }).join(';');
 };
@@ -604,7 +633,8 @@ const unmapCssText = (css) => {
   if (!hasWj(css)) return css;
   return css
     .replace(/(font-family\s*:\s*)([^;}]*)/gi, (m, pre, v) => pre + unmapFamilies(v))
-    .replace(/(\bfont\s*:\s*)([^;}]*)/gi, (m, pre, v) => pre + unmapShorthand(v));
+    .replace(/(\bfont\s*:\s*)([^;}]*)/gi, (m, pre, v) => pre + unmapShorthand(v))
+    .replace(/(\bsrc\s*:\s*)([^;}]*)/gi, (m, pre, v) => pre + unmapSrc(v));
 };
 
 // HTML 字符串（innerHTML / outerHTML / document.write）里的 style 属性与
@@ -1141,12 +1171,30 @@ try {
   }
   const origGPV = SD.getPropertyValue;
   const origSP = SD.setProperty;
+  rawDeclValue = origGPV;
   const cssDesc = Object.getOwnPropertyDescriptor(SD, 'cssText');
   replaceMethod(SD, 'getPropertyValue', function getPropertyValue(n) {
     const v = origGPV.apply(this, arguments);
     return isFontShorthand(n) ? unmapShorthand(v)
-      : (isFamProp(n) ? unmapFamilies(v) : v);
+      : (isFamProp(n) ? unmapFamilies(v)
+        : (trim(n).toLowerCase() === 'src' ? unmapSrc(v) : v));
   });
+  // CSSFontFaceDescriptors 是 CSSStyleDeclaration 的子类（原型链
+  // CSSFontFaceDescriptors → CSSStyleDeclaration → Object），`rule.style` 与
+  // `@font-face` 的规则对象拿到的都是它的实例。`style.src` 这个自有访问器
+  // 不吃 getPropertyValue 的包装，直接吐带 U+2060 的源串（probe_ffread2：
+  // src 是 accessor），要单独包一层读。
+  if (typeof CSSFontFaceDescriptors !== 'undefined') {
+    const FDP = CSSFontFaceDescriptors.prototype;
+    const fd = Object.getOwnPropertyDescriptor(FDP, 'src');
+    if (fd && fd.get && fd.set) {
+      define(FDP, 'src', {
+        get: __nativeSrc(function () { return unmapSrc(fd.get.call(this)); }, 'get src'),
+        set: __nativeSrc(function (v) { fd.set.call(this, fixSrc(String(v))); }, 'set src'),
+        configurable: true, enumerable: fd.enumerable,
+      });
+    }
+  }
   replaceMethod(SD, 'setProperty', function setProperty(n, v) {
     if (isFamProp(n)) {
       v = isFontShorthand(n) ? mapShorthand(String(v)) : mapFamilies(String(v));
@@ -1192,13 +1240,47 @@ try {
     if (!d || !d.get) return;
     const og = d.get;
     define(proto, prop, {
-      get: __nativeSrc(function () { return fn(og.call(this)); }, 'get ' + prop),
+      get: __nativeSrc(function () { return fn(this, og.call(this)); }, 'get ' + prop),
       set: d.set, configurable: true, enumerable: d.enumerable,
     });
   };
-  stripHtml(Element.prototype, 'innerHTML', unmapHtml);
-  stripHtml(Element.prototype, 'outerHTML', unmapHtml);
-  if (typeof ShadowRoot !== 'undefined') stripHtml(ShadowRoot.prototype, 'innerHTML', unmapHtml);
+  // <style> 正文的读出口。<style> 的文本节点里是映射后的族名（带 U+2060）
+  // 和 local() 里插进去的 U+2060，凡吐出这串文本的读法都要摘回原生写法，
+  // 否则同一个元素两种读法对不上：
+  //   - innerHTML / outerHTML 走 unmapHtml（整段 HTML 重写）；
+  //   - textContent / nodeValue / data / wholeText / Range#toString 走
+  //     unmapCssRead（只摘样式表正文里的）。
+  // 判据按「这段文本是不是样式表正文」来：<style> 自身、它的子文本节点，以及
+  // 包含 <style> 的元素（`documentElement.textContent` 这类整体读法）。
+  const inStyleEl = (n) => {
+    try {
+      if (!n) return false;
+      if (n.nodeType === 1) return String(n.nodeName).toUpperCase() === 'STYLE';
+      if (n.nodeType === 3 || n.nodeType === 4) {
+        const p = n.parentNode;
+        return !!(p && String(p.nodeName).toUpperCase() === 'STYLE');
+      }
+      return false;
+    } catch (e) { return false; }
+  };
+  const unmapCssRead = (n, v) => {
+    if (!hasWj(v)) return v;
+    if (inStyleEl(n)) return unmapCssText(v);
+    // 容器整体读法：Element / Document / DocumentFragment（影子根在这里，
+    // 它的 nodeType 是 11，实测 sr.textContent 会带 U+2060）都实现了
+    // querySelector，按「子树里有 <style>」判即可。
+    try {
+      if (n && n.querySelector && n.querySelector('style')) return unmapCssText(v);
+    } catch (e) {}
+    return v;
+  };
+  // <style> 自身的 innerHTML 里是**CSS 正文**而不是 HTML：unmapHtml 按标签
+  // 扫，整段找不到 `<` 会原样返回（实测 st.innerHTML 仍带 U+2060），要改走
+  // unmapCssText。其余元素照旧按 HTML 重写。
+  const unmapHtmlEl = (el, v) => inStyleEl(el) ? unmapCssText(v) : unmapHtml(v);
+  stripHtml(Element.prototype, 'innerHTML', unmapHtmlEl);
+  stripHtml(Element.prototype, 'outerHTML', (el, v) => unmapHtml(v));
+  if (typeof ShadowRoot !== 'undefined') stripHtml(ShadowRoot.prototype, 'innerHTML', (el, v) => unmapHtml(v));
   // Attr 节点是另一条读出口：`el.attributes[0].value / .nodeValue /
   // .textContent` 直接吐出引擎里真实的属性值（带 U+2060）。Element 上的
   // 包装一点也拦不到它，而 `[...el.attributes]` 是检测站查 style 属性的
@@ -1216,7 +1298,7 @@ try {
     define(proto, prop, {
       get: __nativeSrc(function () {
         const v = d.get.call(this);
-        return isStyleAttr(this) ? unmapDecls(v) : v;
+        return isStyleAttr(this) ? unmapDecls(v) : unmapCssRead(this, v);
       }, 'get ' + prop),
       set: os ? __nativeSrc(function (v) {
         os.call(this, isStyleAttr(this) ? mapDecls(String(v)) : v);
@@ -1229,6 +1311,40 @@ try {
     stripAttr(Node.prototype, 'nodeValue');
     stripAttr(Node.prototype, 'textContent');
   }
+  // CharacterData#data / Text#wholeText 是文本节点的两个专用读出口
+  // （wholeText 的访问器在 Text 上，不在 CharacterData 上，实测
+  // probe_whole），Range#toString 又把整段文本拼出来，三处都要摘。data 的
+  // 写方向不映射（<style> 正文走同步规则扫描，见下方写入口的注释），只包读。
+  const stripRead = (proto, prop) => {
+    const d = Object.getOwnPropertyDescriptor(proto, prop);
+    if (!d || !d.get) return;
+    const og = d.get;
+    define(proto, prop, {
+      get: __nativeSrc(function () { return unmapCssRead(this, og.call(this)); },
+                       'get ' + prop),
+      set: d.set, configurable: true, enumerable: d.enumerable,
+    });
+  };
+  if (typeof CharacterData !== 'undefined') stripRead(CharacterData.prototype, 'data');
+  if (typeof Text !== 'undefined') stripRead(Text.prototype, 'wholeText');
+  if (typeof Range !== 'undefined') {
+    const rt = Range.prototype.toString;
+    if (typeof rt === 'function') {
+      replaceMethod(Range.prototype, 'toString', function toString() {
+        const s = rt.apply(this, arguments);
+        if (!hasWj(s)) return s;
+        let node = null;
+        try {
+          node = this.commonAncestorContainer ||
+            (this.startContainer ? this.startContainer.parentNode : null);
+        } catch (e) {}
+        return unmapCssRead(node, s);
+      });
+    }
+  }
+  // 每个子树里各 node 的读法合在一起：祖先 textContent 命中带 <style> 的
+  // 元素就够了；单独一段文本按字面摘 U+2060 会把页面自己写的 U+2060 也摘掉，
+  // 所以文本节点一定要按 inStyleEl 判。
 } catch (e) {}
 
 // ---- 写入口：innerHTML / outerHTML / document.write 的解析在同一任务内完成，
@@ -1479,12 +1595,16 @@ const fixRule = (r) => {
   try {
     const st = r.style;
     if (!st) return n;
+    // 判定「改过没有」必须看**原生**值：上面 getPropertyValue 的读出口已经
+    // 会把 U+2060 摘掉，拿映射后的值再跑一遍 fixSrc 会永远判「没改」，每次
+    // 扫描都白写一次。
+    const raw = (p) => (rawDeclValue ? rawDeclValue.call(st, p) : st.getPropertyValue(p));
     if (r.type === 5) {
-      const src = st.getPropertyValue('src');
+      const src = raw('src');
       const fixed = fixSrc(src);
       if (fixed !== src) { st.setProperty('src', fixed); n++; }
     }
-    const fam = st.getPropertyValue('font-family');
+    const fam = raw('font-family');
     if (fam) {
       const fixed = mapFamilies(fam);
       if (fixed !== fam) { st.setProperty('font-family', fixed); n++; }
@@ -1591,7 +1711,9 @@ try {
     if (!cs) return cs;
     const gpv = __nativeSrc(function getPropertyValue(n) {
       const v = cs.getPropertyValue(n);
-      return isFontShorthand(n) ? unmapShorthand(v) : (isFamProp(n) ? unmapFamilies(v) : v);
+      return isFontShorthand(n) ? unmapShorthand(v)
+        : (isFamProp(n) ? unmapFamilies(v)
+          : (trim(n).toLowerCase() === 'src' ? unmapSrc(v) : v));
     }, 'getPropertyValue', { length: 1 });
     return new Proxy(cs, {
       get(t, k) {
