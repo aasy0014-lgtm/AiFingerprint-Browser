@@ -65,8 +65,16 @@ def section(title: str) -> None:
 PAGE = ("<!doctype html><html><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1,"
         "viewport-fit=cover'>"
-        "<style id='fp-s'>.fp-q{font-family:Tahoma, monospace}</style>"
+        # @import 必须排在样式表最前（否则整条被引擎丢掉），所以放在规则前。
+        "<style id='fp-s'>@import url('/imp-l1.css');\n"
+        ".fp-q{font-family:Tahoma, monospace}</style>"
         "</head><body>wk verify<p id='fp-p'>p</p></body></html>")
+
+# @import 的两层链：门禁本地起服务，所以这条能真验（不是只有临时探针）。
+# 第一层同时引入第二层，覆盖「规则在 import 表里再跟一层 styleSheet」。
+IMP_L1 = ("@import url('/imp-l2.css');\n"
+          ".fw-imp1{font-family:Tahoma, monospace}\n")
+IMP_L2 = ".fw-imp2{font-family:Tahoma, monospace}\n"
 
 WORKER_NAMES = ["Notification", "PushManager", "PushSubscription",
                 "PushSubscriptionOptions", "PressureObserver", "PressureRecord",
@@ -100,8 +108,10 @@ FONT_JS = r"""async () => {
   out.innerHTMLSync = +sp.getBoundingClientRect().width.toFixed(3);
 
   const sh = document.getElementById('fp-s').sheet;
-  out.rule = {fam: sh.cssRules[0].style.fontFamily,
-              text: sh.cssRules[0].cssText};
+  // @import 进的是 fp-s 的第一条规则，.fp-q 因此排到第二条
+  const qRule = Array.prototype.find.call(sh.cssRules,
+    (r) => r.style && r.style.fontFamily);
+  out.rule = {fam: qRule.style.fontFamily, text: qRule.cssText};
 
   // <style> 元素建成之后再灌内容：六条写入口都要在同一任务里生效。
   // innerHTML 的入参是 CSS 正文而不是 HTML，append/replaceChildren 挂的是
@@ -265,8 +275,36 @@ FONT_JS = r"""async () => {
     list: typedEntry('font-family', ['Tahoma', 'monospace']),
     parsed: typedEntry('font-family', CSSStyleValue.parse('font-family', 'Tahoma, monospace')),
   };
-  // @import 链由引擎异步装载，这里只能查已到达的那一层；页面 fixture 在
-  // 门禁里没有服务端，跳过（probe_import 已单独验证两层都能收口）。
+  // @import 链：门禁有服务端，两层都能真验。第一层由 <style> 自己
+  // @import，第二层再嵌一层——要等引擎把整棵树装完，否则量到的是空规则。
+  const st = document.getElementById('fp-s');
+  const impRoot = st.sheet && st.sheet.cssRules[0];
+  const impLeaf = impRoot && impRoot.styleSheet && impRoot.styleSheet.cssRules[0];
+  for (let i = 0; i < 400; i++) {
+    if (impLeaf && impLeaf.styleSheet && impLeaf.styleSheet.cssRules.length) break;
+    await new Promise((res) => setTimeout(res, 5));
+    if (i === 399) break;
+  }
+  const impRule1 = impRoot && impRoot.styleSheet && impRoot.styleSheet.cssRules[1];
+  const impRule2 = impLeaf && impLeaf.styleSheet && impLeaf.styleSheet.cssRules[0];
+  out.imp = {
+    loaded1: !!(impRule1 && impRule1.style),
+    loaded2: !!(impRule2 && impRule2.style),
+    rule1: impRule1 && impRule1.style ? impRule1.style.fontFamily : null,
+    rule2: impRule2 && impRule2.style ? impRule2.style.fontFamily : null,
+    text: impLeaf && impLeaf.cssText,
+    w1: null, w2: null,
+  };
+  const impw = (cls) => {
+    const d = document.createElement('span');
+    d.className = cls; d.textContent = T;
+    d.style.cssText = 'display:inline-block;white-space:pre;margin:0;font-size:72px';
+    document.body.appendChild(d);
+    const v = +d.getBoundingClientRect().width.toFixed(3);
+    d.remove(); return v;
+  };
+  if (out.imp.loaded1) out.imp.w1 = impw('fw-imp1');
+  if (out.imp.loaded2) out.imp.w2 = impw('fw-imp2');
   return out;
 }"""
 
@@ -471,9 +509,15 @@ WORKER_JS = r"""() => new Promise((resolve, reject) => {
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        body = PAGE.encode()
+        path = self.path.split("?")[0]
+        if path == "/imp-l1.css":
+            body, ctype = IMP_L1.encode(), "text/css; charset=utf-8"
+        elif path == "/imp-l2.css":
+            body, ctype = IMP_L2.encode(), "text/css; charset=utf-8"
+        else:
+            body, ctype = PAGE.encode(), "text/html; charset=utf-8"
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -751,6 +795,19 @@ async def run(device: str, desktop_mode: bool = False) -> int:
                   and not v.get("err"))
             check(f"attributeStyleMap.set({k}) 封堵：{v.get('w')} = 行内基线 {font['spanBase']}",
                   ok, str(v))
+        # @import：两层都要装上，且规则与测量双证（probe_import 的临时验证
+        # 落进门禁）。
+        imp = font.get("imp") or {}
+        check("@import 两层都已装载", imp.get("loaded1") and imp.get("loaded2"), str(imp))
+        check(f"@import 第一层规则族名读回 {imp.get('rule1')!r}",
+              imp.get("rule1") == "Tahoma, monospace", str(imp))
+        check(f"@import 第二层规则族名读回 {imp.get('rule2')!r}",
+              imp.get("rule2") == "Tahoma, monospace", str(imp))
+        for level in (1, 2):
+            got = imp.get(f"w{level}")
+            check(f"@import 第{level}层测量：{got} = 行内基线 {font['spanBase']}",
+                  isinstance(got, (int, float))
+                  and abs(got - font["spanBase"]) < 0.01, str(imp))
         check(f"FontFace(local) 宿主族失败 → {font['ff']['blocked']}",
               font["ff"]["blocked"] == "NetworkError", str(font["ff"]))
         check(f"FontFace(local) 声明表族可用 → {font['ff']['allowed']}",
