@@ -218,6 +218,37 @@ _NATIVE_TOSTRING = r"""
 """
 
 
+# CSS 通用族 / 系统别名：它们不是「字体族」，给名字加 U+2060 会让整条声明
+# 作废（`font-family: system-ui` 直接失效），所以不能进封堵表。
+_FONT_GENERIC_NAMES = frozenset({
+    "serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui",
+    "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded", "math", "emoji",
+    "fangsong", "-apple-system", "blinkmacsystemfont",
+    "inherit", "initial", "unset", "revert", "revert-layer",
+})
+
+
+def _font_block_payload(spec: dict[str, Any]) -> list[str]:
+    """页面侧字体封堵表：spec.fontBlock 去掉通用族、别名与声明子集。
+
+    `derive_spec` 的 fontBlock 是「宿主有、设备没有」的差集（4287 项），
+    其中混着 `system-ui` / `BlinkMacSystemFont` 两个通用别名——它们在真机
+    上同样可用，封堵只会改变行为而不是修正读数。声明子集（spec.fonts）
+    同样必须放行：这些族真机确实有。
+    """
+    allow = {str(f).strip().lower() for f in (spec.get("fonts") or []) if str(f).strip()}
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in (spec.get("fontBlock") or []):
+        name = str(raw).strip()
+        key = name.lower()
+        if not key or key in seen or key in _FONT_GENERIC_NAMES or key in allow:
+            continue
+        seen.add(key)
+        out.append(name)
+    return out
+
+
 def _build_host_patch(spec: dict[str, Any]) -> str:
     """生成宿主修正 init script（页面与 Worker 共用同一份口径）。
 
@@ -263,6 +294,12 @@ def _build_host_patch(spec: dict[str, Any]) -> str:
         # pref 关掉的 Notification/Push 族），但名单必须整份带上——漏删的
         # 那个就是「仿真有、真机无」的注入面。
         "removeGlobals": list(spec.get("removeGlobals") or []),
+        # F-241：真机上不存在的字体族（与 fp-chromium 的 fontBlock 同源）。
+        # 通用族关键字不能进表——`system-ui` / `BlinkMacSystemFont` 是别名，
+        # 给它们加 U+2060 等于让 `font-family: system-ui` 整条作废。
+        "fontBlock": _font_block_payload(spec),
+        # 设备声明的字体子集：这些族真机确实有，必须放行。
+        "fonts": [str(f) for f in (spec.get("fonts") or []) if str(f)],
     }
     return ("(() => {\n"
             "  const S = " + _json.dumps(payload, ensure_ascii=False) + ";\n"
@@ -278,7 +315,296 @@ def _build_host_patch(spec: dict[str, Any]) -> str:
             "})();\n")
 
 
-_HOST_PATCH_BODY = r"""
+# 字体封堵的核心逻辑（族名映射 / 简写解析 / local() 裁剪）。页面与 Worker
+# 两个作用域共用同一份：两边都是独立全局，各自装自己的访问器，但「哪些族
+# 要封、封成什么形状」必须逐字一致，否则 Worker 与页面会互相矛盾。
+_FONT_CORE_JS = r"""
+// ---- 12) 字体封堵 ----
+// iOS 没有宿主上那一大堆桌面字体，WebKit 内核又不像 fp-chromium 那样吃
+// fontBlock，所以页面的字体探测会直接读到宿主字体。做法：给被封锁的族名
+// 尾接一个不可见字符 U+2060（WORD JOINER），引擎就找不到该族、回退到
+// 后备字体，与真机一致；所有读出口再把 U+2060 连同为了合法而加的引号一起
+// 摘掉，读回值与原生写法逐字相同。
+//
+// 为什么不用 @font-face 抢占：实测在 WebKit 里给同名族注册一个坏 face，
+// 只会让该族回退到后备字体，原生同名字体照样被选中（probe33/36/57/63），
+// 所以只有改「族名」这一条路。
+//
+// 已知残余：HTML 解析器直接解析出来的 style 属性要等 MutationObserver
+// 的微任务才能改写，页面若在同一次任务里同步测量就能读到宿主宽度。
+// innerHTML / outerHTML / document.write 走的是我们包过的入口，无此窗口。
+const WJ = '⁠';
+const blockMap = Object.create(null);
+const blockList = S.fontBlock || [];
+for (let i = 0; i < blockList.length; i++) {
+  blockMap[String(blockList[i]).replace(/^\s+|\s+$/g, '').toLowerCase()] = 1;
+}
+const allowMap = Object.create(null);
+const allowList = S.fonts || [];
+for (let i = 0; i < allowList.length; i++) {
+  allowMap[String(allowList[i]).replace(/^\s+|\s+$/g, '').toLowerCase()] = 1;
+}
+const hasWj = (s) => typeof s === 'string' && s.indexOf(WJ) >= 0;
+const stripWj = (s) => hasWj(s) ? s.split(WJ).join('') : s;
+const trim = (s) => String(s).replace(/^\s+|\s+$/g, '');
+
+// 顶层切分：引号内、括号内的分隔符不算
+const splitTop = (s, sep) => {
+  const parts = [];
+  let cur = '', depth = 0, q = null;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charAt(i);
+    if (q) {
+      cur += ch;
+      if (ch === '\\') { i++; if (i < s.length) cur += s.charAt(i); }
+      else if (ch === q) q = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { q = ch; cur += ch; continue; }
+    if (ch === '(') { depth++; cur += ch; continue; }
+    if (ch === ')') { if (depth > 0) depth--; cur += ch; continue; }
+    if (ch === sep && depth === 0) { parts.push(cur); cur = ''; continue; }
+    cur += ch;
+  }
+  parts.push(cur);
+  return parts;
+};
+
+// 族列表：按顶层逗号切开逐个改写。只动**语法上合法**的族名——
+// 裸写的多词族名（`Bodoni 72`）在 WebKit 里整条声明作废（probe62），
+// 原生就选不到宿主字体，改了反而把非法写法变成合法写法。合法的两种
+// 写法原样保留引号，只把 U+2060 插在收尾处，读回时再摘掉，逐字一致。
+const splitPad = (val) => {
+  const lead = /^\s*/.exec(val)[0];
+  const tail = /\s*$/.exec(val)[0];
+  return [lead, val.slice(lead.length, val.length - tail.length), tail];
+};
+const mapFamilies = (val) => {
+  if (typeof val !== 'string' || !val || hasWj(val)) return val;
+  const pad = splitPad(val);
+  let changed = false;
+  const out = splitTop(pad[1], ',').map((raw) => {
+    const t = trim(raw);
+    if (!t) return raw;
+    const m = /^(["'])([\s\S]*)\1$/.exec(t);
+    let name = m ? m[2] : t;
+    const key = trim(name).toLowerCase();
+    if (!key || allowMap[key] || !blockMap[key]) return raw;
+    // 裸写的名字必须是合法 ident（不含空白、不以数字/连字符/点开头），
+    // 否则原生解析本来就作废，改写只会改变行为。
+    if (!m && !/^-?[A-Za-z_\u00A0-\uFFFF][\w\u00A0-\uFFFF-]*$/.test(t)) return raw;
+    changed = true;
+    return m ? m[1] + name + WJ + m[1] : name + WJ;
+  }).join(',');
+  return changed ? pad[0] + out + pad[2] : val;
+};
+// 只摘本脚本加的那一个 U+2060：族名（去 WJ 后）在封锁表里才摘，页面自己
+// 写的 U+2060 原样保留。
+const unmapFamilies = (val) => {
+  if (typeof val !== 'string' || !hasWj(val)) return val;
+  const pad = splitPad(val);
+  let changed = false;
+  const out = splitTop(pad[1], ',').map((raw) => {
+    const t = trim(raw);
+    if (!t) return raw;
+    let lead = '', body = t, tail = '';
+    const m = /^(["'])([\s\S]*)\1$/.exec(t);
+    if (m) { lead = m[1]; body = m[2]; tail = m[1]; }
+    else {
+      const e = /^(&quot;|&#0*34;|&#x0*22;)([\s\S]*)(&quot;|&#0*34;|&#x0*22;)$/i.exec(t);
+      if (e) { lead = e[1]; body = e[2]; tail = e[3]; }
+    }
+    if (body.charAt(body.length - 1) !== WJ) return raw;
+    const base = trim(body.slice(0, -1)).toLowerCase();
+    if (!blockMap[base]) return raw;
+    changed = true;
+    return lead + body.slice(0, -1) + tail;
+  }).join(',');
+  return changed ? pad[0] + out + pad[2] : val;
+};
+
+// `font` 简写的字号（可带 /行高）位置；族名在其后，前面原样保留
+const LEN = '\\d*\\.?\\d+(?:px|pt|pc|em|rem|%|vh|vw|vmin|vmax|ex|ch|cm|mm|in|q)?';
+const SIZE_TOKEN = new RegExp('^(?:' + LEN + '(?:\\/' + LEN + '|\\/)?' +
+  '|\\/' + LEN + '|xx-small|x-small|small|medium|large|x-large|xx-large' +
+  '|xxx-large|smaller|larger)$', 'i');
+const famStart = (toks) => {
+  let i = -1;
+  for (let k = 0; k < toks.length; k++) if (SIZE_TOKEN.test(toks[k])) i = k;
+  if (i < 0) return -1;
+  const j = i + 1;
+  return j < toks.length ? j : -1;
+};
+const mapShorthand = (val) => {
+  if (typeof val !== 'string' || !val || hasWj(val)) return val;
+  const toks = splitTop(val, ' ').filter((t) => t.length);
+  const j = famStart(toks);
+  if (j < 0) return val;
+  const fam = toks.slice(j).join(' ');
+  const mapped = mapFamilies(fam);
+  return mapped === fam ? val : toks.slice(0, j).join(' ') + ' ' + mapped;
+};
+const unmapShorthand = (val) => {
+  if (!hasWj(val)) return val;
+  const toks = splitTop(val, ' ').filter((t) => t.length);
+  const j = famStart(toks);
+  if (j < 0) return val;
+  const fam = toks.slice(j).join(' ');
+  const fixed = unmapFamilies(fam);
+  return fixed === fam ? val : toks.slice(0, j).join(' ') + ' ' + fixed;
+};
+
+const isFontShorthand = (n) => trim(n).toLowerCase() === 'font';
+const isFamProp = (n) => {
+  const k = trim(n).toLowerCase();
+  return k === 'font' || /^(?:-[a-z]+-)?font-family$/.test(k);
+};
+
+// @font-face 的 local() 源：按设备声明表裁剪。真机上 local("Menlo") 能解析、
+// local("Tahoma") 不能；宿主上两者都能。声明里没有的族一律丢掉，整条源被
+// 裁空时换成永不解析的占位名，face 状态与真机一致（error）。页面自带的
+// url() 源原样保留——那是页面自己的字体，不是宿主泄漏。
+const famOfLocal = (part) => {
+  const m = /^\s*local\s*\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)\s*$/i.exec(part);
+  if (!m) return null;
+  return trim(m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3]));
+};
+const fixSrc = (src) => {
+  if (typeof src !== 'string' || src.indexOf('local(') < 0) return src;
+  const parts = splitTop(src, ',');
+  const keep = [];
+  let locals = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const fam = famOfLocal(parts[i]);
+    if (fam === null) { keep.push(parts[i]); continue; }
+    locals++;
+    if (allowMap[fam.toLowerCase()]) keep.push(parts[i]);
+  }
+  if (!locals) return src;
+  return trim(keep.join(',')) || 'local("__fp_absent__")';
+};
+
+// 声明块（style 属性的值、cssText、addRule 的 body）
+const mapDecls = (s) => {
+  if (typeof s !== 'string' || !s || hasWj(s)) return s;
+  if (s.indexOf('font') < 0 && s.indexOf('src') < 0) return s;
+  let changed = false;
+  const out = splitTop(s, ';').map((decl) => {
+    const c = decl.indexOf(':');
+    if (c < 0) return decl;
+    const p = trim(decl.slice(0, c)).toLowerCase();
+    const val = decl.slice(c + 1);
+    const fixed = isFontShorthand(p) ? mapShorthand(val)
+      : (isFamProp(p) ? mapFamilies(val) : (p === 'src' ? fixSrc(val) : val));
+    if (fixed === val) return decl;
+    changed = true;
+    return decl.slice(0, c + 1) + fixed;
+  }).join(';');
+  return changed ? out : s;
+};
+const unmapDecls = (s) => {
+  if (!hasWj(s)) return s;
+  return splitTop(s, ';').map((decl) => {
+    const c = decl.indexOf(':');
+    if (c < 0) return decl;
+    const p = trim(decl.slice(0, c)).toLowerCase();
+    const val = decl.slice(c + 1);
+    const fixed = isFontShorthand(p) ? unmapShorthand(val)
+      : (isFamProp(p) ? unmapFamilies(val) : val);
+    return fixed === val ? decl : decl.slice(0, c + 1) + fixed;
+  }).join(';');
+};
+
+// <style> 的样式表正文：只改 font-family / font / src 三条的值。
+// font-family 先改，再把 `font:` 简写里剩下的命中族名补上（mapShorthand
+// 对已带 WJ 的值直接返回，不会重复插入）。
+const CSS_DECL_RE = /([a-zA-Z-]+\s*:\s*)([^;}]*)/g;
+const mapCssText = (css) => {
+  if (typeof css !== 'string' || !css || hasWj(css)) return css;
+  return css
+    .replace(/(font-family\s*:\s*)([^;}]*)/gi, (m, pre, v) => pre + mapFamilies(v))
+    .replace(/(\bfont\s*:\s*)([^;}]*)/gi, (m, pre, v) => pre + mapShorthand(v))
+    .replace(/(\bsrc\s*:\s*)([^;}]*)/gi, (m, pre, v) => pre + fixSrc(v));
+};
+const unmapCssText = (css) => {
+  if (!hasWj(css)) return css;
+  return css
+    .replace(/(font-family\s*:\s*)([^;}]*)/gi, (m, pre, v) => pre + unmapFamilies(v))
+    .replace(/(\bfont\s*:\s*)([^;}]*)/gi, (m, pre, v) => pre + unmapShorthand(v));
+};
+
+// HTML 字符串（innerHTML / outerHTML / document.write）里的 style 属性与
+// <style> 正文。属性值里可能带 `>`（例如 content:'a>b'），所以按标签
+// 位置扫，而不是用正则吞属性。
+const rewriteHtml = (html, tagMap, attrFn, cssFn) => {
+  if (typeof html !== 'string' || !html) return html;
+  if (html.indexOf('font') < 0 && html.indexOf('src') < 0) return html;
+  let out = '', i = 0, last = 0;
+  const n = html.length;
+  while (i < n) {
+    const lt = html.indexOf('<', i);
+    if (lt < 0) break;
+    if (html.startsWith('<!--', lt)) {
+      const e = html.indexOf('-->', lt + 4);
+      i = e < 0 ? n : e + 3; continue;
+    }
+    if (!/[a-zA-Z]/.test(html.charAt(lt + 1))) { i = lt + 1; continue; }
+    let j = lt + 1;
+    let q = null, gt = -1;
+    for (; j < n; j++) {
+      const ch = html.charAt(j);
+      if (q) { if (ch === q) q = null; continue; }
+      if (ch === '"' || ch === "'") { q = ch; continue; }
+      if (ch === '>') { gt = j; break; }
+    }
+    if (gt < 0) break;
+    const tag = html.slice(lt, gt + 1);
+    const nm = /^<([a-zA-Z][^\s\/>]*)/.exec(tag);
+    const name = nm ? nm[1].toLowerCase() : '';
+    let rep = tagMap ? tagMap(name, tag) : tag;
+    if (rep === tag && attrFn) rep = attrFn(tag);
+    if (rep !== tag) { out += html.slice(last, lt) + rep; last = gt + 1; }
+    if (name === 'style' && cssFn) {
+      const close = html.toLowerCase().indexOf('</style', gt + 1);
+      if (close >= 0) {
+        const body = html.slice(gt + 1, close);
+        const fixed = cssFn(body);
+        if (fixed !== body) { out += html.slice(last, gt + 1) + fixed; last = close; }
+        i = close;
+        continue;
+      }
+    }
+    i = gt + 1;
+  }
+  if (last === 0) return html;
+  return out + html.slice(last);
+};
+const STYLE_ATTR_RE = /(\sstyle\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+const mapHtml = (html) => rewriteHtml(html, null, (tag) =>
+  tag.replace(STYLE_ATTR_RE, (m, pre, dq, sq, bare) => {
+    const val = dq !== undefined ? dq : (sq !== undefined ? sq : bare);
+    const fixed = mapDecls(val);
+    if (fixed === val) return m;
+    if (dq !== undefined) return pre + '"' + fixed + '"';
+    if (sq !== undefined) return pre + "'" + fixed + "'";
+    return pre + '"' + fixed + '"';
+  }), mapCssText);
+const unmapHtml = (html) => {
+  if (!hasWj(html)) return html;
+  return rewriteHtml(html, null, (tag) =>
+    tag.replace(STYLE_ATTR_RE, (m, pre, dq, sq, bare) => {
+      const val = dq !== undefined ? dq : (sq !== undefined ? sq : bare);
+      const fixed = unmapDecls(val);
+      if (fixed === val) return m;
+      if (dq !== undefined) return pre + '"' + fixed + '"';
+      if (sq !== undefined) return pre + "'" + fixed + "'";
+      return pre + '"' + fixed + '"';
+    }), unmapCssText);
+};
+"""
+
+
+_HOST_PATCH_BODY = (_FONT_CORE_JS + r"""
   const defineGet = (obj, name, getter) => {
     try {
       Object.defineProperty(obj, name, {
@@ -710,7 +1036,501 @@ _HOST_PATCH_BODY = r"""
   //
   // 需要可信传感器流的场景请走真机或 CDP 级传感器注入（fp-chromium 内核
   // 的 `Emulation.setSensorOverrideEnabled`，那条通路的 isTrusted 为 true）。
+
+const define = (proto, name, desc) => {
+  try { Object.defineProperty(proto, name, desc); } catch (e) {}
+};
+const replaceMethod = (proto, name, fn) => {
+  define(proto, name, { value: __nativeSrc(fn, name), configurable: true, writable: true });
+};
+
+// ---- 写入口：内联样式的所有入口 ----
+try {
+  const SP = (typeof CSSStyleProperties !== 'undefined') ? CSSStyleProperties.prototype : null;
+  const SD = CSSStyleDeclaration.prototype;
+  if (SP) {
+    ['fontFamily', 'font'].forEach(function (prop) {
+      const d = Object.getOwnPropertyDescriptor(SP, prop);
+      if (!d || !d.get || !d.set) return;
+      const og = d.get, os = d.set;
+      define(SP, prop, {
+        get: __nativeSrc(function () {
+          const v = og.call(this);
+          return prop === 'font' ? unmapShorthand(v) : unmapFamilies(v);
+        }, 'get ' + prop),
+        set: __nativeSrc(function (v) {
+          os.call(this, prop === 'font' ? mapShorthand(String(v)) : mapFamilies(String(v)));
+        }, 'set ' + prop),
+        configurable: true, enumerable: d.enumerable,
+      });
+    });
+  }
+  const origGPV = SD.getPropertyValue;
+  const origSP = SD.setProperty;
+  const cssDesc = Object.getOwnPropertyDescriptor(SD, 'cssText');
+  replaceMethod(SD, 'getPropertyValue', function getPropertyValue(n) {
+    const v = origGPV.apply(this, arguments);
+    return isFontShorthand(n) ? unmapShorthand(v)
+      : (isFamProp(n) ? unmapFamilies(v) : v);
+  });
+  replaceMethod(SD, 'setProperty', function setProperty(n, v) {
+    if (isFamProp(n)) {
+      v = isFontShorthand(n) ? mapShorthand(String(v)) : mapFamilies(String(v));
+    } else if (trim(n).toLowerCase() === 'src') {
+      v = fixSrc(String(v));
+    }
+    return origSP.apply(this, [n, v].concat(Array.prototype.slice.call(arguments, 2)));
+  });
+  if (cssDesc && cssDesc.get && cssDesc.set) {
+    define(SD, 'cssText', {
+      get: __nativeSrc(function () { return unmapDecls(cssDesc.get.call(this)); }, 'get cssText'),
+      set: __nativeSrc(function (v) { cssDesc.set.call(this, mapDecls(String(v))); }, 'set cssText'),
+      configurable: true, enumerable: cssDesc.enumerable,
+    });
+  }
+  const ea = Element.prototype.setAttribute;
+  replaceMethod(Element.prototype, 'setAttribute', function setAttribute(n, v) {
+    if (trim(n).toLowerCase() === 'style') v = mapDecls(v);
+    return ea.apply(this, [n, v].concat(Array.prototype.slice.call(arguments, 2)));
+  });
+  const eans = Element.prototype.setAttributeNS;
+  replaceMethod(Element.prototype, 'setAttributeNS', function setAttributeNS(ns, n, v) {
+    if (trim(n).toLowerCase() === 'style') v = mapDecls(v);
+    return eans.apply(this, [ns, n, v].concat(Array.prototype.slice.call(arguments, 3)));
+  });
+} catch (e) {}
+
+// ---- 读出口：属性与 HTML 序列化里不能带 U+2060，也不能多出引号 ----
+const nativeGetAttribute = Element.prototype.getAttribute;
+try {
+  const ega = nativeGetAttribute;
+  replaceMethod(Element.prototype, 'getAttribute', function getAttribute(n) {
+    const v = ega.apply(this, arguments);
+    return trim(n).toLowerCase() === 'style' ? unmapDecls(v) : v;
+  });
+  const egans = Element.prototype.getAttributeNS;
+  replaceMethod(Element.prototype, 'getAttributeNS', function getAttributeNS(ns, n) {
+    const v = egans.apply(this, arguments);
+    return trim(n).toLowerCase() === 'style' ? unmapDecls(v) : v;
+  });
+  const stripHtml = (proto, prop, fn) => {
+    const d = Object.getOwnPropertyDescriptor(proto, prop);
+    if (!d || !d.get) return;
+    const og = d.get;
+    define(proto, prop, {
+      get: __nativeSrc(function () { return fn(og.call(this)); }, 'get ' + prop),
+      set: d.set, configurable: true, enumerable: d.enumerable,
+    });
+  };
+  stripHtml(Element.prototype, 'innerHTML', unmapHtml);
+  stripHtml(Element.prototype, 'outerHTML', unmapHtml);
+  if (typeof ShadowRoot !== 'undefined') stripHtml(ShadowRoot.prototype, 'innerHTML', unmapHtml);
+  // Attr 节点是另一条读出口：`el.attributes[0].value / .nodeValue /
+  // .textContent` 直接吐出引擎里真实的属性值（带 U+2060）。Element 上的
+  // 包装一点也拦不到它，而 `[...el.attributes]` 是检测站查 style 属性的
+  // 常见写法。访问器分属两个原型：value 在 Attr，nodeValue / textContent
+  // 在 Node（实测，probe98）。
+  const isStyleAttr = (node) =>
+    node && node.nodeType === 2 && trim(node.name).toLowerCase() === 'style';
+  const stripAttr = (proto, prop) => {
+    const d = Object.getOwnPropertyDescriptor(proto, prop);
+    if (!d || !d.get) return;
+    // 写方向同样要包：`attr.value = 'font-family:Tahoma'` 与
+    // `el.getAttributeNode('style').value += …` 都绕开 setAttribute，
+    // 把宿主族名直接写进树（实测 902.5）。
+    const os = d.set;
+    define(proto, prop, {
+      get: __nativeSrc(function () {
+        const v = d.get.call(this);
+        return isStyleAttr(this) ? unmapDecls(v) : v;
+      }, 'get ' + prop),
+      set: os ? __nativeSrc(function (v) {
+        os.call(this, isStyleAttr(this) ? mapDecls(String(v)) : v);
+      }, 'set ' + prop) : os,
+      configurable: true, enumerable: d.enumerable,
+    });
+  };
+  if (typeof Attr !== 'undefined') {
+    stripAttr(Attr.prototype, 'value');
+    stripAttr(Node.prototype, 'nodeValue');
+    stripAttr(Node.prototype, 'textContent');
+  }
+} catch (e) {}
+
+// ---- 写入口：innerHTML / outerHTML / document.write 的解析在同一任务内完成，
+// MutationObserver 赶不上，必须在这里同步改写 ----
+// 改完 <style> 的内容后要同步补扫规则，扫描器定义在后面（依赖 fixAll），
+// 先占位，避免这里引用未定义。
+let afterSheetWrite = null;
+try {
+  const setHtml = (proto, prop, fn) => {
+    const d = Object.getOwnPropertyDescriptor(proto, prop);
+    if (!d || !d.set) return;
+    const os = d.set;
+    define(proto, prop, {
+      get: d.get,
+      set: __nativeSrc(function (v) {
+        const s = String(v);
+        // `<style>.innerHTML = 'p{font-family:Tahoma}'` 的入参是 **CSS 正文**
+        // 而不是 HTML：按标签扫的 mapHtml 整段找不到 `<`，原样落进样式表
+        // （实测裸值 902.5）。样式表正文交给后面的同步规则扫描改写——不走
+        // 文本映射，是为了让 site 读回 textContent/innerHTML 时拿到原生写法。
+        const styleBody = prop === 'innerHTML' && this &&
+          String(this.nodeName).toUpperCase() === 'STYLE';
+        os.call(this, styleBody ? s : fn(s));
+        if (styleBody && afterSheetWrite) afterSheetWrite();
+      }, 'set ' + prop),
+      configurable: true, enumerable: d.enumerable,
+    });
+  };
+  setHtml(Element.prototype, 'innerHTML', mapHtml);
+  setHtml(Element.prototype, 'outerHTML', mapHtml);
+  if (typeof ShadowRoot !== 'undefined') setHtml(ShadowRoot.prototype, 'innerHTML', mapHtml);
+  if (typeof Document !== 'undefined') {
+    const dw = Document.prototype.write;
+    replaceMethod(Document.prototype, 'write', function write() {
+      const args = Array.prototype.slice.call(arguments);
+      for (let i = 0; i < args.length; i++) args[i] = mapHtml(String(args[i]));
+      return dw.apply(this, args);
+    });
+    const dwl = Document.prototype.writeln;
+    replaceMethod(Document.prototype, 'writeln', function writeln() {
+      const args = Array.prototype.slice.call(arguments);
+      for (let i = 0; i < args.length; i++) args[i] = mapHtml(String(args[i]));
+      return dwl.apply(this, args);
+    });
+  }
+  // 另外三条 HTML 字符串入口，同样是「解析 + 同一任务内可测」，不包就会
+  // 留下同步窗口（实测裸值 902.5 vs 基线 777.7）：
+  //   insertAdjacentHTML（Element）
+  //   Range#createContextualFragment（解析出游离片段，随后 appendChild）
+  //   DOMParser#parseFromString（惰性文档，随后 adopt 进本页）
+  const origInsertAdjacent = Element.prototype.insertAdjacentHTML;
+  replaceMethod(Element.prototype, 'insertAdjacentHTML',
+                function insertAdjacentHTML(pos, text) {
+                  const args = Array.prototype.slice.call(arguments);
+                  if (args.length > 1) args[1] = mapHtml(String(text));
+                  return origInsertAdjacent.apply(this, args);
+                });
+  if (typeof Range !== 'undefined' && Range.prototype.createContextualFragment) {
+    const origCtx = Range.prototype.createContextualFragment;
+    replaceMethod(Range.prototype, 'createContextualFragment',
+                  function createContextualFragment(html) {
+                    return origCtx.call(this, mapHtml(String(html)));
+                  });
+  }
+  // DOMParser#parseFromString（惰性文档，随后 adopt 进本页）——上面注释
+  // 承诺的第三条入口，之前漏了实际代码。
+  if (typeof DOMParser !== 'undefined') {
+    const origParse = DOMParser.prototype.parseFromString;
+    replaceMethod(DOMParser.prototype, 'parseFromString',
+                  function parseFromString(str, type) {
+                    const t = String(type);
+                    return origParse.call(this,
+                      (t === 'text/html' || t === 'application/xhtml+xml')
+                        ? mapHtml(String(str)) : str, type);
+                  });
+  }
+  // <style> / <link> 的规则变更在同一任务内就会被布局用到，MO（微任务）赶
+  // 不上。下面这些写入口（含直接改文本节点的 data）走完都同步补一次扫描。
+  // 同一条任务里连续改 N 次也只扫一次：脏标记 + 微任务收口（probe100 实测
+  // 打补丁与裸引擎同为 406ms / 157ms，主线程无可见开销）。
+  let sheetDirty = false;
+  let sheetFlushQueued = false;
+  const flushSheets = () => {
+    sheetFlushQueued = false;
+    if (!sheetDirty) return;
+    sheetDirty = false;
+    try { fixAll(); } catch (e) {}
+  };
+  // 必须**同步**扫描：页面在同一个任务里改完样式立刻布局，微任务级收口
+  // 都太晚（实测 902.5）。scan() 会自己跳过已带 U+2060 的规则，重复调用
+  // 只在首次真正改写。
+  const doSheetWrite = () => {
+    sheetDirty = true;
+    flushSheets();
+  };
+  // 上面 innerHTML 包装里占位的钩子——那里扫描器还没定义。
+  afterSheetWrite = doSheetWrite;
+  const inStyle = (n) => {
+    try {
+      if (n && n.nodeName === 'STYLE') return true;
+      const p = n && n.parentNode;
+      return !!(p && p.nodeName === 'STYLE');
+    } catch (e) { return false; }
+  };
+  const sheetTouched = (n) => {
+    try {
+      if (!n) return false;
+      if (n.nodeName === 'STYLE' || n.nodeName === 'LINK') return true;
+      return !!(n.querySelector && n.querySelector('style,link'));
+    } catch (e) { return false; }
+  };
+  const origAppend = Node.prototype.appendChild;
+  const origInsertBefore = Node.prototype.insertBefore;
+  replaceMethod(Node.prototype, 'appendChild', function appendChild(n) {
+    const r = origAppend.call(this, n);
+    if (sheetTouched(n) || inStyle(n)) doSheetWrite();
+    return r;
+  });
+  replaceMethod(Node.prototype, 'insertBefore', function insertBefore(n, ref) {
+    const r = origInsertBefore.call(this, n, ref);
+    if (sheetTouched(n) || inStyle(n)) doSheetWrite();
+    return r;
+  });
+  // append / prepend / replaceChildren 不在 Node.prototype 上（实测那里是
+  // undefined，调用却能跑），父方法分别挂在 Element / Document /
+  // DocumentFragment 各自的原型上，三处都要包。
+  const parentProtos = [Element];
+  if (typeof Document !== 'undefined') parentProtos.push(Document);
+  if (typeof DocumentFragment !== 'undefined') parentProtos.push(DocumentFragment);
+  for (const C of parentProtos) {
+    for (const m of ['append', 'prepend', 'replaceChildren']) {
+      const orig = C.prototype[m];
+      if (typeof orig !== 'function') continue;
+      replaceMethod(C.prototype, m, function () {
+        const args = Array.prototype.slice.call(arguments);
+        const r = orig.apply(this, args);
+        const self = this;
+        if (String(self && self.nodeName).toUpperCase() === 'STYLE' ||
+            args.some(sheetTouched)) doSheetWrite();
+        return r;
+      });
+    }
+  }
+  // 文本节点的 data / nodeValue 直写（`style.firstChild.data = '…'`）。
+  const cd = Object.getOwnPropertyDescriptor(CharacterData.prototype, 'data');
+  if (cd && cd.set) {
+    define(CharacterData.prototype, 'data', {
+      get: cd.get, configurable: true, enumerable: cd.enumerable,
+      set: __nativeSrc(function (v) {
+        cd.set.call(this, v);
+        if (inStyle(this)) doSheetWrite();
+      }, 'set data'),
+    });
+  }
+  for (const prop of ['textContent', 'nodeValue']) {
+    const d = Object.getOwnPropertyDescriptor(Node.prototype, prop);
+    if (!d || !d.set) continue;
+    define(Node.prototype, prop, {
+      get: d.get, configurable: true, enumerable: d.enumerable,
+      set: __nativeSrc(function (v) {
+        d.set.call(this, v);
+        if (inStyle(this)) doSheetWrite();
+      }, 'set ' + prop),
+    });
+  }
+} catch (e) {}
+
+
+
+// ---- canvas：ctx.font 是解析后的 CSS font 简写 ----
+try {
+  const cvProto = CanvasRenderingContext2D.prototype;
+  const d = Object.getOwnPropertyDescriptor(cvProto, 'font');
+  if (d && d.get && d.set) {
+    const og = d.get, os = d.set;
+    define(cvProto, 'font', {
+      get: __nativeSrc(function () { return unmapShorthand(og.call(this)); }, 'get font'),
+      set: __nativeSrc(function (v) { os.call(this, mapShorthand(String(v))); }, 'set font'),
+      configurable: true, enumerable: d.enumerable,
+    });
+  }
+} catch (e) {}
+
+// ---- FontFace：页面自己写的 local() 源会解析到宿主字体 ----
+try {
+  const RealFF = window.FontFace;
+  if (typeof RealFF === 'function') {
+    const W = function FontFace(family, source, descriptors) {
+      const nt = new.target;
+      if (nt === undefined) return RealFF.apply(this, arguments);
+      if (arguments.length < 2) {
+        return Reflect.construct(RealFF, arguments.length === 1 ? [family] : [], nt);
+      }
+      const fixed = fixSrc(String(source));
+      return Reflect.construct(RealFF,
+        arguments.length < 3 ? [family, fixed] : [family, fixed, descriptors], nt);
+    };
+    try {
+      Object.defineProperty(W, 'prototype', {
+        value: RealFF.prototype, writable: false, enumerable: false, configurable: false,
+      });
+    } catch (e) {}
+    try {
+      Object.defineProperty(W, 'length', {
+        value: 2, writable: false, enumerable: false, configurable: true,
+      });
+    } catch (e) {}
+    try {
+      Object.defineProperty(RealFF.prototype, 'constructor', {
+        value: W, writable: true, enumerable: false, configurable: true,
+      });
+    } catch (e) {}
+    window.FontFace = __nativeSrc(W, 'FontFace', { asCtor: true, length: 2 });
+  }
+} catch (e) {}
+
+// ---- 样式表：@font-face 的 src 与规则里的 font-family ----
+const fixRule = (r) => {
+  let n = 0;
+  try {
+    const st = r.style;
+    if (!st) return n;
+    if (r.type === 5) {
+      const src = st.getPropertyValue('src');
+      const fixed = fixSrc(src);
+      if (fixed !== src) { st.setProperty('src', fixed); n++; }
+    }
+    const fam = st.getPropertyValue('font-family');
+    if (fam) {
+      const fixed = mapFamilies(fam);
+      if (fixed !== fam) { st.setProperty('font-family', fixed); n++; }
+    }
+  } catch (e) {}
+  return n;
+};
+const walkRules = (rules, depth) => {
+  let n = 0;
+  if (!rules || depth > 8) return n;
+  for (let i = 0; i < rules.length; i++) {
+    const r = rules[i];
+    n += fixRule(r);
+    try { if (r.cssRules) n += walkRules(r.cssRules, depth + 1); } catch (e) {}
+  }
+  return n;
+};
+const fixSheet = (sh) => { try { return walkRules(sh.cssRules, 0); } catch (e) { return 0; } };
+const fixAll = () => {
+  let n = 0;
+  try {
+    const sheets = document.styleSheets;
+    for (let i = 0; i < sheets.length; i++) n += fixSheet(sheets[i]);
+  } catch (e) {}
+  try {
+    const ad = document.adoptedStyleSheets || [];
+    for (let i = 0; i < ad.length; i++) n += fixSheet(ad[i]);
+  } catch (e) {}
+  return n;
+};
+try {
+  const SS = CSSStyleSheet.prototype;
+  const origInsert = SS.insertRule;
+  replaceMethod(SS, 'insertRule', function insertRule(text, index) {
+    const i = origInsert.apply(this, arguments);
+    try { if (this.cssRules && this.cssRules[i]) walkRules([this.cssRules[i]], 0); } catch (e) {}
+    return i;
+  });
+  const origReplace = SS.replaceSync;
+  if (origReplace) {
+    replaceMethod(SS, 'replaceSync', function replaceSync() {
+      const r = origReplace.apply(this, arguments);
+      fixSheet(this);
+      return r;
+    });
+  }
+  if (SS.addRule) {
+    const origAdd = SS.addRule;
+    replaceMethod(SS, 'addRule', function addRule(sel, body, index) {
+      const args = Array.prototype.slice.call(arguments);
+      if (args.length > 1) args[1] = mapDecls(String(body));
+      const r = origAdd.apply(this, args);
+      try { fixSheet(this); } catch (e) {}
+      return r;
+    });
+  }
+} catch (e) {}
+
+// ---- 读出口：getComputedStyle 与规则序列化 ----
+try {
+  const prevGCS = window.getComputedStyle;
+  const gcs = function getComputedStyle(el, pseudo) {
+    const cs = prevGCS.call(this, el, pseudo);
+    if (!cs) return cs;
+    const gpv = __nativeSrc(function getPropertyValue(n) {
+      const v = cs.getPropertyValue(n);
+      return isFontShorthand(n) ? unmapShorthand(v) : (isFamProp(n) ? unmapFamilies(v) : v);
+    }, 'getPropertyValue', { length: 1 });
+    return new Proxy(cs, {
+      get(t, k) {
+        if (k === 'getPropertyValue') return gpv;
+        const v = t[k];
+        if (typeof v === 'string') {
+          return /(?:^|-)font(?:-family)?$/i.test(k) ? unmapFamilies(v) : v;
+        }
+        return typeof v === 'function' ? v.bind(t) : v;
+      },
+    });
+  };
+  window.getComputedStyle = __nativeSrc(gcs, 'getComputedStyle', { length: 1 });
+} catch (e) {}
+try {
+  const RD = (typeof CSSRule !== 'undefined') ? CSSRule.prototype : null;
+  const d = RD && Object.getOwnPropertyDescriptor(RD, 'cssText');
+  if (d && d.get) {
+    define(RD, 'cssText', {
+      get: __nativeSrc(function () { return unmapCssText(d.get.call(this)); }, 'get cssText'),
+      set: d.set, configurable: true, enumerable: d.enumerable,
+    });
+  }
+} catch (e) {}
+
+// ---- 解析期兜底：已经进树的样式表与 style 属性 ----
+const scan = () => { try { fixAll(); } catch (e) {} };
+const fixStyleAttr = (el) => {
+  try {
+    if (!el || el.nodeType !== 1) return;
+    const v = nativeGetAttribute.call(el, 'style');
+    if (v && !hasWj(v)) {
+      const out = mapDecls(v);
+      if (out !== v) el.setAttribute('style', out);
+    }
+    if (el.querySelectorAll) {
+      const all = el.querySelectorAll('[style]');
+      for (let i = 0; i < all.length; i++) fixStyleAttr(all[i]);
+    }
+  } catch (e) {}
+};
+try {
+  if (document.documentElement) {
+    scan();
+    document.addEventListener('DOMContentLoaded', scan, { once: true });
+    window.addEventListener('load', scan, { once: true });
+    document.addEventListener('load', scan, true);
+  } else {
+    document.addEventListener('readystatechange', scan, { once: true });
+  }
+  const mo = new MutationObserver(function (recs) {
+    let needScan = false;
+    for (let i = 0; i < recs.length; i++) {
+      const r = recs[i];
+      if (r.type === 'attributes') {
+        fixStyleAttr(r.target);
+        needScan = true;
+        continue;
+      }
+      if (r.type === 'characterData') {
+        const p = r.target.parentNode;
+        if (p && p.nodeName === 'STYLE') needScan = true;
+        continue;
+      }
+      const nodes = r.addedNodes;
+      for (let j = 0; j < nodes.length; j++) {
+        const n = nodes[j];
+        fixStyleAttr(n);
+        if (n.nodeName === 'STYLE' || n.nodeName === 'LINK') needScan = true;
+        else if (n.querySelector && n.querySelector('style,link')) needScan = true;
+      }
+    }
+    if (needScan) scan();
+  });
+  mo.observe(document, {
+    childList: true, subtree: true, characterData: true, attributes: true,
+    attributeFilter: ['style', 'href', 'media', 'disabled'],
+  });
+} catch (e) {}
 """
+)
 
 
 def _worker_boot_source(spec: dict[str, Any]) -> str:
@@ -759,11 +1579,19 @@ def _worker_boot_source(spec: dict[str, Any]) -> str:
         # WorkerNavigator.platform 与页面同源（真机 Worker 读数与页面一致）。
         # 桌面 WebKit 的 Worker 同样报 MacIntel，移动形态下与 iPad UA 矛盾。
         "platform": str(spec.get("platform") or ""),
+        # 字体封堵：Worker 的 OffscreenCanvas 与 FontFace 读的是同一份宿主
+        # 字体表，页面上的补丁在 Worker 里一个都继承不到，所以整份下放。
+        "fontBlock": _font_block_payload(spec),
+        "fonts": [str(f) for f in (spec.get("fonts") or []) if str(f)],
     }
     return (
         "(() => {\n"
         "  const S = " + _json.dumps(payload) + ";\n"
-        "  // 真机 Worker 里不存在的全局：先删，再补配额\n"
+        # 字体封堵的核心逻辑与页面侧同源，直接复用 _FONT_CORE_JS（它只依赖
+        # S，不碰 DOM）。漏了这一段时下面的安装会抛 ReferenceError，而外层
+        # try/catch 会把它吞掉——Worker 通道静默失效，读数仍是宿主字体。
+        + _FONT_CORE_JS
+        + "  // 真机 Worker 里不存在的全局：先删，再补配额\n"
         "  try {\n"
         "    for (let i = 0; i < S.drops.length; i++) {\n"
         "      const n = S.drops[i];\n"
@@ -833,19 +1661,69 @@ def _worker_boot_source(spec: dict[str, Any]) -> str:
         "  } catch (e) {}\n"
         "  try {\n"
         "    const P = self.StorageManager && StorageManager.prototype;\n"
-        "    if (!P || !P.estimate) return;\n"
-        "    const orig = P.estimate;\n"
-        "    const wrapped = function estimate() {\n"
-        "      return orig.apply(this, arguments).then(function (r) {\n"
-        "        return { quota: S.quota,\n"
-        "                 usage: (r && typeof r.usage === 'number') ? r.usage : 0 };\n"
+        # 不能在这里 return：桌面 WebKit 的 Worker 里根本没有 StorageManager
+        # （实测 self.StorageManager === undefined），提前返回会把后面的字体
+        # 安装整段跳过，而外层 try/catch 让这个失败完全无声。
+        "    if (P && P.estimate) {\n"
+        "      const orig = P.estimate;\n"
+        "      const wrapped = function estimate() {\n"
+        "        return orig.apply(this, arguments).then(function (r) {\n"
+        "          return { quota: S.quota,\n"
+        "                   usage: (r && typeof r.usage === 'number') ? r.usage : 0 };\n"
+        "        });\n"
+        "      };\n"
+        "      Object.defineProperty(P, 'estimate', {\n"
+        "        value: wkMask(wrapped, 'estimate', { length: 0 }),\n"
+        "        writable: true, enumerable: true, configurable: true,\n"
         "      });\n"
-        "    };\n"
-        "    Object.defineProperty(P, 'estimate', {\n"
-        "      value: wkMask(wrapped, 'estimate', { length: 0 }),\n"
-        "      writable: true, enumerable: true, configurable: true,\n"
-        "    });\n"
+        "    }\n"
         "  } catch (e) {}\n"
+        "// ---- Worker 作用域：OffscreenCanvas 的 font 与 FontFace ----\n"
+        "// Worker 是独立全局，页面上的补丁一个都继承不到（Playwright 的 init script\n"
+        "// 也不进 Worker），所以这里按同一份核心逻辑重装访问器。\n"
+        "try {\n"
+        "  const OC = self.OffscreenCanvasRenderingContext2D;\n"
+        "  const d = OC && Object.getOwnPropertyDescriptor(OC.prototype, 'font');\n"
+        "  if (d && d.get && d.set) {\n"
+        "    const og = d.get, os = d.set;\n"
+        "    Object.defineProperty(OC.prototype, 'font', {\n"
+        "      get: wkMask(function () { return unmapShorthand(og.call(this)); }, 'get font'),\n"
+        "      set: wkMask(function (v) { os.call(this, mapShorthand(String(v))); }, 'set font'),\n"
+        "      configurable: true, enumerable: d.enumerable,\n"
+        "    });\n"
+        "  }\n"
+        "} catch (e) {}\n"
+        "try {\n"
+        "  const RealFF = self.FontFace;\n"
+        "  if (typeof RealFF === 'function') {\n"
+        "    const W = function FontFace(family, source, descriptors) {\n"
+        "      const nt = new.target;\n"
+        "      if (nt === undefined) return RealFF.apply(this, arguments);\n"
+        "      if (arguments.length < 2) {\n"
+        "        return Reflect.construct(RealFF, arguments.length === 1 ? [family] : [], nt);\n"
+        "      }\n"
+        "      const fixed = fixSrc(String(source));\n"
+        "      return Reflect.construct(RealFF,\n"
+        "        arguments.length < 3 ? [family, fixed] : [family, fixed, descriptors], nt);\n"
+        "    };\n"
+        "    try {\n"
+        "      Object.defineProperty(W, 'prototype', {\n"
+        "        value: RealFF.prototype, writable: false, enumerable: false, configurable: false,\n"
+        "      });\n"
+        "    } catch (e) {}\n"
+        "    try {\n"
+        "      Object.defineProperty(W, 'length', {\n"
+        "        value: 2, writable: false, enumerable: false, configurable: true,\n"
+        "      });\n"
+        "    } catch (e) {}\n"
+        "    try {\n"
+        "      Object.defineProperty(RealFF.prototype, 'constructor', {\n"
+        "        value: W, writable: true, enumerable: false, configurable: true,\n"
+        "      });\n"
+        "    } catch (e) {}\n"
+        "    self.FontFace = wkMask(W, 'FontFace', { asCtor: true, length: 2 });\n"
+        "  }\n"
+        "} catch (e) {}\n"
         "})();\n"
     )
 

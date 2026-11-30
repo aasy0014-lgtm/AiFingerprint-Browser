@@ -64,11 +64,152 @@ def section(title: str) -> None:
 
 PAGE = ("<!doctype html><html><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1,"
-        "viewport-fit=cover'></head><body>wk verify</body></html>")
+        "viewport-fit=cover'>"
+        "<style id='fp-s'>.fp-q{font-family:Tahoma, monospace}</style>"
+        "</head><body>wk verify<p id='fp-p'>p</p></body></html>")
 
 WORKER_NAMES = ["Notification", "PushManager", "PushSubscription",
                 "PushSubscriptionOptions", "PressureObserver", "PressureRecord",
                 "StorageManager", "CacheStorage"]
+
+# 字体门禁：用宽度判族是否解析到宿主字体。文本与字号固定，量的是
+# canvas 的 measureText 宽度——比读 font-family 更硬，因为族名会被补丁
+# 读出口还原成原生写法，只有宽度能证明引擎真的没用那张字体。
+FONT_JS = r"""async () => {
+  const T = 'mmmmmmmmmmlli1|WQ@';
+  const out = {blocked: {}, allow: {}, patch: {}};
+  const c = document.createElement('canvas').getContext('2d');
+  const w = (f) => { c.font = '72px ' + f; return +c.measureText(T).width.toFixed(3); };
+  out.base = w('monospace');
+  for (const n of ['Tahoma', 'Krungthep', 'Luminari']) out.blocked[n] = w(n + ', monospace');
+  for (const n of ['Menlo', 'Helvetica']) out.allow[n] = w(n + ', monospace');
+  c.font = 'bold 16px Tahoma, serif'; out.cvRead = c.font;
+
+  const p = document.getElementById('fp-p');
+  p.style.fontFamily = 'Tahoma, serif'; out.famRead = p.style.fontFamily;
+  p.style.cssText = 'color: red; font-family: Tahoma, serif';
+  out.cssRead = p.style.cssText;
+  out.attrRead = p.getAttribute('style');
+
+  // innerHTML 走的是我们包过的入口，同一个任务里就能测，没有 MO 窗口。
+  const box = document.createElement('div');
+  box.innerHTML = '<span style="font-family:Tahoma, monospace">' + T + '</span>';
+  const sp = box.firstChild;
+  sp.style.cssText += ';display:inline-block;white-space:pre;margin:0;font-size:72px';
+  document.body.appendChild(box);
+  out.innerHTMLSync = +sp.getBoundingClientRect().width.toFixed(3);
+
+  const sh = document.getElementById('fp-s').sheet;
+  out.rule = {fam: sh.cssRules[0].style.fontFamily,
+              text: sh.cssRules[0].cssText};
+
+  // <style> 元素建成之后再灌内容：六条写入口都要在同一任务里生效。
+  // innerHTML 的入参是 CSS 正文而不是 HTML，append/replaceChildren 挂的是
+  // Element.prototype 而不是 Node.prototype——这两处都曾经漏过。
+  const mw = (cls) => {
+    const s = document.createElement('span');
+    s.style.cssText = 'display:inline-block;white-space:pre;margin:0;' +
+      'font-size:72px';
+    s.className = cls; s.textContent = T;
+    document.body.appendChild(s);
+    const v = +s.getBoundingClientRect().width.toFixed(3);
+    s.remove(); return v;
+  };
+  const css = (cls) => '.' + cls + '{font-family:Tahoma, monospace}';
+  const cls = {appendText: 'a1', append: 'a2', innerHTML: 'a3',
+               nodeData: 'a4', nodeValue: 'a5', replaceText: 'a6'};
+  const styles = {
+    appendText: (st) => st.appendChild(document.createTextNode(css('a1'))),
+    append: (st) => st.append(css('a2')),
+    innerHTML: (st) => { st.innerHTML = css('a3'); },
+    nodeData: (st) => { st.appendChild(document.createTextNode(''));
+                        st.firstChild.data = css('a4'); },
+    nodeValue: (st) => { st.appendChild(document.createTextNode(''));
+                         st.firstChild.nodeValue = css('a5'); },
+    replaceText: (st) => st.replaceChildren(document.createTextNode(css('a6'))),
+  };
+  out.styleWrite = {};
+  Object.keys(styles).forEach((k) => {
+    const st = document.createElement('style');
+    document.head.appendChild(st);
+    styles[k](st);
+    out.styleWrite[k] = mw(cls[k]);
+    st.remove();
+  });
+
+  const t = (n) => new Promise((res) => {
+    try {
+      const f = new FontFace('fp_q', 'local("' + n + '")');
+      f.load().then(() => res('loaded'), (e) => res(e.name));
+    } catch (e) { res('ERR'); }
+  });
+  out.ff = {blocked: await t('Tahoma'), allowed: await t('Menlo')};
+  out.leakWj = document.documentElement.outerHTML.indexOf('⁠') >= 0;
+
+  // 补丁面不自曝：与 §1 同一套判据，但只覆盖字体这条链。
+  const fts = Function.prototype.toString;
+  const d = Object.getOwnPropertyDescriptor;
+  const probe = (label, fn) => {
+    const bad = [];
+    if (typeof fn !== 'function') { out.patch[label] = 'absent'; return; }
+    const src = fts.call(fn);
+    if (src.indexOf('[native code]') < 0) bad.push('real source');
+    if (src.indexOf('\n') < 0) bad.push('V8 single-line');
+    const own = Object.getOwnPropertyNames(fn).join(',');
+    if (own !== 'length,name' && own !== 'length,name,prototype')
+      bad.push('own=' + own);
+    if (String(fn) !== src) bad.push('String() != Function#toString');
+    out.patch[label] = bad.join(' | ');
+  };
+  probe('setAttribute', Element.prototype.setAttribute);
+  probe('getAttribute', Element.prototype.getAttribute);
+  probe('fontFamily get', d(CSSStyleProperties.prototype, 'fontFamily').get);
+  probe('fontFamily set', d(CSSStyleProperties.prototype, 'fontFamily').set);
+  probe('cssText get', d(CSSStyleDeclaration.prototype, 'cssText').get);
+  probe('insertRule', CSSStyleSheet.prototype.insertRule);
+  probe('canvas font set', d(CanvasRenderingContext2D.prototype, 'font').set);
+  probe('getComputedStyle', window.getComputedStyle);
+  probe('FontFace', window.FontFace);
+  return out;
+}"""
+
+# Worker 侧同理。BOOT 由内核拼在 Worker 源码前，所以这里发的是一条普通
+# Worker，读的就是真实安装后的全局。
+FONT_WORKER_JS = r"""() => new Promise((resolve) => {
+  const body = 'const T = "mmmmmmmmmmlli1|WQ@";'
+    + 'const c = new OffscreenCanvas(10, 10).getContext("2d");'
+    + 'const w = (f) => { c.font = "72px " + f; return +c.measureText(T).width.toFixed(3); };'
+    + 'const out = {blocked: {}, allow: {}, patch: {}};'
+    + 'out.base = w("monospace");'
+    + 'for (const n of ["Tahoma", "Bodoni 72"]) out.blocked[n] = w(n + ", monospace");'
+    + 'out.allow = {Menlo: w("Menlo, monospace")};'
+    + 'c.font = "bold 16px Tahoma, serif"; out.cvRead = c.font;'
+    + 'const d = Object.getOwnPropertyDescriptor;'
+    + 'const fts = Function.prototype.toString;'
+    + 'const probe = (label, fn) => { const bad = [];'
+    + '  if (typeof fn !== "function") { out.patch[label] = "absent"; return; }'
+    + '  const src = fts.call(fn);'
+    + '  if (src.indexOf("[native code]") < 0) bad.push("real source");'
+    + '  if (src.indexOf("\\n") < 0) bad.push("V8 single-line");'
+    + '  const own = Object.getOwnPropertyNames(fn).join(",");'
+    + '  if (own !== "length,name" && own !== "length,name,prototype") bad.push("own=" + own);'
+    + '  out.patch[label] = bad.join(" | "); };'
+    + 'probe("canvas font get", d(OffscreenCanvasRenderingContext2D.prototype, "font").get);'
+    + 'probe("canvas font set", d(OffscreenCanvasRenderingContext2D.prototype, "font").set);'
+    + 'probe("FontFace", self.FontFace);'
+    + 'const t = (n) => new Promise((res) => { try {'
+    + '  const f = new FontFace("fp_q", \'local("\' + n + \'")\');'
+    + '  f.load().then(() => res("loaded"), (e) => res(e.name));'
+    + '} catch (e) { res("ERR"); } });'
+    + 'Promise.all([t("Tahoma"), t("Menlo")]).then((r) => {'
+    + '  out.ff = {blocked: r[0], allowed: r[1]}; postMessage(out); });';
+  const w = new Worker(URL.createObjectURL(
+    new Blob([body], {type: 'text/javascript'})));
+  const t = setTimeout(() => { w.terminate(); resolve({err: 'worker timeout'}); },
+                       8000);
+  w.onmessage = (e) => { clearTimeout(t); resolve(e.data); };
+  w.onerror = (e) => { clearTimeout(t); resolve({err: String(e.message || e)}); };
+})"""
 
 SURFACE_JS = r"""() => {
   const out = {items: {}, bad: []};
@@ -444,6 +585,73 @@ async def run(device: str, desktop_mode: bool = False) -> int:
               str(boot["strictComment"]))
         check("无序言时仍是宽松模式（未被误加 strict）",
               boot["plain"].get("m") == "sloppy", str(boot["plain"]))
+
+        section("9) 字体封堵（宿主字体不出现在任何测量通道）")
+        # 判据用「宽度」而不是族名：宿主有、真机没有的族（Tahoma / Krungthep /
+        # Luminari）在未打补丁时量出各自字形宽，打了补丁后回退到后备族，
+        # 宽度必须与 monospace 基线相同。声明表内的族（Menlo / Helvetica）
+        # 必须保持各自宽度——把真机也有的字体一并封掉就是另一种穿帮。
+        font = await page.evaluate(FONT_JS)
+        base = font["base"]
+        for name in ("Tahoma", "Krungthep", "Luminari"):
+            got = font["blocked"][name]
+            check(f"canvas 封堵 {name}：{got} = 基线 {base}",
+                  abs(got - base) < 0.01, str(font["blocked"]))
+        for name in ("Menlo", "Helvetica"):
+            got = font["allow"][name]
+            check(f"canvas 放行 {name}：{got} ≠ 基线 {base}",
+                  abs(got - base) > 0.01, str(font["allow"]))
+        # 读出口必须与原生逐字相同：族名、简写、cssText、style 属性。
+        check(f"canvas.font 读回 {font['cvRead']!r}",
+              font["cvRead"] == "bold 16px Tahoma, serif", repr(font["cvRead"]))
+        check(f"style.fontFamily 读回 {font['famRead']!r}",
+              font["famRead"] == "Tahoma, serif", repr(font["famRead"]))
+        check(f"style.cssText 读回 {font['cssRead']!r}",
+              font["cssRead"] == "color: red; font-family: Tahoma, serif;",
+              repr(font["cssRead"]))
+        check(f"getAttribute('style') 读回 {font['attrRead']!r}",
+              font["attrRead"] == "color: red; font-family: Tahoma, serif;",
+              repr(font["attrRead"]))
+        check(f"innerHTML 写入后同步测量已封堵：{font['innerHTMLSync']}",
+              abs(font["innerHTMLSync"] - base) < 0.01, str(font["innerHTMLSync"]))
+        check(f"样式表规则族名读回 {font['rule']['fam']!r}",
+              font["rule"]["fam"] == "Tahoma, monospace", str(font["rule"]))
+        check(f"CSSRule.cssText 读回 {font['rule']['text']!r}",
+              font["rule"]["text"] == ".fp-q { font-family: Tahoma, monospace; }",
+              str(font["rule"]))
+        # 已入树的 <style> 再灌正文：每条写入口都要在同一任务里被封住。
+        # 裸引擎这六条全是 902.5（probe110）。
+        for k, v in font["styleWrite"].items():
+            check(f"<style> {k} 写入后同步测量：{v} = 基线 {base}",
+                  abs(v - base) < 0.01, str(font["styleWrite"]))
+        check(f"FontFace(local) 宿主族失败 → {font['ff']['blocked']}",
+              font["ff"]["blocked"] == "NetworkError", str(font["ff"]))
+        check(f"FontFace(local) 声明表族可用 → {font['ff']['allowed']}",
+              font["ff"]["allowed"] == "loaded", str(font["ff"]))
+        check("序列化面不含 U+2060", font["leakWj"] is False, str(font["leakWj"]))
+        for label, bad in font["patch"].items():
+            check(f"字体补丁面 {label} 不自曝", not bad, str(bad))
+        # Worker 作用域的 OffscreenCanvas 与 FontFace 是另一份全局，
+        # 页面上的安装一个都继承不到（F-242）。
+        wf = await page.evaluate(FONT_WORKER_JS)
+        if wf.get("err"):
+            check("Worker 字体通道可用", False, str(wf))
+        else:
+            for name in ("Tahoma", "Bodoni 72"):
+                check(f"Worker 封堵 {name}：{wf['blocked'].get(name)} = 基线 {wf['base']}",
+                      abs((wf["blocked"].get(name) or -1) - wf["base"]) < 0.01,
+                      str(wf["blocked"]))
+            check(f"Worker 放行 Menlo：{wf['allow'].get('Menlo')} ≠ 基线 {wf['base']}",
+                  abs((wf["allow"].get("Menlo") or -1) - wf["base"]) > 0.01,
+                  str(wf["allow"]))
+            check(f"Worker canvas.font 读回 {wf['cvRead']!r}",
+                  wf["cvRead"] == "bold 16px Tahoma, serif", repr(wf["cvRead"]))
+            check(f"Worker FontFace(local) 宿主族失败 → {wf['ff']['blocked']}",
+                  wf["ff"]["blocked"] == "NetworkError", str(wf["ff"]))
+            check(f"Worker FontFace(local) 声明表族可用 → {wf['ff']['allowed']}",
+                  wf["ff"]["allowed"] == "loaded", str(wf["ff"]))
+            for label, bad in wf["patch"].items():
+                check(f"Worker 字体补丁面 {label} 不自曝", not bad, str(bad))
     finally:
         try:
             await manager.stop(profile["id"])
